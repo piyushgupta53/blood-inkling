@@ -1917,7 +1917,7 @@ priv fn msg_gate_down_dispatch(
     match down_w {
         .F32 { data, .. } => {
             let ds = data.view_of()
-            if n_threads > 1 && rank >= 16 && (rank * two_h) >= 131_072 {
+            if n_threads > 1 && rank >= 16 && (rank * two_h) >= 512_000 {
                 let chunk: u64 = (rank + n_threads - 1) / n_threads
                 std.tasks.par_for_chunks_mut(mut z, chunk) { ci, mut dst =>
                     matvec_f32_range(ds, two_h, cat, ci * chunk, mut dst)
@@ -1970,7 +1970,7 @@ priv fn msg_gate_down_dispatch(
 priv fn msg_gate_down_q8_par(
     ds: [i8], ss: [f32], two_h: u64, ng: u64, cat16: [i16], cat_s: [f32], rank: u64, n_threads: u64, mut z: [f32],
 ) needs { std.tasks.Tasks } {
-    if n_threads > 1 && rank >= 16 && (rank * two_h) >= 131_072 {
+    if n_threads > 1 && rank >= 16 && (rank * two_h) >= 512_000 {
         let chunk: u64 = (rank + n_threads - 1) / n_threads
         std.tasks.par_for_chunks_mut(mut z, chunk) { ci, mut dst =>
             matvec_q8_range(ds, ss, two_h, ng, cat16, cat_s, ci * chunk, mut dst)
@@ -1983,7 +1983,7 @@ priv fn msg_gate_down_q8_par(
 priv fn msg_gate_down_q8_sdot_par(
     ds: [i8], ss: [f32], two_h: u64, ng: u64, cat8: [i8], cat_s: [f32], rank: u64, n_threads: u64, mut z: [f32],
 ) needs { std.tasks.Tasks } {
-    if n_threads > 1 && rank >= 16 && (rank * two_h) >= 131_072 {
+    if n_threads > 1 && rank >= 16 && (rank * two_h) >= 512_000 {
         let chunk: u64 = (rank + n_threads - 1) / n_threads
         std.tasks.par_for_chunks_mut(mut z, chunk) { ci, mut dst =>
             matvec_q8_sdot_range(ds, ss, two_h, ng, cat8, cat_s, ci * chunk, mut dst)
@@ -1996,7 +1996,7 @@ priv fn msg_gate_down_q8_sdot_par(
 priv fn msg_gate_down_q4_sdot_par(
     ds: [u8], ss: [f32], half_c: u64, ng: u64, ce8: [i8], co8: [i8], cs: [f32], rank: u64, two_h: u64, n_threads: u64, mut z: [f32],
 ) needs { std.tasks.Tasks } {
-    if n_threads > 1 && rank >= 16 && (rank * two_h) >= 131_072 {
+    if n_threads > 1 && rank >= 16 && (rank * two_h) >= 512_000 {
         let chunk: u64 = (rank + n_threads - 1) / n_threads
         std.tasks.par_for_chunks_mut(mut z, chunk) { ci, mut dst =>
             matvec_q4_sdot_range(ds, ss, half_c, ng, ce8, co8, cs, ci * chunk, mut dst)
@@ -2289,7 +2289,7 @@ priv fn msg_gate_up_q8_par(
     hidden: u64, rank: u64, ng: u64, fast_math: bool, n_threads: u64, mut out: [f32],
 ) needs { std.tasks.Tasks } {
     if rank == 64 && ng == 2 {
-        if n_threads > 1 && (hidden * rank * 2) >= 131_072 {
+        if n_threads > 1 && (hidden * rank * 2) >= 512_000 {
             let chunk: u64 = (hidden + n_threads - 1) / n_threads
             std.tasks.par_for_chunks_mut(mut out, chunk) { ci, mut dst =>
                 msg_gate_up_q8_rank64(h, msg, fq, fs, gq, gs, z16, z_s, ci * chunk, fast_math, mut dst)
@@ -2299,7 +2299,7 @@ priv fn msg_gate_up_q8_par(
         }
         return
     }
-    if n_threads > 1 && (hidden * rank * 2) >= 131_072 {
+    if n_threads > 1 && (hidden * rank * 2) >= 512_000 {
         let chunk: u64 = (hidden + n_threads - 1) / n_threads
         std.tasks.par_for_chunks_mut(mut out, chunk) { ci, mut dst =>
             msg_gate_up_q8_range(h, msg, fq, fs, gq, gs, z16, z_s, rank, ng, fast_math, ci * chunk, mut dst)
@@ -2314,7 +2314,7 @@ priv fn msg_gate_up_q8_sdot_par(
     hidden: u64, rank: u64, ng: u64, fast_math: bool, n_threads: u64, mut out: [f32],
 ) needs { std.tasks.Tasks } {
     if rank == 64 && ng == 2 {
-        if n_threads > 1 && (hidden * rank * 2) >= 131_072 {
+        if n_threads > 1 && (hidden * rank * 2) >= 512_000 {
             let chunk: u64 = (hidden + n_threads - 1) / n_threads
             std.tasks.par_for_chunks_mut(mut out, chunk) { ci, mut dst =>
                 msg_gate_up_q8_rank64_sdot_range(h, msg, fq, fs, gq, gs, z8, z_s, ci * chunk, fast_math, mut dst)
@@ -2324,7 +2324,7 @@ priv fn msg_gate_up_q8_sdot_par(
         }
         return
     }
-    if n_threads > 1 && (hidden * rank * 2) >= 131_072 {
+    if n_threads > 1 && (hidden * rank * 2) >= 512_000 {
         let chunk: u64 = (hidden + n_threads - 1) / n_threads
         std.tasks.par_for_chunks_mut(mut out, chunk) { ci, mut dst =>
             msg_gate_up_q8_sdot_range(h, msg, fq, fs, gq, gs, z8, z_s, rank, ng, fast_math, ci * chunk, mut dst)
@@ -2338,7 +2338,7 @@ priv fn msg_gate_up_q4_sdot_par(
     h: [f32], msg: [f32], fp: [u8], fs: [f32], gp: [u8], gs: [f32], ze8: [i8], zo8: [i8], z_s: [f32],
     hidden: u64, rank: u64, half_r: u64, ng: u64, fast_math: bool, n_threads: u64, mut out: [f32],
 ) needs { std.tasks.Tasks } {
-    if n_threads > 1 && (hidden * rank * 2) >= 131_072 {
+    if n_threads > 1 && (hidden * rank * 2) >= 512_000 {
         let chunk: u64 = (hidden + n_threads - 1) / n_threads
         std.tasks.par_for_chunks_mut(mut out, chunk) { ci, mut dst =>
             msg_gate_up_q4_sdot_range(h, msg, fp, fs, gp, gs, ze8, zo8, z_s, half_r, ng, fast_math, ci * chunk, mut dst)
@@ -2367,7 +2367,7 @@ priv fn msg_gate_up_dispatch(
                 .F32 { data: gd, .. } => {
                     let fds = fd.view_of()
                     let gds = gd.view_of()
-                    if n_threads > 1 && (hidden * rank * 2) >= 131_072 {
+                    if n_threads > 1 && (hidden * rank * 2) >= 512_000 {
                         let chunk: u64 = (hidden + n_threads - 1) / n_threads
                         std.tasks.par_for_chunks_mut(mut out, chunk) { ci, mut dst =>
                             msg_gate_up_f32_range(h, msg, fds, gds, z, rank, fast_math, ci * chunk, mut dst)
