@@ -85,20 +85,22 @@ jobs:
             ./build_macos.sh native
           fi
 
-      - name: Audit emitted ARM64 NEON SIMD instructions (sdot / usdot / tbl / fmla)
+      - name: Audit emitted ARM64 NEON SIMD instructions (sdot / udot / usdot / tbl / fmla)
         id: simd
         run: |
           mkdir -p reports
           otool -tV target/inkling > reports/disasm_arm64.txt
-          SDOT_CNT="$(grep -cE '\bsdot\b' reports/disasm_arm64.txt || true)"
-          USDOT_CNT="$(grep -cE '\busdot\b' reports/disasm_arm64.txt || true)"
-          TBL_CNT="$(grep -cE '\btbl\b' reports/disasm_arm64.txt || true)"
-          FMLA_CNT="$(grep -cE '\bfmla\b' reports/disasm_arm64.txt || true)"
+          SDOT_CNT="$(grep -cE '^[0-9a-f]+[[:space:]]+sdot\b' reports/disasm_arm64.txt || true)"
+          UDOT_CNT="$(grep -cE '^[0-9a-f]+[[:space:]]+udot\b' reports/disasm_arm64.txt || true)"
+          USDOT_CNT="$(grep -cE '^[0-9a-f]+[[:space:]]+usdot\b' reports/disasm_arm64.txt || true)"
+          TBL_CNT="$(grep -cE '^[0-9a-f]+[[:space:]]+tbl\b' reports/disasm_arm64.txt || true)"
+          FMLA_CNT="$(grep -cE '^[0-9a-f]+[[:space:]]+fmla\b' reports/disasm_arm64.txt || true)"
           echo "sdot=${SDOT_CNT}" >> "$GITHUB_OUTPUT"
+          echo "udot=${UDOT_CNT}" >> "$GITHUB_OUTPUT"
           echo "usdot=${USDOT_CNT}" >> "$GITHUB_OUTPUT"
           echo "tbl=${TBL_CNT}" >> "$GITHUB_OUTPUT"
           echo "fmla=${FMLA_CNT}" >> "$GITHUB_OUTPUT"
-          echo "ARM64 SIMD instruction counts: sdot=${SDOT_CNT}, usdot=${USDOT_CNT}, tbl=${TBL_CNT}, fmla=${FMLA_CNT}"
+          echo "ARM64 SIMD opcodes: sdot=${SDOT_CNT}, udot=${UDOT_CNT}, usdot=${USDOT_CNT}, tbl=${TBL_CNT}, fmla=${FMLA_CNT}"
           rm -f reports/disasm_arm64.txt
 
       - name: Run Apple Silicon benchmarks (info, tiny, mini4q4, SSD stream)
@@ -108,7 +110,7 @@ jobs:
           {
             echo "=== Host ==="
             echo "Chip: ${{ steps.hw.outputs.chip }} | Cores: ${{ steps.hw.outputs.cores }} (P=${{ steps.hw.outputs.p_cores }}, E=${{ steps.hw.outputs.e_cores }}) | RAM: ${{ steps.hw.outputs.ram_gb }} GB | macOS ${{ steps.hw.outputs.os_ver }}"
-            echo "ARM64 SIMD emitted: sdot=${{ steps.simd.outputs.sdot }}, usdot=${{ steps.simd.outputs.usdot }}, tbl=${{ steps.simd.outputs.tbl }}, fmla=${{ steps.simd.outputs.fmla }}"
+            echo "ARM64 SIMD opcodes: sdot=${{ steps.simd.outputs.sdot }}, udot=${{ steps.simd.outputs.udot }}, usdot=${{ steps.simd.outputs.usdot }}, tbl=${{ steps.simd.outputs.tbl }}, fmla=${{ steps.simd.outputs.fmla }}"
             echo ""
             echo "=== ./target/inkling info ==="
             ./target/inkling info
@@ -136,7 +138,7 @@ jobs:
             echo ""
             echo "- **Runner**: \`${{ steps.hw.outputs.chip }}\` (${{ steps.hw.outputs.cores }} cores, P=${{ steps.hw.outputs.p_cores }} / E=${{ steps.hw.outputs.e_cores }}, ${{ steps.hw.outputs.ram_gb }} GB RAM, macOS ${{ steps.hw.outputs.os_ver }})"
             echo "- **Bloodlang**: \`v${{ env.BLOOD_VERSION }}\` (PGO: \`${{ inputs.use_pgo || false }}\`)"
-            echo "- **Emitted ARM64 NEON instructions**: \`sdot=${{ steps.simd.outputs.sdot }}\`, \`usdot=${{ steps.simd.outputs.usdot }}\`, \`tbl=${{ steps.simd.outputs.tbl }}\`, \`fmla=${{ steps.simd.outputs.fmla }}\`"
+            echo "- **Emitted ARM64 NEON opcodes**: \`sdot=${{ steps.simd.outputs.sdot }}\`, \`udot=${{ steps.simd.outputs.udot }}\`, \`usdot=${{ steps.simd.outputs.usdot }}\`, \`tbl=${{ steps.simd.outputs.tbl }}\`, \`fmla=${{ steps.simd.outputs.fmla }}\`"
             echo ""
             if [[ -f reports/github_macos_arm64_report.txt ]]; then
               echo '```text'

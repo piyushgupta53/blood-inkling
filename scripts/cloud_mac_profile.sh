@@ -154,16 +154,17 @@ fi
 # ----------------------------------------------------------------------------
 echo ""
 echo "[3/5] Auditing emitted ARM64 NEON SIMD instructions..."
-SDOT_CNT="n/a"; USDOT_CNT="n/a"; TBL_CNT="n/a"; FMLA_CNT="n/a"
+SDOT_CNT="n/a"; UDOT_CNT="n/a"; USDOT_CNT="n/a"; TBL_CNT="n/a"; FMLA_CNT="n/a"
 if command -v otool >/dev/null 2>&1; then
     DISASM_TMP="$(mktemp)"
     otool -tV target/inkling > "$DISASM_TMP"
-    SDOT_CNT="$(grep -cE '\bsdot\b' "$DISASM_TMP" || true)"
-    USDOT_CNT="$(grep -cE '\busdot\b' "$DISASM_TMP" || true)"
-    TBL_CNT="$(grep -cE '\btbl\b' "$DISASM_TMP" || true)"
-    FMLA_CNT="$(grep -cE '\bfmla\b' "$DISASM_TMP" || true)"
+    SDOT_CNT="$(grep -cE '^[0-9a-f]+[[:space:]]+sdot\b' "$DISASM_TMP" || true)"
+    UDOT_CNT="$(grep -cE '^[0-9a-f]+[[:space:]]+udot\b' "$DISASM_TMP" || true)"
+    USDOT_CNT="$(grep -cE '^[0-9a-f]+[[:space:]]+usdot\b' "$DISASM_TMP" || true)"
+    TBL_CNT="$(grep -cE '^[0-9a-f]+[[:space:]]+tbl\b' "$DISASM_TMP" || true)"
+    FMLA_CNT="$(grep -cE '^[0-9a-f]+[[:space:]]+fmla\b' "$DISASM_TMP" || true)"
     rm -f "$DISASM_TMP"
-    echo "  sdot=${SDOT_CNT} | usdot=${USDOT_CNT} | tbl=${TBL_CNT} | fmla=${FMLA_CNT}"
+    echo "  sdot=${SDOT_CNT} | udot=${UDOT_CNT} | usdot=${USDOT_CNT} | tbl=${TBL_CNT} | fmla=${FMLA_CNT}"
 fi
 
 # Start Markdown Report

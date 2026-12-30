@@ -427,12 +427,11 @@ pub fn matvec_dense_ex(
             if use_arm_sdot {
                 let xe8 = x_q32.even_q.view_of()
                 let xo8 = x_q32.odd_q.view_of()
-                let xsums = x_q32.sums.view_of()
                 if !use_par {
-                    matvec_q4_usdot_range(ds, ss, cols / 2, ng, xe8, xo8, xs, xsums, 0, mut y)
+                    matvec_q4_sdot_range(ds, ss, cols / 2, ng, xe8, xo8, xs, 0, mut y)
                 } else {
                     std.tasks.par_for_chunks_mut(mut y, chunk) { ci, mut out_chunk =>
-                        matvec_q4_usdot_range(ds, ss, cols / 2, ng, xe8, xo8, xs, xsums, ci * chunk, mut out_chunk)
+                        matvec_q4_sdot_range(ds, ss, cols / 2, ng, xe8, xo8, xs, ci * chunk, mut out_chunk)
                     }
                 }
             } else {
@@ -742,8 +741,18 @@ priv fn matvec_q4_range(
     }
 }
 
+/// Zero-cost register reinterpret `simd<u8, 16> -> simd<i8, 16>` (eliminated to 0 instructions by LLVM SROA).
+@inline(always)
+@overflow(wrap)
+priv fn u8x16_as_i8x16(v: simd<u8, 16>) -> simd<i8, 16> {
+    let tmp: [u8; 16] = [0; 16]
+    std.simd.u8x16.store(v, mut tmp, 0)
+    std.simd.i8x16.load(tmp, 0)
+}
+
 /// Apple Silicon / ARM64 NEON 4-row `i8x16.sdot` + `f32x4.fma` Q8_32 kernel!
 /// Reads `i8` activations directly (half L1 bandwidth vs `i16`), ZERO widening, ZERO horizontal reductions inside loop!
+@overflow(wrap)
 priv fn q8_4rows_sdot_inner(
     rq0: [i8], rq1: [i8], rq2: [i8], rq3: [i8],
     rs0: [f32], rs1: [f32], rs2: [f32], rs3: [f32],
@@ -790,6 +799,7 @@ priv fn q8_4rows_sdot_inner(
     (std.simd.f32x4.reduce_add(a0), std.simd.f32x4.reduce_add(a1), std.simd.f32x4.reduce_add(a2), std.simd.f32x4.reduce_add(a3))
 }
 
+@overflow(wrap)
 priv fn q8_1row_sdot_inner(rq: [i8], rs: [f32], x8: [i8], x_s: [f32], ng: u64) -> f32 {
     let n_bytes: u64 = ng * 32
     if rq.len() < n_bytes || x8.len() < n_bytes || rs.len() < ng || x_s.len() < ng { return 0.0 }
@@ -806,6 +816,7 @@ priv fn q8_1row_sdot_inner(rq: [i8], rs: [f32], x8: [i8], x_s: [f32], ng: u64) -
     std.simd.f32x4.reduce_add(a0)
 }
 
+@overflow(wrap)
 priv fn matvec_q8_sdot_range(w_q: [i8], w_s: [f32], cols: u64, ng: u64, x8: [i8], x_s: [f32], row0: u64, mut out: [f32]) {
     let n: u64 = out.len()
     let r: u64 = 0
@@ -830,99 +841,102 @@ priv fn matvec_q8_sdot_range(w_q: [i8], w_s: [f32], cols: u64, ng: u64, x8: [i8]
     }
 }
 
-/// Apple Silicon / ARM64 NEON 4-row `u8x16.usdot` + `f32x4.fma` Q4_32 kernel!
-/// Uses `sum((q + 8)*x) - 8*sum(x)` with deferred scalar bias correction: ZERO widening & ZERO horizontal reduction inside loop!
-priv fn q4_4rows_usdot_inner(
+/// Apple Silicon / ARM64 NEON 4-row native `i8x16.sdot` + `f32x4.fma` Q4_32 kernel!
+/// Uses single-cycle `sdot` (native on M1, M2, M3, AND M4!) with zero bias correction and zero horizontal reductions!
+@overflow(wrap)
+priv fn q4_4rows_sdot_inner(
     rp0: [u8], rp1: [u8], rp2: [u8], rp3: [u8],
     rs0: [f32], rs1: [f32], rs2: [f32], rs3: [f32],
-    xe8: [i8], xo8: [i8], x_s: [f32], x_sums: [i32], ng: u64,
+    xe8: [i8], xo8: [i8], x_s: [f32], ng: u64,
 ) -> (f32, f32, f32, f32) {
     let n_bytes: u64 = ng * 16
     if rp0.len() < n_bytes || rp1.len() < n_bytes || rp2.len() < n_bytes || rp3.len() < n_bytes { return (0.0, 0.0, 0.0, 0.0) }
-    if xe8.len() < n_bytes || xo8.len() < n_bytes || rs0.len() < ng || rs1.len() < ng || rs2.len() < ng || rs3.len() < ng || x_s.len() < ng || x_sums.len() < ng { return (0.0, 0.0, 0.0, 0.0) }
+    if xe8.len() < n_bytes || xo8.len() < n_bytes || rs0.len() < ng || rs1.len() < ng || rs2.len() < ng || rs3.len() < ng || x_s.len() < ng { return (0.0, 0.0, 0.0, 0.0) }
     let m16 = std.simd.u8x16.splat(0x0F)
     let sh16 = std.simd.u8x16.splat(4)
+    let eight = std.simd.u8x16.splat(8)
     let z4 = std.simd.i32x4.splat(0)
-    let a0 = std.simd.f32x4.splat(0.0); let c0: f32 = 0.0
-    let a1 = std.simd.f32x4.splat(0.0); let c1: f32 = 0.0
-    let a2 = std.simd.f32x4.splat(0.0); let c2: f32 = 0.0
-    let a3 = std.simd.f32x4.splat(0.0); let c3: f32 = 0.0
+    let a0 = std.simd.f32x4.splat(0.0)
+    let a1 = std.simd.f32x4.splat(0.0)
+    let a2 = std.simd.f32x4.splat(0.0)
+    let a3 = std.simd.f32x4.splat(0.0)
     for g in 0u64..ng {
         let off: u64 = g * 16
         let xev = std.simd.i8x16.load_slice(xe8, off)
         let xov = std.simd.i8x16.load_slice(xo8, off)
         let xsg: f32 = x_s[g]
-        let xsum_f: f32 = x_sums[g].to_f32()
 
         let p0 = std.simd.u8x16.load_slice(rp0, off)
-        let d0 = std.simd.u8x16.usdot(std.simd.u8x16.usdot(z4, p0 & m16, xev), p0 >> sh16, xov)
-        let sc0: f32 = rs0[g] * xsg
-        a0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d0), std.simd.f32x4.splat(sc0), a0)
-        c0 = std.f32.fma(xsum_f, sc0, c0)
+        let l0 = u8x16_as_i8x16(std.simd.u8x16.wrapping_sub(p0 & m16, eight))
+        let h0 = u8x16_as_i8x16(std.simd.u8x16.wrapping_sub(p0 >> sh16, eight))
+        let d0 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, l0, xev), h0, xov)
+        a0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d0), std.simd.f32x4.splat(rs0[g] * xsg), a0)
 
         let p1 = std.simd.u8x16.load_slice(rp1, off)
-        let d1 = std.simd.u8x16.usdot(std.simd.u8x16.usdot(z4, p1 & m16, xev), p1 >> sh16, xov)
-        let sc1: f32 = rs1[g] * xsg
-        a1 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d1), std.simd.f32x4.splat(sc1), a1)
-        c1 = std.f32.fma(xsum_f, sc1, c1)
+        let l1 = u8x16_as_i8x16(std.simd.u8x16.wrapping_sub(p1 & m16, eight))
+        let h1 = u8x16_as_i8x16(std.simd.u8x16.wrapping_sub(p1 >> sh16, eight))
+        let d1 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, l1, xev), h1, xov)
+        a1 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d1), std.simd.f32x4.splat(rs1[g] * xsg), a1)
 
         let p2 = std.simd.u8x16.load_slice(rp2, off)
-        let d2 = std.simd.u8x16.usdot(std.simd.u8x16.usdot(z4, p2 & m16, xev), p2 >> sh16, xov)
-        let sc2: f32 = rs2[g] * xsg
-        a2 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d2), std.simd.f32x4.splat(sc2), a2)
-        c2 = std.f32.fma(xsum_f, sc2, c2)
+        let l2 = u8x16_as_i8x16(std.simd.u8x16.wrapping_sub(p2 & m16, eight))
+        let h2 = u8x16_as_i8x16(std.simd.u8x16.wrapping_sub(p2 >> sh16, eight))
+        let d2 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, l2, xev), h2, xov)
+        a2 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d2), std.simd.f32x4.splat(rs2[g] * xsg), a2)
 
         let p3 = std.simd.u8x16.load_slice(rp3, off)
-        let d3 = std.simd.u8x16.usdot(std.simd.u8x16.usdot(z4, p3 & m16, xev), p3 >> sh16, xov)
-        let sc3: f32 = rs3[g] * xsg
-        a3 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d3), std.simd.f32x4.splat(sc3), a3)
-        c3 = std.f32.fma(xsum_f, sc3, c3)
+        let l3 = u8x16_as_i8x16(std.simd.u8x16.wrapping_sub(p3 & m16, eight))
+        let h3 = u8x16_as_i8x16(std.simd.u8x16.wrapping_sub(p3 >> sh16, eight))
+        let d3 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, l3, xev), h3, xov)
+        a3 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d3), std.simd.f32x4.splat(rs3[g] * xsg), a3)
     }
     (
-        std.simd.f32x4.reduce_add(a0) - 8.0 * c0,
-        std.simd.f32x4.reduce_add(a1) - 8.0 * c1,
-        std.simd.f32x4.reduce_add(a2) - 8.0 * c2,
-        std.simd.f32x4.reduce_add(a3) - 8.0 * c3,
+        std.simd.f32x4.reduce_add(a0),
+        std.simd.f32x4.reduce_add(a1),
+        std.simd.f32x4.reduce_add(a2),
+        std.simd.f32x4.reduce_add(a3),
     )
 }
 
-priv fn q4_1row_usdot_inner(rp: [u8], rs: [f32], xe8: [i8], xo8: [i8], x_s: [f32], x_sums: [i32], ng: u64) -> f32 {
+@overflow(wrap)
+priv fn q4_1row_sdot_inner(rp: [u8], rs: [f32], xe8: [i8], xo8: [i8], x_s: [f32], ng: u64) -> f32 {
     let n_bytes: u64 = ng * 16
-    if rp.len() < n_bytes || xe8.len() < n_bytes || xo8.len() < n_bytes || rs.len() < ng || x_s.len() < ng || x_sums.len() < ng { return 0.0 }
+    if rp.len() < n_bytes || xe8.len() < n_bytes || xo8.len() < n_bytes || rs.len() < ng || x_s.len() < ng { return 0.0 }
     let m16 = std.simd.u8x16.splat(0x0F)
     let sh16 = std.simd.u8x16.splat(4)
+    let eight = std.simd.u8x16.splat(8)
     let z4 = std.simd.i32x4.splat(0)
     let a0 = std.simd.f32x4.splat(0.0)
-    let c0: f32 = 0.0
     for g in 0u64..ng {
         let off: u64 = g * 16
         let p0 = std.simd.u8x16.load_slice(rp, off)
-        let d0 = std.simd.u8x16.usdot(
-            std.simd.u8x16.usdot(z4, p0 & m16, std.simd.i8x16.load_slice(xe8, off)),
-            p0 >> sh16, std.simd.i8x16.load_slice(xo8, off),
+        let l0 = u8x16_as_i8x16(std.simd.u8x16.wrapping_sub(p0 & m16, eight))
+        let h0 = u8x16_as_i8x16(std.simd.u8x16.wrapping_sub(p0 >> sh16, eight))
+        let d0 = std.simd.i8x16.sdot(
+            std.simd.i8x16.sdot(z4, l0, std.simd.i8x16.load_slice(xe8, off)),
+            h0, std.simd.i8x16.load_slice(xo8, off),
         )
-        let sc0: f32 = rs[g] * x_s[g]
-        a0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d0), std.simd.f32x4.splat(sc0), a0)
-        c0 = std.f32.fma(x_sums[g].to_f32(), sc0, c0)
+        a0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d0), std.simd.f32x4.splat(rs[g] * x_s[g]), a0)
     }
-    std.simd.f32x4.reduce_add(a0) - 8.0 * c0
+    std.simd.f32x4.reduce_add(a0)
 }
 
-priv fn matvec_q4_usdot_range(
+@overflow(wrap)
+priv fn matvec_q4_sdot_range(
     w_p: [u8], w_s: [f32], half_cols: u64, ng: u64,
-    xe8: [i8], xo8: [i8], x_s: [f32], x_sums: [i32], row0: u64, mut out: [f32],
+    xe8: [i8], xo8: [i8], x_s: [f32], row0: u64, mut out: [f32],
 ) {
     let n: u64 = out.len()
     let r: u64 = 0
     while r + 4 <= n {
         let w0: u64 = (row0 + r) * half_cols
         let s0: u64 = (row0 + r) * ng
-        let (v0, v1, v2, v3) = q4_4rows_usdot_inner(
+        let (v0, v1, v2, v3) = q4_4rows_sdot_inner(
             w_p[w0..(w0 + half_cols)], w_p[(w0 + half_cols)..(w0 + 2 * half_cols)],
             w_p[(w0 + 2 * half_cols)..(w0 + 3 * half_cols)], w_p[(w0 + 3 * half_cols)..(w0 + 4 * half_cols)],
             w_s[s0..(s0 + ng)], w_s[(s0 + ng)..(s0 + 2 * ng)],
             w_s[(s0 + 2 * ng)..(s0 + 3 * ng)], w_s[(s0 + 3 * ng)..(s0 + 4 * ng)],
-            xe8, xo8, x_s, x_sums, ng,
+            xe8, xo8, x_s, ng,
         )
         out[r] = v0; out[r + 1] = v1; out[r + 2] = v2; out[r + 3] = v3
         r += 4
@@ -930,7 +944,7 @@ priv fn matvec_q4_usdot_range(
     while r < n {
         let w0: u64 = (row0 + r) * half_cols
         let s0: u64 = (row0 + r) * ng
-        out[r] = q4_1row_usdot_inner(w_p[w0..(w0 + half_cols)], w_s[s0..(s0 + ng)], xe8, xo8, x_s, x_sums, ng)
+        out[r] = q4_1row_sdot_inner(w_p[w0..(w0 + half_cols)], w_s[s0..(s0 + ng)], xe8, xo8, x_s, ng)
         r += 1
     }
 }
@@ -2129,13 +2143,13 @@ priv fn sum_expert_outs(exp_outs: [f32], top_k: u64, hidden: u64, mut out: [f32]
     }
 }
 
-/// ARM64 NEON 128-bit `u8x16.swizzle` (`vtbl`) + `u8x16.usdot` single-expert worker (zero widening, half L1 traffic!).
+/// ARM64 NEON 128-bit `u8x16.swizzle` (`tbl`) + native `i8x16.sdot` single-expert worker (zero widening, half L1 traffic!).
+@overflow(wrap)
 priv fn run_single_expert_arm_local(
     x: [f32],
     xe8: [i8],
     xo8: [i8],
     xs: [f32],
-    xsums: [i32],
     w13: inkling.quant.ExpertWeights,
     w2: inkling.quant.ExpertWeights,
     tables: inkling.quant.QuantTables,
@@ -2164,7 +2178,7 @@ priv fn run_single_expert_arm_local(
             let ep_off: u64 = e * rows * half_c
             let es_off: u64 = e * rows * ng16
             if fast_sdot {
-                moe_up_nvfp4_arm_usdot_range(ps, ss, ep_off, es_off, half_c, ng16, inter, interleaved, gs, tables.e4m3, xe8, xo8, xs, xsums, gate_cap, up_cap, fast_math, 0, mut act_s[0..inter])
+                moe_up_nvfp4_arm_sdot_range(ps, ss, ep_off, es_off, half_c, ng16, inter, interleaved, gs, tables.e4m3, xe8, xo8, xs, gate_cap, up_cap, fast_math, 0, mut act_s[0..inter])
             } else {
                 moe_up_nvfp4_f32_range(ps, ss, ep_off, es_off, half_c, ng16, inter, interleaved, gs, tables.e4m3, x, gate_cap, up_cap, fast_math, 0, mut act_s[0..inter])
             }
@@ -2192,13 +2206,12 @@ priv fn run_single_expert_arm_local(
                 let ae8_s: [i8; 1024] = [0; 1024]
                 let ao8_s: [i8; 1024] = [0; 1024]
                 let asc_s: [f32; 128] = [0.0; 128]
-                let asum_s: [i32; 128] = [0; 128]
                 inkling.quant.quantize_act_q8_16_split(
-                    act_s[0..inter], mut ae8_s[0..half_c], mut ao8_s[0..half_c], mut asc_s[0..ng16], mut asum_s[0..ng16],
+                    act_s[0..inter], mut ae8_s[0..half_c], mut ao8_s[0..half_c], mut asc_s[0..ng16],
                 )
-                moe_down_nvfp4_arm_usdot_range(
+                moe_down_nvfp4_arm_sdot_range(
                     ps, ss, ep_off, es_off, half_c, ng16, gs, tables.e4m3,
-                    ae8_s[0..half_c], ao8_s[0..half_c], asc_s[0..ng16], asum_s[0..ng16],
+                    ae8_s[0..half_c], ao8_s[0..half_c], asc_s[0..ng16],
                     0, mut dst_e,
                 )
             } else {
@@ -2210,6 +2223,121 @@ priv fn run_single_expert_arm_local(
             moe_down_mxfp8_range(data.view_of(), scales.view_of(), e * rows * cols, e * rows * ng32, cols, ng32, wt, tables, act_s[0..inter], 0, mut dst_e)
         }
         .DiskStreamed { .. } => {}
+    }
+}
+
+/// 2-barrier zero-allocation load-balanced NVFP4 MoE scheduler for arbitrary Apple Silicon core counts
+/// (3, 6, 10, 12, 14, 16 cores where 8 experts do not divide evenly across workers!).
+/// Phase 1 splits all `top_k` experts' up-projections into `top_k * splits` balanced chunks;
+/// Phase 2 splits `out[0..hidden]` into `~4 * n_threads` row-blocks accumulating all `top_k` experts directly in L1!
+@overflow(wrap)
+priv fn moe_experts_balanced_nvfp4_arm(
+    x_q16: inkling.quant.QuantActQ8,
+    w13: inkling.quant.ExpertWeights,
+    w2: inkling.quant.ExpertWeights,
+    tables: inkling.quant.QuantTables,
+    indices: [u64],
+    weights: [f32],
+    top_k: u64,
+    hidden: u64,
+    inter: u64,
+    gate_cap: f32,
+    up_cap: f32,
+    fast_math: bool,
+    n_threads: u64,
+    mut bal: inkling.quant.MoeBalancedScratch,
+    mut out: [f32],
+) needs { std.tasks.Tasks } {
+    let xe8 = x_q16.even_q.view_of()
+    let xo8 = x_q16.odd_q.view_of()
+    let xs = x_q16.scales.view_of()
+
+    // Phase 1: Balanced parallel Gate+Up+SiTU-GLU across all `top_k` experts
+    let splits: u64 = if inter >= 128 && (inter % 16) == 0 {
+        4
+    } else if inter >= 32 && (inter % 8) == 0 {
+        2
+    } else {
+        1
+    }
+    let chunk_i: u64 = inter / splits
+    let act_total: u64 = top_k * inter
+
+    match w13 {
+        .NVFP4 { rows, cols, interleaved, packed, scales, global_scale, .. } => {
+            let ps13 = packed.view_of()
+            let ss13 = scales.view_of()
+            let gs13 = global_scale.view_of()
+            let half_h: u64 = cols / 2
+            let ng_h: u64 = cols / 16
+            let exp_p_stride: u64 = rows * half_h
+            let exp_s_stride: u64 = rows * ng_h
+            std.tasks.par_for_chunks_mut(mut bal.act_all[0..act_total], chunk_i) { ci, mut dst =>
+                let k_idx: u64 = ci / splits
+                let r0: u64 = (ci % splits) * chunk_i
+                let e: u64 = indices[k_idx]
+                moe_up_nvfp4_arm_sdot_range(
+                    ps13, ss13, e * exp_p_stride, e * exp_s_stride, half_h, ng_h,
+                    inter, interleaved, gs13[e], tables.e4m3,
+                    xe8, xo8, xs, gate_cap, up_cap, fast_math, r0, mut dst,
+                )
+            }
+        }
+        _ => { return }
+    }
+
+    // Quantize all `top_k` L2-hot intermediate activations (`8 * 1152` floats ~ 10 us, zero barrier!)
+    let half_i: u64 = inter / 2
+    let ng_i: u64 = inter / 16
+    for k_idx in 0u64..top_k {
+        let a_off: u64 = k_idx * inter
+        let q_off: u64 = k_idx * half_i
+        let s_off: u64 = k_idx * ng_i
+        inkling.quant.quantize_act_q8_16_split(
+            bal.act_all[a_off..(a_off + inter)],
+            mut bal.ae8_all[q_off..(q_off + half_i)],
+            mut bal.ao8_all[q_off..(q_off + half_i)],
+            mut bal.asc_all[s_off..(s_off + ng_i)],
+        )
+    }
+
+    // Phase 2: Balanced parallel Down-projection accumulating all `top_k` experts directly into `out[0..hidden]`!
+    let raw_ch: u64 = (hidden + n_threads * 4 - 1) / (n_threads * 4)
+    let aligned_ch: u64 = ((raw_ch + 3) / 4) * 4
+    let chunk_h: u64 = if aligned_ch < 16 { 16 } else if aligned_ch > hidden { hidden } else { aligned_ch }
+    let ae8_v = bal.ae8_all.view_of()
+    let ao8_v = bal.ao8_all.view_of()
+    let asc_v = bal.asc_all.view_of()
+
+    match w2 {
+        .NVFP4 { rows, cols, packed, scales, global_scale, .. } => {
+            let ps2 = packed.view_of()
+            let ss2 = scales.view_of()
+            let gs2 = global_scale.view_of()
+            let half_c: u64 = cols / 2
+            let ng16: u64 = cols / 16
+            let exp_p_stride: u64 = rows * half_c
+            let exp_s_stride: u64 = rows * ng16
+            std.tasks.par_for_chunks_mut(mut out[0..hidden], chunk_h) { ci, mut dst =>
+                let n_out: u64 = dst.len()
+                for zi in 0u64..n_out { dst[zi] = 0.0 }
+                let r0: u64 = ci * chunk_h
+                for k_idx in 0u64..top_k {
+                    let e: u64 = indices[k_idx]
+                    let q_off: u64 = k_idx * half_i
+                    let s_off: u64 = k_idx * ng_i
+                    moe_down_nvfp4_arm_sdot_range(
+                        ps2, ss2, e * exp_p_stride, e * exp_s_stride, half_c, ng16,
+                        gs2[e] * weights[k_idx], tables.e4m3,
+                        ae8_v[q_off..(q_off + half_i)],
+                        ao8_v[q_off..(q_off + half_i)],
+                        asc_v[s_off..(s_off + ng_i)],
+                        r0, mut dst,
+                    )
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2237,10 +2365,9 @@ priv fn moe_experts_parallel(
         let xe8 = x_q16.even_q.view_of()
         let xo8 = x_q16.odd_q.view_of()
         let xs = x_q16.scales.view_of()
-        let xsums = x_q16.sums.view_of()
         std.tasks.par_for_chunks_mut(mut exp_outs[0..total], hidden) { k_idx, mut dst_e =>
             run_single_expert_arm_local(
-                x, xe8, xo8, xs, xsums,
+                x, xe8, xo8, xs,
                 w13, w2, tables,
                 indices[k_idx], weights[k_idx],
                 inter, gate_cap, up_cap, fast_sdot, fast_math,
@@ -2288,12 +2415,11 @@ priv fn moe_up_nvfp4_usdot_dispatch(
         let xe8 = x_q16.even_q.view_of()
         let xo8 = x_q16.odd_q.view_of()
         let xs = x_q16.scales.view_of()
-        let xsums = x_q16.sums.view_of()
         if !par_inter {
-            moe_up_nvfp4_arm_usdot_range(ps, ss, ep_off, es_off, half_c, ng16, inter, interleaved, gs, tables.e4m3, xe8, xo8, xs, xsums, gate_cap, up_cap, fast_math, 0, mut act_buf)
+            moe_up_nvfp4_arm_sdot_range(ps, ss, ep_off, es_off, half_c, ng16, inter, interleaved, gs, tables.e4m3, xe8, xo8, xs, gate_cap, up_cap, fast_math, 0, mut act_buf)
         } else {
             std.tasks.par_for_chunks_mut(mut act_buf, chunk_i) { ci, mut dst =>
-                moe_up_nvfp4_arm_usdot_range(ps, ss, ep_off, es_off, half_c, ng16, inter, interleaved, gs, tables.e4m3, xe8, xo8, xs, xsums, gate_cap, up_cap, fast_math, ci * chunk_i, mut dst)
+                moe_up_nvfp4_arm_sdot_range(ps, ss, ep_off, es_off, half_c, ng16, inter, interleaved, gs, tables.e4m3, xe8, xo8, xs, gate_cap, up_cap, fast_math, ci * chunk_i, mut dst)
             }
         }
     } else {
@@ -2415,8 +2541,8 @@ priv fn moe_experts_sequential(
 
 /// Executes all `top_k` active experts for a single token, fusing `gate_up + SiTU-GLU`
 /// and accumulating `sum_k weight[k] * down_proj[e_k](act_k)` in FP32.
-/// Uses single-barrier expert-parallelism (`par_for_chunks_mut` over `exp_outs`) when
-/// `n_threads > 1 && top_k >= 2 && inter <= 2048` to cut barriers 16x (zero heap allocs!).
+/// Uses 2-barrier load-balanced NVFP4 scheduling when `top_k` does not divide evenly across
+/// threads (e.g. 3, 6, 10, 12, 14, 16 Apple Silicon cores), and 1-barrier expert-parallelism otherwise (zero heap allocs!).
 pub fn moe_experts_token(
     x: [f32],
     x_q16: inkling.quant.QuantActQ8,
@@ -2436,10 +2562,17 @@ pub fn moe_experts_token(
     mut act_buf: [f32],
     mut act_q16: inkling.quant.QuantActQ8,
     mut exp_outs: [f32],
+    mut bal: inkling.quant.MoeBalancedScratch,
     mut out: [f32],
 ) needs { std.tasks.Tasks } {
     let n_threads: u64 = std.tasks.Tasks.width()
-    if n_threads > 1 && top_k >= 2 && inter <= 2048 && hidden >= 256 && exp_outs.len() >= top_k * hidden {
+    let both_nvfp4: bool = match w13 { .NVFP4 { .. } => true, _ => false } && match w2 { .NVFP4 { .. } => true, _ => false }
+    if use_arm_sdot && fast_sdot && both_nvfp4 && n_threads > 1 && top_k >= 2 && hidden >= 256 && ((top_k % n_threads) != 0 || n_threads > top_k) && bal.act_all.len() >= top_k * inter {
+        moe_experts_balanced_nvfp4_arm(
+            x_q16, w13, w2, tables, indices, weights, top_k, hidden, inter,
+            gate_cap, up_cap, fast_math, n_threads, mut bal, mut out,
+        )
+    } else if n_threads > 1 && top_k >= 2 && inter <= 2048 && hidden >= 256 && exp_outs.len() >= top_k * hidden {
         moe_experts_parallel(
             x, x_q16, w13, w2, tables, indices, weights, top_k, hidden, inter,
             gate_cap, up_cap, fast_sdot, use_arm_sdot, fast_math, mut exp_outs, mut out,
@@ -2535,12 +2668,11 @@ priv fn moe_down_nvfp4_usdot_dispatch(
     if use_arm_sdot {
         let ae8 = act_q16.even_q.view_of()
         let ao8 = act_q16.odd_q.view_of()
-        let asums = act_q16.sums.view_of()
         if !par_hidden {
-            moe_down_nvfp4_arm_usdot_range(ps, ss, ep_off, es_off, half_c, ng16, gs, tables.e4m3, ae8, ao8, as_s, asums, 0, mut out)
+            moe_down_nvfp4_arm_sdot_range(ps, ss, ep_off, es_off, half_c, ng16, gs, tables.e4m3, ae8, ao8, as_s, 0, mut out)
         } else {
             std.tasks.par_for_chunks_mut(mut out, chunk_h) { ci, mut dst =>
-                moe_down_nvfp4_arm_usdot_range(ps, ss, ep_off, es_off, half_c, ng16, gs, tables.e4m3, ae8, ao8, as_s, asums, ci * chunk_h, mut dst)
+                moe_down_nvfp4_arm_sdot_range(ps, ss, ep_off, es_off, half_c, ng16, gs, tables.e4m3, ae8, ao8, as_s, ci * chunk_h, mut dst)
             }
         }
     } else {
@@ -3114,13 +3246,13 @@ priv fn run_single_expert_from_slot(
     }
 }
 
-/// ARM64 NEON `u8x16.swizzle` + `u8x16.usdot` variant of `run_single_expert_from_slot`.
+/// ARM64 NEON `u8x16.swizzle` (`tbl`) + native `i8x16.sdot` variant of `run_single_expert_from_slot`.
+@overflow(wrap)
 priv fn run_single_expert_arm_from_slot(
     x: [f32],
     xe8: [i8],
     xo8: [i8],
     xs: [f32],
-    xsums: [i32],
     slot: inkling.cache.ExpertLruSlot,
     interleaved: bool,
     gscale_13: f32,
@@ -3143,7 +3275,7 @@ priv fn run_single_expert_arm_from_slot(
         let ps13 = slot.w13_w.view_of()
         let ss13 = slot.w13_s.view_of()
         if fast_sdot {
-            moe_up_nvfp4_arm_usdot_range(ps13, ss13, 0, 0, half_h, ng_h, inter, interleaved, gscale_13, tables.e4m3, xe8, xo8, xs, xsums, gate_cap, up_cap, fast_math, 0, mut act_s[0..inter])
+            moe_up_nvfp4_arm_sdot_range(ps13, ss13, 0, 0, half_h, ng_h, inter, interleaved, gscale_13, tables.e4m3, xe8, xo8, xs, gate_cap, up_cap, fast_math, 0, mut act_s[0..inter])
         } else {
             moe_up_nvfp4_f32_range(ps13, ss13, 0, 0, half_h, ng_h, inter, interleaved, gscale_13, tables.e4m3, x, gate_cap, up_cap, fast_math, 0, mut act_s[0..inter])
         }
@@ -3156,13 +3288,12 @@ priv fn run_single_expert_arm_from_slot(
             let ae8_s: [i8; 1024] = [0; 1024]
             let ao8_s: [i8; 1024] = [0; 1024]
             let asc_s: [f32; 128] = [0.0; 128]
-            let asum_s: [i32; 128] = [0; 128]
             inkling.quant.quantize_act_q8_16_split(
-                act_s[0..inter], mut ae8_s[0..half_i], mut ao8_s[0..half_i], mut asc_s[0..ng_i], mut asum_s[0..ng_i],
+                act_s[0..inter], mut ae8_s[0..half_i], mut ao8_s[0..half_i], mut asc_s[0..ng_i],
             )
-            moe_down_nvfp4_arm_usdot_range(
+            moe_down_nvfp4_arm_sdot_range(
                 ps2, ss2, 0, 0, half_i, ng_i, gs2w, tables.e4m3,
-                ae8_s[0..half_i], ao8_s[0..half_i], asc_s[0..ng_i], asum_s[0..ng_i],
+                ae8_s[0..half_i], ao8_s[0..half_i], asc_s[0..ng_i],
                 0, mut dst_e,
             )
         } else {
@@ -3199,13 +3330,14 @@ pub fn moe_experts_token_streamed(
     mut act_buf: [f32],
     mut act_q16: inkling.quant.QuantActQ8,
     mut exp_outs: [f32],
+    mut bal: inkling.quant.MoeBalancedScratch,
     mut out: [f32],
     mut lru: inkling.cache.ExpertLruCache,
 ) needs { std.tasks.Tasks, std.sys.Fs } fails { inkling.safetensors.StError } {
     if !w13.is_streamed() {
         moe_experts_token(
             x, x_q16, w13, w2, tables, indices, weights, top_k, hidden, inter,
-            gate_cap, up_cap, fast_sdot, use_arm_sdot, fast_math, mut act_buf, mut act_q16, mut exp_outs, mut out,
+            gate_cap, up_cap, fast_sdot, use_arm_sdot, fast_math, mut act_buf, mut act_q16, mut exp_outs, mut bal, mut out,
         )
         return
     }
@@ -3217,7 +3349,6 @@ pub fn moe_experts_token_streamed(
     let xo16 = x_q16.odd_q16.view_of()
     let xe8 = x_q16.even_q.view_of()
     let xo8 = x_q16.odd_q.view_of()
-    let xsums = x_q16.sums.view_of()
     let xs = x_q16.scales.view_of()
 
     let base: u64 = 0
@@ -3241,7 +3372,7 @@ pub fn moe_experts_token_streamed(
             if use_arm_sdot {
                 std.tasks.par_for_chunks_mut(mut exp_outs[0..wave_bytes], hidden) { j, mut dst_e =>
                     run_single_expert_arm_from_slot(
-                        x, xe8, xo8, xs, xsums,
+                        x, xe8, xo8, xs,
                         slots_v[slot_ids[j]], interleaved, g13_arr[j], g2_arr[j], weights[base + j],
                         tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math, mut dst_e,
                     )
@@ -3263,7 +3394,7 @@ pub fn moe_experts_token_streamed(
             for j in 0u64..wave_len {
                 if use_arm_sdot {
                     run_single_expert_arm_from_slot(
-                        x, xe8, xo8, xs, xsums,
+                        x, xe8, xo8, xs,
                         lru.slots[slot_ids[j]], interleaved, g13_arr[j], g2_arr[j], weights[base + j],
                         tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math, mut exp_outs[0..hidden],
                     )
@@ -3689,26 +3820,31 @@ priv fn nvfp4_1row_madd_inner(
     s0
 }
 
-/// Apple Silicon / ARM64 NEON 2-row `u8x16.swizzle` (`vtbl`) + `u8x16.usdot` + `f32x4.fma` NVFP4 kernel!
-/// Zero widening to `i16`, half L1 activation traffic (`i8`), zero horizontal reductions inside loop!
-priv fn nvfp4_2rows_usdot_inner(
-    rp0: [u8], rp1: [u8],
-    rs0: [u8], rs1: [u8],
-    e4m3_lut: [f32; 256],
-    xe8: [i8], xo8: [i8], xs: [f32], xsums: [i32],
+/// Apple Silicon / ARM64 NEON 4-row `u8x16.swizzle` (`tbl`) + native `i8x16.sdot` + `f32x4.fma` NVFP4 kernel!
+/// Uses signed `E2M1_X2_U8` (`[-12..+12]`): 1-cycle hardware `sdot` on M1/M2/M3/M4, zero bias correction,
+/// zero `e4m3_lut` stack copy, and 4x row reuse of activations (`xev`, `xov`, `xs0`, `xs1`)!
+@overflow(wrap)
+priv fn nvfp4_4rows_sdot_inner(
+    rp0: [u8], rp1: [u8], rp2: [u8], rp3: [u8],
+    rs0: [u8], rs1: [u8], rs2: [u8], rs3: [u8],
+    e4m3_lut: [f32],
+    xe8: [i8], xo8: [i8], xs: [f32],
     ng16: u64,
-) -> (f32, f32) {
+) -> (f32, f32, f32, f32) {
     let n_bytes: u64 = ng16 * 8
-    if rp0.len() < n_bytes || rp1.len() < n_bytes || xe8.len() < n_bytes || xo8.len() < n_bytes { return (0.0, 0.0) }
-    if rs0.len() < ng16 || rs1.len() < ng16 || xs.len() < ng16 || xsums.len() < ng16 { return (0.0, 0.0) }
+    if rp0.len() < n_bytes || rp1.len() < n_bytes || rp2.len() < n_bytes || rp3.len() < n_bytes { return (0.0, 0.0, 0.0, 0.0) }
+    if xe8.len() < n_bytes || xo8.len() < n_bytes || e4m3_lut.len() < 256 { return (0.0, 0.0, 0.0, 0.0) }
+    if rs0.len() < ng16 || rs1.len() < ng16 || rs2.len() < ng16 || rs3.len() < ng16 || xs.len() < ng16 { return (0.0, 0.0, 0.0, 0.0) }
 
     let m16 = std.simd.u8x16.splat(0x0F)
     let sh16 = std.simd.u8x16.splat(4)
-    let lut16 = std.simd.u8x16.from_array(inkling.quant.E2M1_X2_PLUS12_U8)
+    let lut16 = std.simd.u8x16.from_array(inkling.quant.E2M1_X2_U8)
     let z4 = std.simd.i32x4.splat(0)
 
-    let acc0 = std.simd.f32x4.splat(0.0); let corr0: f32 = 0.0
-    let acc1 = std.simd.f32x4.splat(0.0); let corr1: f32 = 0.0
+    let acc0 = std.simd.f32x4.splat(0.0)
+    let acc1 = std.simd.f32x4.splat(0.0)
+    let acc2 = std.simd.f32x4.splat(0.0)
+    let acc3 = std.simd.f32x4.splat(0.0)
     let g: u64 = 0
     while g + 2 <= ng16 {
         let off: u64 = g * 8
@@ -3716,31 +3852,115 @@ priv fn nvfp4_2rows_usdot_inner(
         let xov = std.simd.i8x16.load_slice(xo8, off)
         let xs0: f32 = xs[g]
         let xs1: f32 = xs[g + 1]
-        let xsum0: f32 = xsums[g].to_f32()
-        let xsum1: f32 = xsums[g + 1].to_f32()
 
         let pk0 = std.simd.u8x16.load_slice(rp0, off)
-        let w0l = std.simd.u8x16.swizzle(lut16, pk0 & m16)
-        let w0h = std.simd.u8x16.swizzle(lut16, pk0 >> sh16)
-        let d0 = std.simd.u8x16.usdot(std.simd.u8x16.usdot(z4, w0l, xev), w0h, xov)
+        let w0l = u8x16_as_i8x16(std.simd.u8x16.swizzle(lut16, pk0 & m16))
+        let w0h = u8x16_as_i8x16(std.simd.u8x16.swizzle(lut16, pk0 >> sh16))
+        let d0 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w0l, xev), w0h, xov)
         let s0a: f32 = e4m3_lut[rs0[g].to_u64()] * xs0
         let s0b: f32 = e4m3_lut[rs0[g + 1].to_u64()] * xs1
         acc0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d0), std.simd.f32x4.from_array([s0a, s0a, s0b, s0b]), acc0)
-        corr0 = std.f32.fma(xsum0, s0a, std.f32.fma(xsum1, s0b, corr0))
 
         let pk1 = std.simd.u8x16.load_slice(rp1, off)
-        let w1l = std.simd.u8x16.swizzle(lut16, pk1 & m16)
-        let w1h = std.simd.u8x16.swizzle(lut16, pk1 >> sh16)
-        let d1 = std.simd.u8x16.usdot(std.simd.u8x16.usdot(z4, w1l, xev), w1h, xov)
+        let w1l = u8x16_as_i8x16(std.simd.u8x16.swizzle(lut16, pk1 & m16))
+        let w1h = u8x16_as_i8x16(std.simd.u8x16.swizzle(lut16, pk1 >> sh16))
+        let d1 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w1l, xev), w1h, xov)
         let s1a: f32 = e4m3_lut[rs1[g].to_u64()] * xs0
         let s1b: f32 = e4m3_lut[rs1[g + 1].to_u64()] * xs1
         acc1 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d1), std.simd.f32x4.from_array([s1a, s1a, s1b, s1b]), acc1)
-        corr1 = std.f32.fma(xsum0, s1a, std.f32.fma(xsum1, s1b, corr1))
+
+        let pk2 = std.simd.u8x16.load_slice(rp2, off)
+        let w2l = u8x16_as_i8x16(std.simd.u8x16.swizzle(lut16, pk2 & m16))
+        let w2h = u8x16_as_i8x16(std.simd.u8x16.swizzle(lut16, pk2 >> sh16))
+        let d2 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w2l, xev), w2h, xov)
+        let s2a: f32 = e4m3_lut[rs2[g].to_u64()] * xs0
+        let s2b: f32 = e4m3_lut[rs2[g + 1].to_u64()] * xs1
+        acc2 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d2), std.simd.f32x4.from_array([s2a, s2a, s2b, s2b]), acc2)
+
+        let pk3 = std.simd.u8x16.load_slice(rp3, off)
+        let w3l = u8x16_as_i8x16(std.simd.u8x16.swizzle(lut16, pk3 & m16))
+        let w3h = u8x16_as_i8x16(std.simd.u8x16.swizzle(lut16, pk3 >> sh16))
+        let d3 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w3l, xev), w3h, xov)
+        let s3a: f32 = e4m3_lut[rs3[g].to_u64()] * xs0
+        let s3b: f32 = e4m3_lut[rs3[g + 1].to_u64()] * xs1
+        acc3 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d3), std.simd.f32x4.from_array([s3a, s3a, s3b, s3b]), acc3)
 
         g += 2
     }
-    let s0: f32 = std.simd.f32x4.reduce_add(acc0) - 12.0 * corr0
-    let s1: f32 = std.simd.f32x4.reduce_add(acc1) - 12.0 * corr1
+    let v0: f32 = std.simd.f32x4.reduce_add(acc0)
+    let v1: f32 = std.simd.f32x4.reduce_add(acc1)
+    let v2: f32 = std.simd.f32x4.reduce_add(acc2)
+    let v3: f32 = std.simd.f32x4.reduce_add(acc3)
+    while g < ng16 {
+        let off: u64 = g * 8
+        let a0i: i32 = 0; let a1i: i32 = 0; let a2i: i32 = 0; let a3i: i32 = 0
+        for p in 0u64..8u64 {
+            let xe_v: i32 = xe8[off + p].to_i32()
+            let xo_v: i32 = xo8[off + p].to_i32()
+            let b0: u8 = rp0[off + p]; let b1: u8 = rp1[off + p]
+            let b2: u8 = rp2[off + p]; let b3: u8 = rp3[off + p]
+            a0i += inkling.quant.E2M1_X2_I8[(b0 & 0x0F).to_u64()].to_i32() * xe_v + inkling.quant.E2M1_X2_I8[(b0 >> 4).to_u64()].to_i32() * xo_v
+            a1i += inkling.quant.E2M1_X2_I8[(b1 & 0x0F).to_u64()].to_i32() * xe_v + inkling.quant.E2M1_X2_I8[(b1 >> 4).to_u64()].to_i32() * xo_v
+            a2i += inkling.quant.E2M1_X2_I8[(b2 & 0x0F).to_u64()].to_i32() * xe_v + inkling.quant.E2M1_X2_I8[(b2 >> 4).to_u64()].to_i32() * xo_v
+            a3i += inkling.quant.E2M1_X2_I8[(b3 & 0x0F).to_u64()].to_i32() * xe_v + inkling.quant.E2M1_X2_I8[(b3 >> 4).to_u64()].to_i32() * xo_v
+        }
+        let xsg: f32 = xs[g]
+        v0 = std.f32.fma(a0i.to_f32(), e4m3_lut[rs0[g].to_u64()] * xsg, v0)
+        v1 = std.f32.fma(a1i.to_f32(), e4m3_lut[rs1[g].to_u64()] * xsg, v1)
+        v2 = std.f32.fma(a2i.to_f32(), e4m3_lut[rs2[g].to_u64()] * xsg, v2)
+        v3 = std.f32.fma(a3i.to_f32(), e4m3_lut[rs3[g].to_u64()] * xsg, v3)
+        g += 1
+    }
+    (v0, v1, v2, v3)
+}
+
+@overflow(wrap)
+priv fn nvfp4_2rows_sdot_inner(
+    rp0: [u8], rp1: [u8],
+    rs0: [u8], rs1: [u8],
+    e4m3_lut: [f32],
+    xe8: [i8], xo8: [i8], xs: [f32],
+    ng16: u64,
+) -> (f32, f32) {
+    let n_bytes: u64 = ng16 * 8
+    if rp0.len() < n_bytes || rp1.len() < n_bytes || xe8.len() < n_bytes || xo8.len() < n_bytes || e4m3_lut.len() < 256 { return (0.0, 0.0) }
+    if rs0.len() < ng16 || rs1.len() < ng16 || xs.len() < ng16 { return (0.0, 0.0) }
+
+    let m16 = std.simd.u8x16.splat(0x0F)
+    let sh16 = std.simd.u8x16.splat(4)
+    let lut16 = std.simd.u8x16.from_array(inkling.quant.E2M1_X2_U8)
+    let z4 = std.simd.i32x4.splat(0)
+
+    let acc0 = std.simd.f32x4.splat(0.0)
+    let acc1 = std.simd.f32x4.splat(0.0)
+    let g: u64 = 0
+    while g + 2 <= ng16 {
+        let off: u64 = g * 8
+        let xev = std.simd.i8x16.load_slice(xe8, off)
+        let xov = std.simd.i8x16.load_slice(xo8, off)
+        let xs0: f32 = xs[g]
+        let xs1: f32 = xs[g + 1]
+
+        let pk0 = std.simd.u8x16.load_slice(rp0, off)
+        let w0l = u8x16_as_i8x16(std.simd.u8x16.swizzle(lut16, pk0 & m16))
+        let w0h = u8x16_as_i8x16(std.simd.u8x16.swizzle(lut16, pk0 >> sh16))
+        let d0 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w0l, xev), w0h, xov)
+        let s0a: f32 = e4m3_lut[rs0[g].to_u64()] * xs0
+        let s0b: f32 = e4m3_lut[rs0[g + 1].to_u64()] * xs1
+        acc0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d0), std.simd.f32x4.from_array([s0a, s0a, s0b, s0b]), acc0)
+
+        let pk1 = std.simd.u8x16.load_slice(rp1, off)
+        let w1l = u8x16_as_i8x16(std.simd.u8x16.swizzle(lut16, pk1 & m16))
+        let w1h = u8x16_as_i8x16(std.simd.u8x16.swizzle(lut16, pk1 >> sh16))
+        let d1 = std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w1l, xev), w1h, xov)
+        let s1a: f32 = e4m3_lut[rs1[g].to_u64()] * xs0
+        let s1b: f32 = e4m3_lut[rs1[g + 1].to_u64()] * xs1
+        acc1 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d1), std.simd.f32x4.from_array([s1a, s1a, s1b, s1b]), acc1)
+
+        g += 2
+    }
+    let s0: f32 = std.simd.f32x4.reduce_add(acc0)
+    let s1: f32 = std.simd.f32x4.reduce_add(acc1)
     while g < ng16 {
         let off: u64 = g * 8
         let a0i: i32 = 0
@@ -3760,35 +3980,34 @@ priv fn nvfp4_2rows_usdot_inner(
     (s0, s1)
 }
 
-priv fn nvfp4_1row_usdot_inner(
-    rp: [u8], rs: [u8], e4m3_lut: [f32; 256],
-    xe8: [i8], xo8: [i8], xs: [f32], xsums: [i32], ng16: u64,
+@overflow(wrap)
+priv fn nvfp4_1row_sdot_inner(
+    rp: [u8], rs: [u8], e4m3_lut: [f32],
+    xe8: [i8], xo8: [i8], xs: [f32], ng16: u64,
 ) -> f32 {
     let n_bytes: u64 = ng16 * 8
-    if rp.len() < n_bytes || xe8.len() < n_bytes || xo8.len() < n_bytes || rs.len() < ng16 || xs.len() < ng16 || xsums.len() < ng16 { return 0.0 }
+    if rp.len() < n_bytes || xe8.len() < n_bytes || xo8.len() < n_bytes || rs.len() < ng16 || xs.len() < ng16 || e4m3_lut.len() < 256 { return 0.0 }
     let m16 = std.simd.u8x16.splat(0x0F)
     let sh16 = std.simd.u8x16.splat(4)
-    let lut16 = std.simd.u8x16.from_array(inkling.quant.E2M1_X2_PLUS12_U8)
+    let lut16 = std.simd.u8x16.from_array(inkling.quant.E2M1_X2_U8)
     let z4 = std.simd.i32x4.splat(0)
     let acc0 = std.simd.f32x4.splat(0.0)
-    let corr0: f32 = 0.0
     let g: u64 = 0
     while g + 2 <= ng16 {
         let off: u64 = g * 8
         let pk0 = std.simd.u8x16.load_slice(rp, off)
-        let w0l = std.simd.u8x16.swizzle(lut16, pk0 & m16)
-        let w0h = std.simd.u8x16.swizzle(lut16, pk0 >> sh16)
-        let d0 = std.simd.u8x16.usdot(
-            std.simd.u8x16.usdot(z4, w0l, std.simd.i8x16.load_slice(xe8, off)),
+        let w0l = u8x16_as_i8x16(std.simd.u8x16.swizzle(lut16, pk0 & m16))
+        let w0h = u8x16_as_i8x16(std.simd.u8x16.swizzle(lut16, pk0 >> sh16))
+        let d0 = std.simd.i8x16.sdot(
+            std.simd.i8x16.sdot(z4, w0l, std.simd.i8x16.load_slice(xe8, off)),
             w0h, std.simd.i8x16.load_slice(xo8, off),
         )
         let s0a: f32 = e4m3_lut[rs[g].to_u64()] * xs[g]
         let s0b: f32 = e4m3_lut[rs[g + 1].to_u64()] * xs[g + 1]
         acc0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(d0), std.simd.f32x4.from_array([s0a, s0a, s0b, s0b]), acc0)
-        corr0 = std.f32.fma(xsums[g].to_f32(), s0a, std.f32.fma(xsums[g + 1].to_f32(), s0b, corr0))
         g += 2
     }
-    let s0: f32 = std.simd.f32x4.reduce_add(acc0) - 12.0 * corr0
+    let s0: f32 = std.simd.f32x4.reduce_add(acc0)
     while g < ng16 {
         let off: u64 = g * 8
         let a0i: i32 = 0
@@ -3802,15 +4021,43 @@ priv fn nvfp4_1row_usdot_inner(
     s0
 }
 
-priv fn moe_up_nvfp4_arm_usdot_range(
+@overflow(wrap)
+priv fn moe_up_nvfp4_arm_sdot_range(
     ps: [u8], ss: [u8], ep_off: u64, es_off: u64, half_c: u64, ng16: u64,
-    inter: u64, interleaved: bool, gscale: f32, e4m3_lut: [f32; 256],
-    xe8: [i8], xo8: [i8], xs: [f32], xsums: [i32],
+    inter: u64, interleaved: bool, gscale: f32, e4m3_lut: [f32],
+    xe8: [i8], xo8: [i8], xs: [f32],
     gate_cap: f32, up_cap: f32, fast_math: bool, row0: u64, mut dst: [f32],
 ) {
     let n: u64 = dst.len()
     let half_gs: f32 = gscale * 0.5
-    for i in 0u64..n {
+    let i: u64 = 0
+    while i + 2 <= n {
+        let r0: u64 = row0 + i
+        let r1: u64 = r0 + 1
+        let g0_row: u64 = if interleaved { 2 * r0 } else { r0 }
+        let u0_row: u64 = if interleaved { 2 * r0 + 1 } else { inter + r0 }
+        let g1_row: u64 = if interleaved { 2 * r1 } else { r1 }
+        let u1_row: u64 = if interleaved { 2 * r1 + 1 } else { inter + r1 }
+        let pg0: u64 = ep_off + g0_row * half_c
+        let pu0: u64 = ep_off + u0_row * half_c
+        let pg1: u64 = ep_off + g1_row * half_c
+        let pu1: u64 = ep_off + u1_row * half_c
+        let sg0: u64 = es_off + g0_row * ng16
+        let su0: u64 = es_off + u0_row * ng16
+        let sg1: u64 = es_off + g1_row * ng16
+        let su1: u64 = es_off + u1_row * ng16
+        let (g0_raw, u0_raw, g1_raw, u1_raw) = nvfp4_4rows_sdot_inner(
+            ps[pg0..(pg0 + half_c)], ps[pu0..(pu0 + half_c)],
+            ps[pg1..(pg1 + half_c)], ps[pu1..(pu1 + half_c)],
+            ss[sg0..(sg0 + ng16)], ss[su0..(su0 + ng16)],
+            ss[sg1..(sg1 + ng16)], ss[su1..(su1 + ng16)],
+            e4m3_lut, xe8, xo8, xs, ng16,
+        )
+        dst[i] = situ_glu(g0_raw * half_gs, u0_raw * half_gs, gate_cap, up_cap, fast_math)
+        dst[i + 1] = situ_glu(g1_raw * half_gs, u1_raw * half_gs, gate_cap, up_cap, fast_math)
+        i += 2
+    }
+    while i < n {
         let r: u64 = row0 + i
         let g_row: u64 = if interleaved { 2 * r } else { r }
         let u_row: u64 = if interleaved { 2 * r + 1 } else { inter + r }
@@ -3818,33 +4065,58 @@ priv fn moe_up_nvfp4_arm_usdot_range(
         let pu: u64 = ep_off + u_row * half_c
         let sg: u64 = es_off + g_row * ng16
         let su: u64 = es_off + u_row * ng16
-        let (g_raw, u_raw) = nvfp4_2rows_usdot_inner(
+        let (g_raw, u_raw) = nvfp4_2rows_sdot_inner(
             ps[pg..(pg + half_c)], ps[pu..(pu + half_c)],
             ss[sg..(sg + ng16)], ss[su..(su + ng16)],
-            e4m3_lut, xe8, xo8, xs, xsums, ng16,
+            e4m3_lut, xe8, xo8, xs, ng16,
         )
         dst[i] = situ_glu(g_raw * half_gs, u_raw * half_gs, gate_cap, up_cap, fast_math)
+        i += 1
     }
 }
 
-priv fn moe_down_nvfp4_arm_usdot_range(
+@overflow(wrap)
+priv fn moe_down_nvfp4_arm_sdot_range(
     ps: [u8], ss: [u8], ep_off: u64, es_off: u64, half_c: u64, ng16: u64,
-    gscale_wt: f32, e4m3_lut: [f32; 256],
-    ae8: [i8], ao8: [i8], as_s: [f32], asums: [i32], row0: u64, mut dst: [f32],
+    gscale_wt: f32, e4m3_lut: [f32],
+    ae8: [i8], ao8: [i8], as_s: [f32], row0: u64, mut dst: [f32],
 ) {
     let n: u64 = dst.len()
     let half_gw: f32 = gscale_wt * 0.5
     let i: u64 = 0
+    while i + 4 <= n {
+        let r0: u64 = row0 + i
+        let p0: u64 = ep_off + r0 * half_c
+        let p1: u64 = p0 + half_c
+        let p2: u64 = p1 + half_c
+        let p3: u64 = p2 + half_c
+        let s0: u64 = es_off + r0 * ng16
+        let s1: u64 = s0 + ng16
+        let s2: u64 = s1 + ng16
+        let s3: u64 = s2 + ng16
+        let (v0, v1, v2, v3) = nvfp4_4rows_sdot_inner(
+            ps[p0..(p0 + half_c)], ps[p1..(p1 + half_c)],
+            ps[p2..(p2 + half_c)], ps[p3..(p3 + half_c)],
+            ss[s0..(s0 + ng16)], ss[s1..(s1 + ng16)],
+            ss[s2..(s2 + ng16)], ss[s3..(s3 + ng16)],
+            e4m3_lut, ae8, ao8, as_s, ng16,
+        )
+        dst[i] = std.f32.fma(v0, half_gw, dst[i])
+        dst[i + 1] = std.f32.fma(v1, half_gw, dst[i + 1])
+        dst[i + 2] = std.f32.fma(v2, half_gw, dst[i + 2])
+        dst[i + 3] = std.f32.fma(v3, half_gw, dst[i + 3])
+        i += 4
+    }
     while i + 2 <= n {
         let r0: u64 = row0 + i
         let p0: u64 = ep_off + r0 * half_c
         let p1: u64 = p0 + half_c
         let s0: u64 = es_off + r0 * ng16
         let s1: u64 = s0 + ng16
-        let (v0, v1) = nvfp4_2rows_usdot_inner(
+        let (v0, v1) = nvfp4_2rows_sdot_inner(
             ps[p0..(p0 + half_c)], ps[p1..(p1 + half_c)],
             ss[s0..(s0 + ng16)], ss[s1..(s1 + ng16)],
-            e4m3_lut, ae8, ao8, as_s, asums, ng16,
+            e4m3_lut, ae8, ao8, as_s, ng16,
         )
         dst[i] = std.f32.fma(v0, half_gw, dst[i])
         dst[i + 1] = std.f32.fma(v1, half_gw, dst[i + 1])
@@ -3854,7 +4126,7 @@ priv fn moe_down_nvfp4_arm_usdot_range(
         let r: u64 = row0 + i
         let p0: u64 = ep_off + r * half_c
         let s0: u64 = es_off + r * ng16
-        let v: f32 = nvfp4_1row_usdot_inner(ps[p0..(p0 + half_c)], ss[s0..(s0 + ng16)], e4m3_lut, ae8, ao8, as_s, asums, ng16)
+        let v: f32 = nvfp4_1row_sdot_inner(ps[p0..(p0 + half_c)], ss[s0..(s0 + ng16)], e4m3_lut, ae8, ao8, as_s, ng16)
         dst[i] = std.f32.fma(v, half_gw, dst[i])
         i += 1
     }
@@ -4774,17 +5046,18 @@ test "DiskStreamed bounded 2-slot ExpertLruCache matches in-RAM NVFP4 bit-exact 
         let act_buf: Vec<f32> = Vec.filled(inter, 0.0f32)
         let act_q16 = inkling.quant.QuantActQ8.with_len(inter, 16)
         let exp_outs: Vec<f32> = Vec.filled(top_k * hidden, 0.0f32)
+        let bal_t = inkling.quant.MoeBalancedScratch.new(top_k, inter)
         let out_ram: Vec<f32> = Vec.filled(hidden, 0.0f32)
         let out_disk: Vec<f32> = Vec.filled(hidden, 0.0f32)
         let lru = inkling.cache.ExpertLruCache.with_slots(2)
 
         moe_experts_token(
             x.view_of(), xq16, ram_w13, ram_w2, tables, idx1, wt1, top_k, hidden, inter,
-            4.0, 25.0, true, false, false, mut act_buf, mut act_q16, mut exp_outs, mut out_ram,
+            4.0, 25.0, true, false, false, mut act_buf, mut act_q16, mut exp_outs, mut bal_t, mut out_ram,
         )
         moe_experts_token_streamed(
             0, x.view_of(), xq16, disk_w13, disk_w2, tables, idx1, wt1, top_k, hidden, inter,
-            4.0, 25.0, true, false, false, mut act_buf, mut act_q16, mut exp_outs, mut out_disk, mut lru,
+            4.0, 25.0, true, false, false, mut act_buf, mut act_q16, mut exp_outs, mut bal_t, mut out_disk, mut lru,
         )?
         assert lru.slots.len() == 2
         assert lru.misses == 3
@@ -4797,7 +5070,7 @@ test "DiskStreamed bounded 2-slot ExpertLruCache matches in-RAM NVFP4 bit-exact 
         let wt_hit: [f32; 2] = [0.6, 0.4]
         moe_experts_token_streamed(
             0, x.view_of(), xq16, disk_w13, disk_w2, tables, idx_hit, wt_hit, 2, hidden, inter,
-            4.0, 25.0, true, false, false, mut act_buf, mut act_q16, mut exp_outs, mut out_disk, mut lru,
+            4.0, 25.0, true, false, false, mut act_buf, mut act_q16, mut exp_outs, mut bal_t, mut out_disk, mut lru,
         )?
         assert lru.hits == 2
 
@@ -4838,7 +5111,7 @@ test "Apple Silicon ARM64 sdot/usdot kernels match AVX2 madd bit-exact and Q4 GQ
         for i in 0u64..(rows * cols) { w_f32.push(std.f32.sin((i % 97).to_f32() * 0.13) * 0.6) }
         for i in 0u64..cols { x.push(std.f32.cos(i.to_f32() * 0.17) * 1.1) }
 
-        // 1. Q8_32 and Q4_32: ARM64 sdot/usdot vs AVX2 madd exact integer identity (< 1e-4)
+        // 1. Q8_32 and Q4_32: ARM64 native i8x16.sdot vs AVX2 madd exact integer identity (< 1e-4)
         let m_q8 = inkling.quant.quantize_dense_q8_32(w_f32.view_of(), rows, cols)
         let m_q4 = inkling.quant.quantize_dense_q4_32(w_f32.view_of(), rows, cols)
         let xq32 = inkling.quant.QuantActQ8.with_len(cols, 32)
@@ -4856,27 +5129,31 @@ test "Apple Silicon ARM64 sdot/usdot kernels match AVX2 madd bit-exact and Q4 GQ
             assert std.f32.abs(y_q4_madd[r] - y_q4_arm[r]) < 1.0e-4
         }
 
-        // 2. NVFP4 MoE experts: ARM64 swizzle+usdot vs AVX2 swizzle+madd exact integer identity (< 1e-4)
-        let w13_src: Vec<f32> = Vec.with_capacity<f32>(2 * 64 * 64)
-        for i in 0u64..(2 * 64 * 64) { w13_src.push(std.f32.sin((i % 97).to_f32() * 0.13) * 0.6) }
-        let ew13 = inkling.quant.quantize_experts_nvfp4(w13_src.view_of(), 1, 128, 64, true)
-        let w2_src: Vec<f32> = Vec.with_capacity<f32>(64 * 64)
-        for i in 0u64..(64 * 64) { w2_src.push(std.f32.cos((i % 83).to_f32() * 0.15) * 0.5) }
-        let ew2 = inkling.quant.quantize_experts_nvfp4(w2_src.view_of(), 1, 64, 64, false)
+        // 2. NVFP4 MoE experts: 4-row ARM64 swizzle+sdot + 2-barrier load-balanced vs AVX2 swizzle+madd (< 1e-4)
+        let w13_src: Vec<f32> = Vec.with_capacity<f32>(3 * 2 * 64 * 64)
+        for i in 0u64..(3 * 2 * 64 * 64) { w13_src.push(std.f32.sin((i % 97).to_f32() * 0.13) * 0.6) }
+        let ew13 = inkling.quant.quantize_experts_nvfp4(w13_src.view_of(), 3, 128, 64, true)
+        let w2_src: Vec<f32> = Vec.with_capacity<f32>(3 * 64 * 64)
+        for i in 0u64..(3 * 64 * 64) { w2_src.push(std.f32.cos((i % 83).to_f32() * 0.15) * 0.5) }
+        let ew2 = inkling.quant.quantize_experts_nvfp4(w2_src.view_of(), 3, 64, 64, false)
         let x64: [f32] = x[0..64]
         let xq16 = inkling.quant.QuantActQ8.with_len(64, 16)
         inkling.quant.quantize_act_q8_full(x64, mut xq16)
-        let idx: [u64; 1] = [0]
-        let wts: [f32; 1] = [1.0]
+        let idx: [u64; 3] = [2, 0, 1]
+        let wts: [f32; 3] = [0.5, 0.3, 0.2]
         let ab: Vec<f32> = Vec.filled(64, 0.0f32)
         let aq16 = inkling.quant.QuantActQ8.with_len(64, 16)
-        let eo: Vec<f32> = Vec.filled(64, 0.0f32)
+        let eo: Vec<f32> = Vec.filled(3 * 64, 0.0f32)
+        let bal_s = inkling.quant.MoeBalancedScratch.new(3, 64)
         let out_madd: Vec<f32> = Vec.filled(64, 0.0f32)
         let out_arm: Vec<f32> = Vec.filled(64, 0.0f32)
-        moe_experts_token(x64, xq16, ew13, ew2, tables, idx, wts, 1, 64, 64, 4.0, 25.0, true, false, false, mut ab, mut aq16, mut eo, mut out_madd)
-        moe_experts_token(x64, xq16, ew13, ew2, tables, idx, wts, 1, 64, 64, 4.0, 25.0, true, true, false, mut ab, mut aq16, mut eo, mut out_arm)
+        let out_bal: Vec<f32> = Vec.filled(64, 0.0f32)
+        moe_experts_token(x64, xq16, ew13, ew2, tables, idx, wts, 3, 64, 64, 4.0, 25.0, true, false, false, mut ab, mut aq16, mut eo, mut bal_s, mut out_madd)
+        moe_experts_token(x64, xq16, ew13, ew2, tables, idx, wts, 3, 64, 64, 4.0, 25.0, true, true, false, mut ab, mut aq16, mut eo, mut bal_s, mut out_arm)
+        moe_experts_balanced_nvfp4_arm(xq16, ew13, ew2, tables, idx, wts, 3, 64, 64, 4.0, 25.0, false, 3, mut bal_s, mut out_bal)
         for d in 0u64..64u64 {
             assert std.f32.abs(out_madd[d] - out_arm[d]) < 1.0e-4
+            assert std.f32.abs(out_madd[d] - out_bal[d]) < 1.0e-4
         }
 
         // 3. Q4 Full-Attention KV Cache vs Exact F32 Full-Attention GQA

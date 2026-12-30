@@ -204,7 +204,28 @@ pub fn quantize_act_q8_full(src: [f32], mut dst: QuantActQ8) {
     }
 }
 
+/// Pre-allocated L2-resident scratch for 2-barrier load-balanced MoE parallelism
+/// across arbitrary core counts (e.g. 3, 6, 10, 12, 14, 16 Apple Silicon cores) with zero heap allocs.
+pub struct MoeBalancedScratch {
+    pub act_all: Vec<f32>
+    pub ae8_all: Vec<i8>
+    pub ao8_all: Vec<i8>
+    pub asc_all: Vec<f32>
+}
+
+pub fn MoeBalancedScratch.new(top_k: u64, inter: u64) -> MoeBalancedScratch {
+    let half_i: u64 = inter / 2
+    let ng16: u64 = (inter + 15) / 16
+    MoeBalancedScratch {
+        act_all: Vec.filled(top_k * inter, 0.0f32),
+        ae8_all: Vec.filled(top_k * half_i, 0i8),
+        ao8_all: Vec.filled(top_k * half_i, 0i8),
+        asc_all: Vec.filled(top_k * ng16, 0.0f32),
+    }
+}
+
 /// Zero-allocation Q8_16 pre-widened `i16` quantization into caller-owned stack/batch slices (for NVFP4 `i16x16.madd`).
+@overflow(wrap)
 pub fn quantize_act_q8_16_i16(
     src: [f32],
     mut even_q16: [i16],
@@ -236,6 +257,7 @@ pub fn quantize_act_q8_16_i16(
 }
 
 /// Zero-allocation Q8_32 contiguous pre-widened `i16` quantization (for Q8_32 `i16x16.madd` & MessageGate).
+@overflow(wrap)
 pub fn quantize_act_q8_32_i16(
     src: [f32],
     mut data16: [i16],
@@ -265,6 +287,7 @@ pub fn quantize_act_q8_32_i16(
 }
 
 /// Zero-allocation Q8_32 split even/odd pre-widened `i16` quantization (for Q4_32 `i16x16.madd` batch).
+@overflow(wrap)
 pub fn quantize_act_q8_32_split_i16(
     src: [f32],
     mut even_q16: [i16],
@@ -297,17 +320,17 @@ pub fn quantize_act_q8_32_split_i16(
     }
 }
 
-/// Zero-allocation Q8_16 quantization directly into caller-owned stack slices (legacy i8 split).
+/// Zero-allocation Q8_16 split even/odd `i8` quantization into caller-owned slices (for Apple Silicon `i8x16.sdot`).
+@overflow(wrap)
 pub fn quantize_act_q8_16_split(
     src: [f32],
     mut even_q: [i8],
     mut odd_q: [i8],
     mut scales: [f32],
-    mut sums: [i32],
 ) {
     let n: u64 = src.len()
     let ng: u64 = n / 16
-    if even_q.len() < ng * 8 || odd_q.len() < ng * 8 || scales.len() < ng || sums.len() < ng {
+    if even_q.len() < ng * 8 || odd_q.len() < ng * 8 || scales.len() < ng {
         return
     }
     let g: u64 = 0
@@ -318,16 +341,13 @@ pub fn quantize_act_q8_16_split(
         let amax: f32 = std.simd.f32x8.reduce_max(std.simd.f32x8.max(v0, v1))
         scales[g] = amax / 127.0
         let inv: f32 = if amax > 1.0e-30 { 127.0 / amax } else { 0.0 }
-        let bsum: i32 = 0
         let hbase: u64 = g * 8
         for p in 0u64..8u64 {
             let q0i: i32 = std.f32.to_i32_sat(std.f32.clamp(std.f32.round(src[base + 2 * p] * inv), -127.0, 127.0))
             let q1i: i32 = std.f32.to_i32_sat(std.f32.clamp(std.f32.round(src[base + 2 * p + 1] * inv), -127.0, 127.0))
             even_q[hbase + p] = q0i.to_i8()
             odd_q[hbase + p] = q1i.to_i8()
-            bsum += q0i + q1i
         }
-        sums[g] = bsum
         g += 1
     }
 }

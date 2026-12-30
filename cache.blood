@@ -674,6 +674,7 @@ pub struct ScratchArena {
     pub x_q16: inkling.quant.QuantActQ8
     pub o_q32: inkling.quant.QuantActQ8
     pub act_q16: inkling.quant.QuantActQ8
+    pub moe_bal: inkling.quant.MoeBalancedScratch
     // 4 captured hidden states for DSpark MTP (`[visit5, visit23, visit41, visit48]`)
     pub captured: Vec<f32>
 }
@@ -745,6 +746,7 @@ pub fn ScratchArena.new(cfg: inkling.config.InklingConfig) -> ScratchArena {
         x_q16: inkling.quant.QuantActQ8.with_len(h, 16),
         o_q32: inkling.quant.QuantActQ8.with_len(q_dim, 32),
         act_q16: inkling.quant.QuantActQ8.with_len(cfg.intermediate_size, 16),
+        moe_bal: inkling.quant.MoeBalancedScratch.new(cfg.num_experts_per_tok, cfg.intermediate_size),
         captured: Vec.filled(4 * h, 0.0f32),
     }
 }

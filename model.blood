@@ -643,6 +643,7 @@ priv fn run_layer_token(
         mut arena.moe_act,
         mut arena.act_q16,
         mut arena.moe_exp_outs,
+        mut arena.moe_bal,
         mut arena.moe_out,
     )
     run_layer_token_post_moe(m, layer, conv_slot, mut cache, mut arena)
@@ -688,6 +689,7 @@ priv fn run_layer_token_streaming(
         mut arena.moe_act,
         mut arena.act_q16,
         mut arena.moe_exp_outs,
+        mut arena.moe_bal,
         mut arena.moe_out,
         mut cache.expert_lru,
     )?
@@ -1233,7 +1235,7 @@ priv fn run_layer_token_profiled(
         arena.router_indices.view_of(), arena.router_weights.view_of(),
         cfg.num_experts_per_tok, h, cfg.intermediate_size,
         cfg.mlp_gate_softcap, cfg.mlp_up_softcap, rt.fast_sdot, rt.use_arm_sdot, rt.use_fast_math,
-        mut arena.moe_act, mut arena.act_q16, mut arena.moe_exp_outs, mut arena.moe_out,
+        mut arena.moe_act, mut arena.act_q16, mut arena.moe_exp_outs, mut arena.moe_bal, mut arena.moe_out,
     )
     let t11: u64 = std.sys.Clock.now()
     prof.moe_experts_ns += t11 - t10
