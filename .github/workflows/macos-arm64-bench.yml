@@ -11,9 +11,16 @@ on:
         type: boolean
         default: false
       run_full_bench:
-        description: "Run full-width mini4q4 + SSD stream benchmarks on macOS ARM64"
+        description: "Run full-width mini4q4 + SSD stream benchmarks on ARM64"
         type: boolean
         default: true
+      macos_runner:
+        description: "GitHub-hosted Apple Silicon runner label (macos-26 or macos-15)"
+        type: choice
+        default: "macos-26"
+        options:
+          - "macos-26"
+          - "macos-15"
 
 permissions:
   contents: read
@@ -24,7 +31,7 @@ env:
 jobs:
   macos-arm64:
     name: macOS Apple Silicon (ARM64) — Build, Test & Benchmark
-    runs-on: macos-15
+    runs-on: ${{ inputs.macos_runner || 'macos-26' }}
     timeout-minutes: 30
     steps:
       - name: Checkout repository
@@ -223,3 +230,60 @@ jobs:
           set -e
           test "$RC1" -ne 0 && test "$RC2" -ne 0 && test "$RC3" -ne 0 && test "$RC4" -ne 0
           ./target/inkling bench tiny
+
+  linux-arm64:
+    name: Linux ARM64 (NEON sdot) — Build, Test, Opcode Audit & Benchmark
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Bloodlang toolchain (${{ env.BLOOD_VERSION }})
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
+      - name: Install Bloodlang ${{ env.BLOOD_VERSION }} (linux-arm64)
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION="${BLOOD_VERSION}" sh
+
+      - name: Check, Test (25/25), Lint, Build, Parity, NEON Opcode Audit & Benchmarks (ARM64)
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          lscpu | grep -E "Model name|CPU\(s\)|Flags" || true
+          blood --version
+          blood check
+          blood test
+          if blood lint 2>&1 | grep -q "unwired_export"; then
+            blood lint 2>&1 | grep "unwired_export"
+            exit 1
+          fi
+          mkdir -p target reports
+          BLOOD_CPU=native blood build --release --opt 3 --lto thin -o target/inkling
+          objdump -d target/inkling > reports/disasm_linux_arm64.txt
+          SDOT_CNT="$(grep -cE '[[:space:]]sdot[[:space:]]' reports/disasm_linux_arm64.txt || true)"
+          UDOT_CNT="$(grep -cE '[[:space:]]udot[[:space:]]' reports/disasm_linux_arm64.txt || true)"
+          USDOT_CNT="$(grep -cE '[[:space:]]usdot[[:space:]]' reports/disasm_linux_arm64.txt || true)"
+          TBL_CNT="$(grep -cE '[[:space:]]tbl[[:space:]]' reports/disasm_linux_arm64.txt || true)"
+          FMLA_CNT="$(grep -cE '[[:space:]]fmla[[:space:]]' reports/disasm_linux_arm64.txt || true)"
+          echo "ARM64 NEON opcodes: sdot=${SDOT_CNT}, udot=${UDOT_CNT}, usdot=${USDOT_CNT}, tbl=${TBL_CNT}, fmla=${FMLA_CNT}"
+          rm -f reports/disasm_linux_arm64.txt
+          ./target/inkling info
+          ./target/inkling bench dram
+          ./target/inkling parity tests/fixtures/tiny_parity --strict-quant
+          set +e
+          ./target/inkling parity /no-such-dir; RC1=$?
+          ./target/inkling run --model /missing; RC2=$?
+          ./target/inkling run --model tests/fixtures/tiny_parity --prompt "Hello"; RC3=$?
+          rm -rf /tmp/bad_parity && cp -r tests/fixtures/tiny_parity /tmp/bad_parity
+          python3 -c "import struct; p='/tmp/bad_parity/ref_logits_p3.bin'; b=bytearray(open(p,'rb').read()); b[0:4]=struct.pack('<f', float('nan')); open(p,'wb').write(b)"
+          ./target/inkling parity /tmp/bad_parity; RC4=$?
+          rm -rf /tmp/bad_parity
+          set -e
+          test "$RC1" -ne 0 && test "$RC2" -ne 0 && test "$RC3" -ne 0 && test "$RC4" -ne 0
+          ./target/inkling bench tiny
+          ./target/inkling bench mini4q4
