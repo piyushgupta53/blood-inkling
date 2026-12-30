@@ -532,8 +532,8 @@ priv fn run_bench_model(
         let b8_ms: f64 = tb_ns.to_f64() / 1.0e6
         let per_tok_ms: f64 = b8_ms / 8.0
         let prefill_tps: f64 = 8000.0 / b8_ms
-        println("  [Coalesced B=8] ${fmt_fixed(b8_ms, 2)} ms/block (${fmt_fixed(per_tok_ms, 2)} ms/tok = ${fmt_fixed(prefill_tps, 2)} tok/s prefill/verify)")
-        println("                  Batch-8 speedup vs 8x single-tok: ${fmt_fixed((8.0 * ms_per_tok) / b8_ms, 2)}x")
+        println("  [Coalesced B=8] ${fmt_fixed(b8_ms, 2)} ms/block (${fmt_fixed(per_tok_ms, 2)} ms/cand = ${fmt_fixed(prefill_tps, 2)} cand/s verify; excl. draft & accept rate)")
+        println("                  Batch-8 candidate speedup vs 8x single-tok: ${fmt_fixed((8.0 * ms_per_tok) / b8_ms, 2)}x")
     }
 }
 
@@ -559,6 +559,7 @@ priv fn run_bench_dspark(target: inkling.model.Inkling2Model) needs { std.sys.St
 priv fn cmd_bench(mode: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     println("=== Bloodlang Inkling 2 Mini — CPU Performance Benchmark ===")
     println("Active worker threads (PoolTasks): ${std.tasks.Tasks.width()}")
+    println("Scope: forward_token incl. LM head (V=200058) + KV/conv updates; excl. token sampling; synthetic weights, short context.")
 
     if mode == "tiny" || mode == "all" {
         let cfg_t = inkling.config.InklingConfig.tiny_test()
@@ -568,19 +569,19 @@ priv fn cmd_bench(mode: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, s
 
         let rt_fast = inkling.config.RuntimeConfig.default_fast()
         let m_nv = inkling.model.build_synthetic_model(cfg_t, rt_fast, true)
-        run_bench_model("Tiny Parity Config (NVFP4 madd + Q8 dense + Q8 KV)", m_nv, rt_fast, 3, 5, 40, true, true)?
+        run_bench_model("Tiny Parity Config (NVFP4 SIMD + Q8 dense + Q8 KV)", m_nv, rt_fast, 3, 5, 40, true, true)?
     }
 
     if mode == "mini4" || mode == "all" {
         let cfg4 = make_bench_mini4_cfg()
         let rt_fast = inkling.config.RuntimeConfig.default_fast()
-        println("Building Full-Width 48-Visit Inkling 2 Mini (4 physical NVFP4 layers x 12 passes, ~2.6 GB)...")
+        println("Building Full-Width 4-Layer Proxy (NVFP4 + Q8 dense + Q4 lm_head, 12/9/6 passes = 48/36/24 official visits)...")
         let m4 = inkling.model.build_synthetic_model(cfg4, rt_fast, true)
-        run_bench_model("Full-Width 48-Visit Mini (NVFP4 + Q8 dense + Q4 lm_head + Q8 KV)", m4, rt_fast, 12, 3, 6, true, true)?
+        run_bench_model("4-Layer Proxy 48-Visit (3-Pass Depth, NVFP4 + Q8 dense + Q4 lm_head + Q8 KV)", m4, rt_fast, 12, 3, 6, true, true)?
 
-        // Variable Loop Depth (2/3 depth = 32 visits, 1/3 depth = 16 visits)
-        run_bench_model("Full-Width 32-Visit Mini (2-Pass Equivalent Variable Depth, Q8 dense)", m4, rt_fast, 8, 2, 6, false, false)?
-        run_bench_model("Full-Width 16-Visit Mini (1-Pass Equivalent Variable Depth, Q8 dense)", m4, rt_fast, 4, 2, 6, false, false)?
+        // Exact official VarLoop visit depths: 36 visits (2-pass: 6+12*2+6) and 24 visits (1-pass: 6+12*1+6)
+        run_bench_model("4-Layer Proxy 36-Visit (2-Pass Official Depth, Q8 dense)", m4, rt_fast, 9, 2, 6, false, false)?
+        run_bench_model("4-Layer Proxy 24-Visit (1-Pass Official Depth, Q8 dense)", m4, rt_fast, 6, 2, 6, false, false)?
 
         // Measure real full-width DSpark 3-layer drafter!
         run_bench_dspark(m4)?
@@ -592,19 +593,19 @@ priv fn cmd_bench(mode: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, s
             dense_quant: inkling.config.QuantKind.Q4_32,
             ..inkling.config.RuntimeConfig.default_fast()
         }
-        println("Building Full-Width 48-Visit Inkling 2 Mini Q4-Dense (NVFP4 + Q4 dense + Q4 lm_head)...")
+        println("Building Full-Width 4-Layer Proxy Q4-Dense (12/9/6 passes = 48/36/24 official visits)...")
         let m4q4 = inkling.model.build_synthetic_model(cfg4, rt_q4, true)
-        run_bench_model("Full-Width 48-Visit Mini (NVFP4 + Q4 dense + Q4 lm_head + Q8 KV)", m4q4, rt_q4, 12, 3, 6, true, true)?
-        run_bench_model("Full-Width 32-Visit Mini (2-Pass VarLoop, Q4 dense)", m4q4, rt_q4, 8, 2, 6, false, false)?
-        run_bench_model("Full-Width 16-Visit Mini (1-Pass VarLoop, Q4 dense)", m4q4, rt_q4, 4, 2, 6, false, false)?
+        run_bench_model("4-Layer Proxy 48-Visit (3-Pass Depth, NVFP4 + Q4 dense + Q4 lm_head + Q8 KV)", m4q4, rt_q4, 12, 3, 6, true, true)?
+        run_bench_model("4-Layer Proxy 36-Visit (2-Pass Official Depth, Q4 dense)", m4q4, rt_q4, 9, 2, 6, false, false)?
+        run_bench_model("4-Layer Proxy 24-Visit (1-Pass Official Depth, Q4 dense)", m4q4, rt_q4, 6, 2, 6, false, false)?
     }
 
     if mode == "mini8" || mode == "all" {
         let cfg8 = make_bench_mini8_cfg()
         let rt_fast = inkling.config.RuntimeConfig.default_fast()
-        println("Building Official-Mix 48-Visit Inkling 2 Mini (44 NVFP4 + 4 MXFP8 visits, ~7.4 GB)...")
+        println("Building 8-Layer Proxy 48-Visit (44 NVFP4 + 4 MXFP8 visits, ~7.4 GB synthetic)...")
         let m8 = inkling.model.build_synthetic_model(cfg8, rt_fast, true)
-        run_bench_model("Official-Mix 48-Visit Mini (44 NVFP4 + 4 MXFP8, Q8 dense)", m8, rt_fast, 11, 3, 5, true, true)?
+        run_bench_model("8-Layer Proxy 48-Visit (44 NVFP4 + 4 MXFP8, Q8 dense)", m8, rt_fast, 11, 3, 5, true, true)?
     }
 
     if mode == "stream" || mode == "all" {
@@ -612,8 +613,8 @@ priv fn cmd_bench(mode: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, s
     }
 }
 
-/// Benchmarks real disk-backed bounded-LRU SSD expert streaming (`--expert-cache-mb`) on a temporary
-/// full-width NVFP4 4-layer x 128-expert bank (~576 MB on disk -> streamed through a bounded 128 MB LRU cache).
+/// Benchmarks disk-backed bounded-LRU expert streaming (`--expert-cache-mb`) on a temporary
+/// full-width 4-layer NVFP4 proxy bank (~547 MiB on disk -> streamed through a bounded 384 MiB / 89-slot LRU).
 priv fn run_bench_ssd_stream() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let tmp_dir: str = "/tmp/blood_inkling_bench_stream"
     let _ = try std.sys.Fs.remove_tree(tmp_dir)
@@ -622,7 +623,7 @@ priv fn run_bench_ssd_stream() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock,
     defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
 
     println("------------------------------------------------------------------")
-    println("Benchmark: Bounded-LRU SSD Expert Streaming (Full-Width H=2304, 128E top-8, NVFP4)")
+    println("Benchmark: Bounded-LRU SSD Expert Streaming (4-Layer Proxy, H=2304, 128E top-8, NVFP4)")
     let cfg4 = make_bench_mini4_cfg()
     let h: u64 = cfg4.hidden_size
     let inter: u64 = cfg4.intermediate_size
@@ -644,7 +645,7 @@ priv fn run_bench_ssd_stream() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock,
     let per_layer_bytes: u64 = n_exp * (w13_p_exp + w13_s_exp + w2_p_exp + w2_s_exp)
 
     let blob = std.bytes.Bytes.with_capacity(per_layer_bytes)
-    // Write 1 shared physical NVFP4 layer bank (~585 MiB) and point all 4 layers to it (unique layer_idx keys in LRU!)
+    // Write 1 shared physical NVFP4 layer bank (~547 MiB) and point all 4 layers to it (unique layer_idx keys in LRU!)
     match m.layers[0].experts_w13 {
         .NVFP4 { packed, scales, .. } => {
             blob.push_bytes(packed.view_of())
@@ -684,7 +685,8 @@ priv fn run_bench_ssd_stream() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock,
     let cache = inkling.cache.ModelCache.new(cfg4, 12, rt_stream.kv_quant, false, 64)
     cache.expert_lru = inkling.cache.ExpertLruCache.for_budget_mb(cfg4, rt_stream.expert_cache_mb)
     let arena = inkling.cache.ScratchArena.new(cfg4)
-    println("  Backbone RAM=${fmt_fixed(ram_mb, 1)} MiB (experts on disk!) | LRU budget=${rt_stream.expert_cache_mb} MiB (${cache.expert_lru.max_slots} expert slots)")
+    println("  Backbone RAM=${fmt_fixed(ram_mb, 1)} MiB (experts on disk!) | LRU budget=${rt_stream.expert_cache_mb} MiB (${cache.expert_lru.max_slots} slots incl. scales)")
+    println("  Note: 4-layer proxy touches <=32 experts/pass (~137 MiB < 384 MiB); real 24-layer core touches 96/pass (~410 MiB) -> use --expert-cache-mb 2560+ on real weights (temp file is OS page-cached).")
 
     // Warmup 2 tokens then time 4 tokens (48 visits/tok) + 1 coalesced Batch-8 block!
     for w in 0u64..2u64 {
@@ -701,7 +703,7 @@ priv fn run_bench_ssd_stream() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock,
     let tot_acc: u64 = cache.expert_lru.hits + cache.expert_lru.misses
     let hit_pct: f64 = if tot_acc > 0 { (cache.expert_lru.hits.to_f64() * 100.0) / tot_acc.to_f64() } else { 0.0 }
     let read_mb: f64 = cache.expert_lru.bytes_read.to_f64() / (1024.0 * 1024.0)
-    println("  [SSD-Stream 1-tok]  ${fmt_fixed(ms1, 2)} ms/tok (${fmt_fixed(1000.0 / ms1, 2)} tok/s) | LRU hits=${cache.expert_lru.hits}/$tot_acc (${fmt_fixed(hit_pct, 1)}%) | disk read=${fmt_fixed(read_mb, 1)} MiB")
+    println("  [SSD-Stream 1-tok]  ${fmt_fixed(ms1, 2)} ms/tok (${fmt_fixed(1000.0 / ms1, 2)} tok/s) | LRU hits=${cache.expert_lru.hits}/$tot_acc (${fmt_fixed(hit_pct, 1)}%) | pread=${fmt_fixed(read_mb, 1)} MiB")
 
     let b8: [u64; 8] = [11, 22, 33, 44, 55, 66, 77, 88]
     cache.expert_lru.hits = 0
@@ -712,7 +714,7 @@ priv fn run_bench_ssd_stream() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock,
     let ms8: f64 = (std.sys.Clock.now() - tb0).to_f64() / 1.0e6
     let b_tot: u64 = cache.expert_lru.hits + cache.expert_lru.misses
     let b_hit: f64 = if b_tot > 0 { (cache.expert_lru.hits.to_f64() * 100.0) / b_tot.to_f64() } else { 0.0 }
-    println("  [SSD-Stream B=8]    ${fmt_fixed(ms8, 2)} ms/blk (${fmt_fixed(8000.0 / ms8, 2)} tok/s) | LRU hits=${cache.expert_lru.hits}/$b_tot (${fmt_fixed(b_hit, 1)}%)")
+    println("  [SSD-Stream B=8]    ${fmt_fixed(ms8, 2)} ms/blk (${fmt_fixed(8000.0 / ms8, 2)} cand/s verify) | LRU hits=${cache.expert_lru.hits}/$b_tot (${fmt_fixed(b_hit, 1)}%)")
 }
 
 // ============================================================================
