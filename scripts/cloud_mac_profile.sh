@@ -179,7 +179,7 @@ cat > "$REPORT" <<EOF
 - **macOS Version**: \`${OS_VER}\`
 - **Bloodlang**: \`${BLOOD_VER_STR}\`
 - **Build Mode**: \`BLOOD_CPU=native --release --opt 3 --lto thin\` (PGO: \`$([[ $USE_PGO -eq 1 ]] && echo enabled || echo disabled)\`)
-- **Emitted ARM64 NEON Instructions**: \`sdot=${SDOT_CNT}\`, \`usdot=${USDOT_CNT}\`, \`tbl=${TBL_CNT}\`, \`fmla=${FMLA_CNT}\`
+- **Emitted ARM64 NEON Instructions**: \`sdot=${SDOT_CNT}\`, \`udot=${UDOT_CNT}\`, \`usdot=${USDOT_CNT}\`, \`tbl=${TBL_CNT}\`, \`fmla=${FMLA_CNT}\`
 
 ## 1. Engine Info & Verification
 
@@ -222,7 +222,7 @@ run_section() {
 echo ""
 echo "[4/5] Running full-width benchmarks (tiny, mini4, mini4q4, mini8, stream)..."
 run_section "2. Bench: tiny (Parity Width)" ./target/inkling bench tiny
-run_section "3. Bench: mini4q4 (Full-Width H=2304, 48/32/16-Visit, Q4 Dense + NVFP4 + Batch-8)" ./target/inkling bench mini4q4
+run_section "3. Bench: mini4q4 (4-Layer Proxy H=2304, 48/36/24-Visit, Q4 Dense + NVFP4 + Batch-8)" ./target/inkling bench mini4q4
 run_section "4. Bench: mini4 (Full-Width H=2304, Q8 Dense + NVFP4 + DSpark 3-Layer Drafter)" ./target/inkling bench mini4
 if [[ "$RAM_GB" -ge 16 ]]; then
     run_section "5. Bench: mini8 (Official 44 NVFP4 + 4 MXFP8 Coda Mix, ~7.4 GB RAM)" ./target/inkling bench mini8

@@ -352,6 +352,70 @@ pub fn quantize_act_q8_16_split(
     }
 }
 
+/// Zero-allocation Q8_32 contiguous `i8` quantization into caller-owned slices (for Apple Silicon `i8x16.sdot`).
+@overflow(wrap)
+pub fn quantize_act_q8_32(
+    src: [f32],
+    mut dst_q: [i8],
+    mut scales: [f32],
+) {
+    let n: u64 = src.len()
+    let ng: u64 = n / 32
+    if dst_q.len() < ng * 32 || scales.len() < ng {
+        return
+    }
+    let g: u64 = 0
+    while g < ng {
+        let base: u64 = g * 32
+        let v0 = std.simd.f32x8.abs(std.simd.f32x8.load_slice(src, base))
+        let v1 = std.simd.f32x8.abs(std.simd.f32x8.load_slice(src, base + 8))
+        let v2 = std.simd.f32x8.abs(std.simd.f32x8.load_slice(src, base + 16))
+        let v3 = std.simd.f32x8.abs(std.simd.f32x8.load_slice(src, base + 24))
+        let amax: f32 = std.simd.f32x8.reduce_max(std.simd.f32x8.max(std.simd.f32x8.max(v0, v1), std.simd.f32x8.max(v2, v3)))
+        scales[g] = amax / 127.0
+        let inv: f32 = if amax > 1.0e-30 { 127.0 / amax } else { 0.0 }
+        for j in 0u64..32u64 {
+            let qi: i32 = std.f32.to_i32_sat(std.f32.clamp(std.f32.round(src[base + j] * inv), -127.0, 127.0))
+            dst_q[base + j] = qi.to_i8()
+        }
+        g += 1
+    }
+}
+
+/// Zero-allocation Q8_32 split even/odd `i8` quantization into caller-owned slices (for Apple Silicon Q4 `i8x16.sdot`).
+@overflow(wrap)
+pub fn quantize_act_q8_32_split_i8(
+    src: [f32],
+    mut even_q: [i8],
+    mut odd_q: [i8],
+    mut scales: [f32],
+) {
+    let n: u64 = src.len()
+    let ng: u64 = n / 32
+    if even_q.len() < ng * 16 || odd_q.len() < ng * 16 || scales.len() < ng {
+        return
+    }
+    let g: u64 = 0
+    while g < ng {
+        let base: u64 = g * 32
+        let v0 = std.simd.f32x8.abs(std.simd.f32x8.load_slice(src, base))
+        let v1 = std.simd.f32x8.abs(std.simd.f32x8.load_slice(src, base + 8))
+        let v2 = std.simd.f32x8.abs(std.simd.f32x8.load_slice(src, base + 16))
+        let v3 = std.simd.f32x8.abs(std.simd.f32x8.load_slice(src, base + 24))
+        let amax: f32 = std.simd.f32x8.reduce_max(std.simd.f32x8.max(std.simd.f32x8.max(v0, v1), std.simd.f32x8.max(v2, v3)))
+        scales[g] = amax / 127.0
+        let inv: f32 = if amax > 1.0e-30 { 127.0 / amax } else { 0.0 }
+        let hbase: u64 = g * 16
+        for p in 0u64..16u64 {
+            let q0i: i32 = std.f32.to_i32_sat(std.f32.clamp(std.f32.round(src[base + 2 * p] * inv), -127.0, 127.0))
+            let q1i: i32 = std.f32.to_i32_sat(std.f32.clamp(std.f32.round(src[base + 2 * p + 1] * inv), -127.0, 127.0))
+            even_q[hbase + p] = q0i.to_i8()
+            odd_q[hbase + p] = q1i.to_i8()
+        }
+        g += 1
+    }
+}
+
 /// Quantizes an `f32` slice into contiguous `i8` + `f32` scales (used for static weight quantization).
 @overflow(wrap)
 pub fn quantize_act_q8_into(src: [f32], group_size: u64, mut dst_q: [i8], mut dst_s: [f32]) {

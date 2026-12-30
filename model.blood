@@ -264,7 +264,7 @@ priv fn run_layer_token_pre_moe(
                 arena.q_in.view_of(),
                 arena.all_messages[msg_base..(msg_base + h)],
                 qg.down_proj, qg.forget_proj, qg.gain_proj,
-                h, cfg.gate_rank, eps, rt.use_fast_math,
+                h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot,
                 mut arena.gate_cat, mut arena.gate_z, mut arena.q_norm,
             )
             copy_slice_f32(arena.q_norm.view_of(), mut arena.q_in)
@@ -274,7 +274,7 @@ priv fn run_layer_token_pre_moe(
                 arena.k_in.view_of(),
                 arena.all_messages[(msg_base + h)..(msg_base + 2 * h)],
                 kg.down_proj, kg.forget_proj, kg.gain_proj,
-                h, cfg.gate_rank, eps, rt.use_fast_math,
+                h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot,
                 mut arena.gate_cat, mut arena.gate_z, mut arena.k_norm,
             )
             copy_slice_f32(arena.k_norm.view_of(), mut arena.k_in)
@@ -284,7 +284,7 @@ priv fn run_layer_token_pre_moe(
                 arena.v_in.view_of(),
                 arena.all_messages[(msg_base + 2 * h)..(msg_base + 3 * h)],
                 vg.down_proj, vg.forget_proj, vg.gain_proj,
-                h, cfg.gate_rank, eps, rt.use_fast_math,
+                h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot,
                 mut arena.gate_cat, mut arena.gate_z, mut arena.v_norm,
             )
             copy_slice_f32(arena.v_norm.view_of(), mut arena.v_in)
@@ -541,7 +541,7 @@ priv fn run_layer_token_pre_moe(
                 arena.mlp_mixed.view_of(),
                 arena.all_messages[(msg_base + 3 * h)..(msg_base + 4 * h)],
                 mg.down_proj, mg.forget_proj, mg.gain_proj,
-                h, cfg.gate_rank, eps, rt.use_fast_math,
+                h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot,
                 mut arena.gate_cat, mut arena.gate_z, mut arena.mlp_gated,
             )
             inkling.kernels.rms_norm_weighted(arena.mlp_gated.view_of(), layer.post_attn_norm.view_of(), eps, mut arena.mlp_in)
@@ -1043,7 +1043,7 @@ priv fn run_layer_token_profiled(
             inkling.kernels.fused_message_gate(
                 arena.q_in.view_of(), arena.all_messages[msg_base..(msg_base + h)],
                 qg.down_proj, qg.forget_proj, qg.gain_proj,
-                h, cfg.gate_rank, eps, rt.use_fast_math,
+                h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot,
                 mut arena.gate_cat, mut arena.gate_z, mut arena.q_norm,
             )
             copy_slice_f32(arena.q_norm.view_of(), mut arena.q_in)
@@ -1052,7 +1052,7 @@ priv fn run_layer_token_profiled(
             inkling.kernels.fused_message_gate(
                 arena.k_in.view_of(), arena.all_messages[(msg_base + h)..(msg_base + 2 * h)],
                 kg.down_proj, kg.forget_proj, kg.gain_proj,
-                h, cfg.gate_rank, eps, rt.use_fast_math,
+                h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot,
                 mut arena.gate_cat, mut arena.gate_z, mut arena.k_norm,
             )
             copy_slice_f32(arena.k_norm.view_of(), mut arena.k_in)
@@ -1061,7 +1061,7 @@ priv fn run_layer_token_profiled(
             inkling.kernels.fused_message_gate(
                 arena.v_in.view_of(), arena.all_messages[(msg_base + 2 * h)..(msg_base + 3 * h)],
                 vg.down_proj, vg.forget_proj, vg.gain_proj,
-                h, cfg.gate_rank, eps, rt.use_fast_math,
+                h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot,
                 mut arena.gate_cat, mut arena.gate_z, mut arena.v_norm,
             )
             copy_slice_f32(arena.v_norm.view_of(), mut arena.v_in)
@@ -1204,7 +1204,7 @@ priv fn run_layer_token_profiled(
             inkling.kernels.fused_message_gate(
                 arena.mlp_mixed.view_of(), arena.all_messages[(msg_base + 3 * h)..(msg_base + 4 * h)],
                 mg.down_proj, mg.forget_proj, mg.gain_proj,
-                h, cfg.gate_rank, eps, rt.use_fast_math,
+                h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot,
                 mut arena.gate_cat, mut arena.gate_z, mut arena.mlp_gated,
             )
             inkling.kernels.rms_norm_weighted(arena.mlp_gated.view_of(), layer.post_attn_norm.view_of(), eps, mut arena.mlp_in)
@@ -1423,7 +1423,7 @@ priv fn run_layer_batch_pre_moe(
             }
             inkling.kernels.fused_message_gate_batch(
                 q_in_batch.view_of(), msg_tmp.view_of(), qg.down_proj, qg.forget_proj, qg.gain_proj,
-                k_toks, h, cfg.gate_rank, eps, rt.use_fast_math, mut gated_tmp,
+                k_toks, h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot, mut gated_tmp,
             )
             copy_slice_f32(gated_tmp.view_of(), mut q_in_batch)
         }
@@ -1434,7 +1434,7 @@ priv fn run_layer_batch_pre_moe(
             }
             inkling.kernels.fused_message_gate_batch(
                 k_in_batch.view_of(), msg_tmp.view_of(), kg.down_proj, kg.forget_proj, kg.gain_proj,
-                k_toks, h, cfg.gate_rank, eps, rt.use_fast_math, mut gated_tmp,
+                k_toks, h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot, mut gated_tmp,
             )
             copy_slice_f32(gated_tmp.view_of(), mut k_in_batch)
         }
@@ -1445,7 +1445,7 @@ priv fn run_layer_batch_pre_moe(
             }
             inkling.kernels.fused_message_gate_batch(
                 v_in_batch.view_of(), msg_tmp.view_of(), vg.down_proj, vg.forget_proj, vg.gain_proj,
-                k_toks, h, cfg.gate_rank, eps, rt.use_fast_math, mut gated_tmp,
+                k_toks, h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot, mut gated_tmp,
             )
             copy_slice_f32(gated_tmp.view_of(), mut v_in_batch)
         }
@@ -1472,13 +1472,13 @@ priv fn run_layer_batch_pre_moe(
     let qgrs_batch: Vec<f32> = Vec.filled(k_toks * qgrs_len, 0.0f32)
     let k_batch: Vec<f32> = Vec.filled(k_toks * kv_dim, 0.0f32)
     let v_batch: Vec<f32> = Vec.filled(k_toks * kv_dim, 0.0f32)
-    inkling.kernels.matmul_dense_batch(layer.qgrs_proj, q_norm_batch.view_of(), k_toks, mut qgrs_batch)
+    inkling.kernels.matmul_dense_batch_ex(layer.qgrs_proj, q_norm_batch.view_of(), k_toks, rt.use_arm_sdot, mut qgrs_batch)
     if same_qkv_in {
-        inkling.kernels.matmul_dense_batch(layer.k_proj, q_norm_batch.view_of(), k_toks, mut k_batch)
-        inkling.kernels.matmul_dense_batch(layer.v_proj, q_norm_batch.view_of(), k_toks, mut v_batch)
+        inkling.kernels.matmul_dense_batch_ex(layer.k_proj, q_norm_batch.view_of(), k_toks, rt.use_arm_sdot, mut k_batch)
+        inkling.kernels.matmul_dense_batch_ex(layer.v_proj, q_norm_batch.view_of(), k_toks, rt.use_arm_sdot, mut v_batch)
     } else {
-        inkling.kernels.matmul_dense_batch(layer.k_proj, k_norm_batch.view_of(), k_toks, mut k_batch)
-        inkling.kernels.matmul_dense_batch(layer.v_proj, v_norm_batch.view_of(), k_toks, mut v_batch)
+        inkling.kernels.matmul_dense_batch_ex(layer.k_proj, k_norm_batch.view_of(), k_toks, rt.use_arm_sdot, mut k_batch)
+        inkling.kernels.matmul_dense_batch_ex(layer.v_proj, v_norm_batch.view_of(), k_toks, rt.use_arm_sdot, mut v_batch)
     }
 
     // Phase A2: Causal K/V short-convs + L2-clip + KV append + GQA attention + sigmoid gate
@@ -1569,7 +1569,7 @@ priv fn run_layer_batch_pre_moe(
 
     // Phase A3: WEIGHT-COALESCED O-projection (weights streamed from DRAM ONCE!)
     let o_proj_batch: Vec<f32> = Vec.filled(k_toks * h, 0.0f32)
-    inkling.kernels.matmul_dense_batch(layer.o_proj, attn_out_batch.view_of(), k_toks, mut o_proj_batch)
+    inkling.kernels.matmul_dense_batch_ex(layer.o_proj, attn_out_batch.view_of(), k_toks, rt.use_arm_sdot, mut o_proj_batch)
 
     // Phase A4: Post-attn causal conv + residual + BlockAttnRes + COALESCED MLP MessageGate + Router
     let mlp_mixed_batch: Vec<f32> = Vec.filled(k_toks * h, 0.0f32)
@@ -1607,7 +1607,7 @@ priv fn run_layer_batch_pre_moe(
             }
             inkling.kernels.fused_message_gate_batch(
                 mlp_mixed_batch.view_of(), msg_tmp.view_of(), mg.down_proj, mg.forget_proj, mg.gain_proj,
-                k_toks, h, cfg.gate_rank, eps, rt.use_fast_math, mut mlp_gated_batch,
+                k_toks, h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot, mut mlp_gated_batch,
             )
             for t in 0u64..k_toks {
                 let th_off: u64 = t * h
@@ -1711,7 +1711,7 @@ priv fn run_layer_batch_verify(
         router_ids_batch, router_wts_batch,
         layer.experts_w13, layer.experts_w2, m.tables,
         cfg.hidden_size, cfg.intermediate_size, cfg.mlp_gate_softcap, cfg.mlp_up_softcap,
-        rt.fast_sdot, rt.use_fast_math, mut moe_out_batch,
+        rt.fast_sdot, rt.use_arm_sdot, rt.use_fast_math, mut moe_out_batch,
     )
     run_layer_batch_post_moe(
         m, layer, conv_slot, k_toks, mut cache, mut arena,
@@ -1761,7 +1761,7 @@ priv fn run_layer_batch_verify_streaming(
         router_ids_batch, router_wts_batch,
         layer.experts_w13, layer.experts_w2, m.tables,
         cfg.hidden_size, cfg.intermediate_size, cfg.mlp_gate_softcap, cfg.mlp_up_softcap,
-        rt.fast_sdot, rt.use_fast_math, mut moe_out_batch, mut cache.expert_lru,
+        rt.fast_sdot, rt.use_arm_sdot, rt.use_fast_math, mut moe_out_batch, mut cache.expert_lru,
     )?
     run_layer_batch_post_moe(
         m, layer, conv_slot, k_toks, mut cache, mut arena,
@@ -1944,7 +1944,7 @@ pub fn Inkling2Model.forward_batch_verify_tracked(
     }
     if compute_logits {
         // Weight-coalesced LM Head: streams vocab weights ONCE across all `k_toks` tokens!
-        inkling.kernels.matmul_dense_batch(m.lm_head, final_norm_batch.view_of(), k_toks, mut logits_all)
+        inkling.kernels.matmul_dense_batch_ex(m.lm_head, final_norm_batch.view_of(), k_toks, rt.use_arm_sdot, mut logits_all)
         if cap > 0.0 {
             let inv_cap: f32 = 1.0 / cap
             let total_l: u64 = k_toks * v_len
@@ -2136,7 +2136,7 @@ pub fn Inkling2Model.forward_batch_verify_tracked_streaming(
         }
     }
     if compute_logits {
-        inkling.kernels.matmul_dense_batch(m.lm_head, final_norm_batch.view_of(), k_toks, mut logits_all)
+        inkling.kernels.matmul_dense_batch_ex(m.lm_head, final_norm_batch.view_of(), k_toks, rt.use_arm_sdot, mut logits_all)
         if cap > 0.0 {
             let inv_cap: f32 = 1.0 / cap
             let total_l: u64 = k_toks * v_len
