@@ -65,7 +65,7 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
-      - name: Run blood check, unit tests (15/15 incl. zero-alloc @budget), and lint unwired check
+      - name: Run blood check, unit tests (23/23 incl. zero-alloc @budget), and lint unwired check
         run: |
           blood check
           blood test
@@ -85,6 +85,21 @@ jobs:
             ./build_macos.sh native
           fi
 
+      - name: Run strict PyTorch numerical parity & negative CLI exit-code checks (ARM64)
+        run: |
+          ./target/inkling parity tests/fixtures/tiny_parity --strict-quant
+          set +e
+          ./target/inkling parity /no-such-dir; RC1=$?
+          ./target/inkling run --model /missing; RC2=$?
+          ./target/inkling run --model tests/fixtures/tiny_parity --prompt "Hello"; RC3=$?
+          rm -rf /tmp/bad_parity && cp -r tests/fixtures/tiny_parity /tmp/bad_parity
+          python3 -c "import struct; p='/tmp/bad_parity/ref_logits_p3.bin'; b=bytearray(open(p,'rb').read()); b[0:4]=struct.pack('<f', float('nan')); open(p,'wb').write(b)"
+          ./target/inkling parity /tmp/bad_parity; RC4=$?
+          rm -rf /tmp/bad_parity
+          set -e
+          echo "Negative exit codes (all must be non-zero): RC1=$RC1 RC2=$RC2 RC3=$RC3 RC4=$RC4"
+          test "$RC1" -ne 0 && test "$RC2" -ne 0 && test "$RC3" -ne 0 && test "$RC4" -ne 0
+
       - name: Audit emitted ARM64 NEON SIMD instructions (sdot / udot / usdot / tbl / fmla)
         id: simd
         run: |
@@ -103,7 +118,7 @@ jobs:
           echo "ARM64 SIMD opcodes: sdot=${SDOT_CNT}, udot=${UDOT_CNT}, usdot=${USDOT_CNT}, tbl=${TBL_CNT}, fmla=${FMLA_CNT}"
           rm -f reports/disasm_arm64.txt
 
-      - name: Run Apple Silicon benchmarks (info, tiny, mini4q4, SSD stream)
+      - name: Run Apple Silicon benchmarks (info, parity summary, tiny, mini4q4, SSD stream)
         run: |
           mkdir -p reports
           REPORT="reports/github_macos_arm64_report.txt"
@@ -115,6 +130,9 @@ jobs:
             echo "=== ./target/inkling info ==="
             ./target/inkling info
             echo ""
+            echo "=== ./target/inkling parity tests/fixtures/tiny_parity --strict-quant ==="
+            ./target/inkling parity tests/fixtures/tiny_parity --strict-quant
+            echo ""
             echo "=== ./target/inkling bench tiny ==="
             ./target/inkling bench tiny
           } | tee "$REPORT"
@@ -125,7 +143,7 @@ jobs:
               echo "=== ./target/inkling bench mini4q4 (Full-Width H=2304, 48-Visit Q4-Dense + NVFP4) ==="
               /usr/bin/time -l ./target/inkling bench mini4q4 2>&1
               echo ""
-              echo "=== ./target/inkling bench stream (Bounded-LRU SSD Expert Streaming) ==="
+              echo "=== ./target/inkling bench stream (Strictly Byte-Budgeted LRU SSD Expert Streaming) ==="
               /usr/bin/time -l ./target/inkling bench stream 2>&1
             } | tee -a "$REPORT"
           fi
@@ -157,7 +175,7 @@ jobs:
           retention-days: 14
 
   linux-x86_64:
-    name: Linux x86-64 — Regression Check & Tests
+    name: Linux x86-64 — Regression Check, PyTorch Parity & Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -176,7 +194,7 @@ jobs:
         run: |
           curl -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION="${BLOOD_VERSION}" sh
 
-      - name: Check, Test, Lint, Build & Smoke Bench
+      - name: Check, Test (23/23), Lint, Build, Strict Parity & Negative Checks
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
           blood --version
@@ -189,4 +207,15 @@ jobs:
           mkdir -p target
           BLOOD_CPU=native blood build --release --opt 3 --lto thin -o target/inkling
           ./target/inkling info
+          ./target/inkling parity tests/fixtures/tiny_parity --strict-quant
+          set +e
+          ./target/inkling parity /no-such-dir; RC1=$?
+          ./target/inkling run --model /missing; RC2=$?
+          ./target/inkling run --model tests/fixtures/tiny_parity --prompt "Hello"; RC3=$?
+          rm -rf /tmp/bad_parity && cp -r tests/fixtures/tiny_parity /tmp/bad_parity
+          python3 -c "import struct; p='/tmp/bad_parity/ref_logits_p3.bin'; b=bytearray(open(p,'rb').read()); b[0:4]=struct.pack('<f', float('nan')); open(p,'wb').write(b)"
+          ./target/inkling parity /tmp/bad_parity; RC4=$?
+          rm -rf /tmp/bad_parity
+          set -e
+          test "$RC1" -ne 0 && test "$RC2" -ne 0 && test "$RC3" -ne 0 && test "$RC4" -ne 0
           ./target/inkling bench tiny

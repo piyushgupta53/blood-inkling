@@ -184,21 +184,46 @@ pub fn dflare_mix(
     inkling.kernels.rms_norm_weighted(tmp, norm_w, eps, mut out)
 }
 
-/// Runs one DSpark draft proposal round:
-/// Takes `anchor_tok` (the last verified token) and the 4 captured target hidden states `[4 * H]`,
-/// runs the 3 bidirectional draft layers + target `lm_head` + Markov RNN head, and returns
-/// `(draft_tokens, draft_confidences)` of length `block_size - 1` (up to 7 tokens)!
+/// Output of one DSpark draft proposal round.
+pub struct DraftProposal {
+    pub tokens: Vec<u64>
+    pub confs: Vec<f32>
+    /// Normalized draft probability rows `[count * unpadded_vocab]` when `temperature > 1e-5` (empty in greedy mode).
+    pub probs: Vec<f32>
+}
+
+/// Output of one speculative verification round, including ONLY the accepted tokens'
+/// captured target hidden states (`(accepted + 1) * 4 * H`) so rejected states never leak into the drafter!
+pub struct VerifyResult {
+    pub emitted: Vec<u64>
+    pub accepted: u64
+    pub accepted_captured: Vec<f32>
+    pub snap_backup_bytes: u64
+}
+
+/// Runs one DSpark draft proposal round matching official `dspark.py`:
+/// - Ingests ALL `n_ctx = pending_captured.len() / (4 * H)` newly accepted target context positions
+///   into `dcache.kv[li]` with sequential RoPE offsets (skipping excess tokens beyond sliding window).
+/// - Uses ONLY the final accepted token's `[4 * H]` state for the Markov RNN head.
+/// - Supports both greedy drafting (`temperature <= 1e-5`) and temperature/top-k/top-p sampling
+///   with exact draft probability retention for lossless Leviathan/Chen speculative verification!
 @overflow(wrap)
 pub fn DSparkDrafter.draft_block(
     d: DSparkDrafter,
     target: inkling.model.Inkling2Model,
     anchor_tok: u64,
-    captured_h: [f32],
+    pending_captured: [f32],
     block_size: u64,
+    temperature: f32,
+    top_k: u64,
+    top_p: f32,
+    mut rng: inkling.tokenizer.Rng,
     mut dcache: DraftCache,
-) -> (Vec<u64>, Vec<f32>) needs { std.tasks.Tasks } {
+) -> DraftProposal needs { std.tasks.Tasks } {
     let cfg = d.cfg
     let h: u64 = cfg.hidden_size
+    let cap_stride: u64 = 4 * h
+    let n_ctx: u64 = if cap_stride > 0 { pending_captured.len() / cap_stride } else { 0 }
     let b_len: u64 = cfg.block_size
     let count: u64 = if block_size > 1 && block_size <= b_len { block_size - 1 } else { b_len - 1 }
     let n_q: u64 = cfg.num_attention_heads
@@ -232,22 +257,40 @@ pub fn DSparkDrafter.draft_block(
 
     for li in 0u64..cfg.num_hidden_layers {
         let layer = d.layers[li]
-        // DFlare context from captured target hidden states
-        dflare_mix(captured_h, d.fuse_weights_softmax[(li * 4)..((li + 1) * 4)], layer.dflare_norm.view_of(), h, eps, mut tmp_h, mut ctx_buf)
-
-        // Append target context K/V into persistent draft KV cache (with RoPE at `offset`)
-        let offset: u64 = dcache.kv[li].total_seen
-        inkling.quant.quantize_act_q8_full(ctx_buf.view_of(), mut xq32)
-        inkling.kernels.matvec_dense(layer.k_proj_ctx, ctx_buf.view_of(), xq32, mut ck_buf)
-        inkling.kernels.matvec_dense(layer.v_proj_ctx, ctx_buf.view_of(), xq32, mut cv_buf)
-        for kh in 0u64..n_kv {
-            let off: u64 = kh * hd
-            inkling.kernels.rms_norm_weighted(ck_buf[off..(off + hd)], layer.k_norm_ctx.view_of(), eps, mut tmp_h[0..hd])
-            for j in 0u64..hd { ck_buf[off + j] = tmp_h[j] }
-            apply_rope_head(mut ck_buf[off..(off + hd)], hd, offset, cfg.rope_theta)
+        // Ingest ALL newly accepted target context positions into persistent draft KV cache with exact RoPE offsets!
+        // Match official `dspark.py`: for sliding layers, skip context tokens older than `sliding_window_size`.
+        let skip: u64 = if layer.is_sliding && n_ctx > cfg.sliding_window_size {
+            n_ctx - cfg.sliding_window_size
+        } else {
+            0
         }
-        dcache.kv[li].append(ck_buf.view_of(), cv_buf.view_of())
-        let block_pos_base: u64 = offset + 1
+        if skip > 0 {
+            dcache.kv[li].total_seen += skip
+        }
+        for c in skip..n_ctx {
+            let cap_off: u64 = c * cap_stride
+            dflare_mix(
+                pending_captured[cap_off..(cap_off + cap_stride)],
+                d.fuse_weights_softmax[(li * 4)..((li + 1) * 4)],
+                layer.dflare_norm.view_of(),
+                h,
+                eps,
+                mut tmp_h,
+                mut ctx_buf,
+            )
+            let offset: u64 = dcache.kv[li].total_seen
+            inkling.quant.quantize_act_q8_full(ctx_buf.view_of(), mut xq32)
+            inkling.kernels.matvec_dense(layer.k_proj_ctx, ctx_buf.view_of(), xq32, mut ck_buf)
+            inkling.kernels.matvec_dense(layer.v_proj_ctx, ctx_buf.view_of(), xq32, mut cv_buf)
+            for kh in 0u64..n_kv {
+                let off: u64 = kh * hd
+                inkling.kernels.rms_norm_weighted(ck_buf[off..(off + hd)], layer.k_norm_ctx.view_of(), eps, mut tmp_h[0..hd])
+                for j in 0u64..hd { ck_buf[off + j] = tmp_h[j] }
+                apply_rope_head(mut ck_buf[off..(off + hd)], hd, offset, cfg.rope_theta)
+            }
+            dcache.kv[li].append(ck_buf.view_of(), cv_buf.view_of())
+        }
+        let block_pos_base: u64 = dcache.kv[li].total_seen
 
         // Residual update + Input RMSNorm across all `b_len` tokens
         for t in 0u64..b_len {
@@ -260,7 +303,7 @@ pub fn DSparkDrafter.draft_block(
             inkling.kernels.rms_norm_weighted(residual[t_off..(t_off + h)], layer.input_layernorm.view_of(), eps, mut norm_all[t_off..(t_off + h)])
         }
 
-        // Weight-coalesced Q, K, V projections across all `b_len = 8` tokens (each matrix read ONCE from DRAM!)
+        // Weight-coalesced Q, K, V projections across all `b_len = 8` tokens (each matrix read ONCE!)
         inkling.kernels.matmul_dense_batch(layer.q_proj, norm_all.view_of(), b_len, mut q_all)
         inkling.kernels.matmul_dense_batch(layer.k_proj, norm_all.view_of(), b_len, mut bk_all)
         inkling.kernels.matmul_dense_batch(layer.v_proj, norm_all.view_of(), b_len, mut bv_all)
@@ -316,7 +359,7 @@ pub fn DSparkDrafter.draft_block(
                     let b_off: u64 = bt * kv_dim + kh * hd
                     let sc: f32 = inkling.kernels.dot_f32(q_all.view_of(), q_off, bk_all.view_of(), b_off, hd) * scale
                     if sc > m_sc {
-                        let a: f32 = std.f32.exp(m_sc - sc)
+                        let a: f32 = if l_sum == 0.0 { 0.0 } else { std.f32.exp(m_sc - sc) }
                         l_sum = l_sum * a + 1.0
                         m_sc = sc
                         for j in 0u64..hd { attn_all[o_off + j] = attn_all[o_off + j] * a + bv_all[b_off + j] }
@@ -331,7 +374,7 @@ pub fn DSparkDrafter.draft_block(
             }
         }
 
-        // Weight-coalesced O_proj + SwiGLU MLP across all `b_len = 8` tokens (each MLP matrix read ONCE!)
+        // Weight-coalesced O_proj + SwiGLU MLP across all `b_len = 8` tokens
         inkling.kernels.matmul_dense_batch(layer.o_proj, attn_all.view_of(), b_len, mut o_all)
         for i in 0u64..(b_len * h) { residual[i] = residual[i] + o_all[i] }
 
@@ -348,9 +391,22 @@ pub fn DSparkDrafter.draft_block(
         inkling.kernels.matmul_dense_batch(layer.down_proj, gate_all.view_of(), b_len, mut x)
     }
 
-    // Final norm on all `count` proposal positions + ONE batched `target.lm_head` projection (reads lm_head ONCE!)
+    // Final norm on all `count` proposal positions + ONE batched `target.lm_head` projection
     let rank: u64 = d.markov.rank
-    dflare_mix(captured_h, d.fuse_weights_softmax[12..16], d.markov.dflare_norm.view_of(), h, eps, mut tmp_h, mut ctx_buf)
+    if n_ctx > 0 {
+        let last_cap_off: u64 = (n_ctx - 1) * cap_stride
+        dflare_mix(
+            pending_captured[last_cap_off..(last_cap_off + cap_stride)],
+            d.fuse_weights_softmax[12..16],
+            d.markov.dflare_norm.view_of(),
+            h,
+            eps,
+            mut tmp_h,
+            mut ctx_buf,
+        )
+    } else {
+        for i in 0u64..h { ctx_buf[i] = 0.0 }
+    }
 
     let prop_norms: Vec<f32> = Vec.filled(count * h, 0.0f32)
     for step in 0u64..count {
@@ -368,8 +424,10 @@ pub fn DSparkDrafter.draft_block(
     let bias_logits: Vec<f32> = Vec.filled(d.unpadded_vocab, 0.0f32)
     let lq32 = inkling.quant.QuantActQ8.with_len(rank, 32)
 
+    let is_stochastic: bool = temperature > 1.0e-5
     let out_toks: Vec<u64> = Vec.with_capacity<u64>(count)
     let out_confs: Vec<f32> = Vec.with_capacity<f32>(count)
+    let out_probs: Vec<f32> = if is_stochastic { Vec.filled(count * d.unpadded_vocab, 0.0f32) } else { [] }
     let prev_tok: u64 = anchor_tok
     let in_dim: u64 = 2 * rank + 2 * h
 
@@ -395,7 +453,7 @@ pub fn DSparkDrafter.draft_block(
             latent[i] = std.f32.tanh(rnn_raw[2 * rank + i])
         }
 
-        // Folded Markov logit bias + softcap + greedy pick + confidence
+        // Folded Markov logit bias + softcap
         inkling.quant.quantize_act_q8_full(latent.view_of(), mut lq32)
         inkling.kernels.matvec_dense(d.markov.fold_weight, latent.view_of(), lq32, mut bias_logits)
 
@@ -411,31 +469,176 @@ pub fn DSparkDrafter.draft_block(
                 best_id = v
             }
         }
-        let exp_sum: f32 = 0.0
-        for v in 0u64..d.unpadded_vocab {
-            exp_sum += std.f32.exp(all_base_logits[bl_off + v] - best_val)
+        if is_stochastic {
+            inkling.tokenizer.compute_sampling_dist(
+                all_base_logits[bl_off..(bl_off + d.unpadded_vocab)],
+                temperature,
+                top_k,
+                top_p,
+                mut out_probs[bl_off..(bl_off + d.unpadded_vocab)],
+            )
+            let sampled_id: u64 = inkling.tokenizer.sample_from_weights(
+                out_probs[bl_off..(bl_off + d.unpadded_vocab)],
+                mut rng,
+            )
+            let conf: f32 = out_probs[bl_off + sampled_id]
+            prev_tok = sampled_id
+            out_toks.push(sampled_id)
+            out_confs.push(conf)
+        } else {
+            let exp_sum: f32 = 0.0
+            for v in 0u64..d.unpadded_vocab {
+                exp_sum += std.f32.exp(all_base_logits[bl_off + v] - best_val)
+            }
+            let conf: f32 = 1.0 / exp_sum
+            prev_tok = best_id
+            out_toks.push(best_id)
+            out_confs.push(conf)
         }
-        let conf: f32 = 1.0 / exp_sum
-        prev_tok = best_id
-        out_toks.push(best_id)
-        out_confs.push(conf)
     }
 
-    (out_toks, out_confs)
+    DraftProposal { tokens: out_toks, confs: out_confs, probs: out_probs }
+}
+
+/// Core exact speculative verification step shared by in-RAM and SSD-streamed paths:
+/// - When `rt.temperature <= 1e-5`: exact greedy `argmax` equivalence.
+/// - When `rt.temperature > 1e-5`: exact Leviathan/Chen rejection sampling (`min(1, q(x)/p(x))`
+///   accept + residual `max(0, q - p)` resample + target bonus sample), guaranteeing the EXACT
+///   same output distribution as ordinary temperature/top-k/top-p sampling!
+/// - Returns ONLY the `(accepted + 1) * 4 * H` accepted captured hidden states (never rejected ones!)
+///   and synchronizes `arena.captured` to the last accepted position.
+pub fn verify_logits_exact(
+    logits_all: [f32],
+    step_convs: [inkling.cache.VisitConvState],
+    step_captured: [f32],
+    draft_toks: [u64],
+    draft_probs: [f32],
+    v_len: u64,
+    hidden: u64,
+    rt: inkling.config.RuntimeConfig,
+    snap: inkling.cache.SpecSnapshot,
+    mut rng: inkling.tokenizer.Rng,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+) -> VerifyResult {
+    let k: u64 = draft_toks.len()
+    let total_steps: u64 = k + 1
+    let n_slots: u64 = cache.conv_states.len()
+    let cap_stride: u64 = 4 * hidden
+    let emitted: Vec<u64> = Vec.with_capacity<u64>(total_steps)
+    let accepted: u64 = 0
+    let is_stochastic: bool = rt.temperature > 1.0e-5
+    let snap_bytes: u64 = snap.backup_bytes()
+
+    if !is_stochastic {
+        for i in 0u64..k {
+            let target_next: u64 = argmax_slice(logits_all[(i * v_len)..((i + 1) * v_len)])
+            emitted.push(target_next)
+            if target_next == draft_toks[i] {
+                accepted += 1
+            } else {
+                let keep_steps: u64 = i + 1
+                let conv_off: u64 = i * n_slots
+                cache.rollback_partial(snap, keep_steps, total_steps, step_convs[conv_off..(conv_off + n_slots)])
+                let acc_cap: Vec<f32> = slice_captured_prefix(step_captured, keep_steps, cap_stride, mut arena)
+                return VerifyResult { emitted, accepted, accepted_captured: acc_cap, snap_backup_bytes: snap_bytes }
+            }
+        }
+        let bonus_tok: u64 = argmax_slice(logits_all[(k * v_len)..((k + 1) * v_len)])
+        emitted.push(bonus_tok)
+        let acc_cap: Vec<f32> = slice_captured_prefix(step_captured, total_steps, cap_stride, mut arena)
+        return VerifyResult { emitted, accepted, accepted_captured: acc_cap, snap_backup_bytes: snap_bytes }
+    }
+
+    // Stochastic exact Leviathan/Chen rejection sampling (`rt.temperature > 1e-5`)
+    let q_dist: Vec<f32> = Vec.filled(v_len, 0.0f32)
+    let res_dist: Vec<f32> = Vec.filled(v_len, 0.0f32)
+    let has_probs: bool = draft_probs.len() >= k * v_len
+
+    for i in 0u64..k {
+        let log_slice: [f32] = logits_all[(i * v_len)..((i + 1) * v_len)]
+        inkling.tokenizer.compute_sampling_dist(log_slice, rt.temperature, rt.top_k, rt.top_p, mut q_dist)
+        let x: u64 = draft_toks[i]
+        let qx: f32 = if x < v_len { q_dist[x] } else { 0.0 }
+        let px: f32 = if has_probs && x < v_len { draft_probs[i * v_len + x] } else { 1.0 }
+        let acc_prob: f32 = if px <= 0.0 {
+            if qx > 0.0 { 1.0 } else { 0.0 }
+        } else {
+            let ratio: f32 = qx / px
+            if ratio > 1.0 { 1.0 } else { ratio }
+        }
+        let u: f32 = rng.next_f32()
+        if u < acc_prob {
+            emitted.push(x)
+            accepted += 1
+        } else {
+            // Rejected at draft index `i`: sample correction token from normalized `max(0, q(v) - p(v))`!
+            let res_sum: f32 = 0.0
+            for v in 0u64..v_len {
+                let pv: f32 = if has_probs { draft_probs[i * v_len + v] } else if v == x { 1.0 } else { 0.0 }
+                let diff: f32 = q_dist[v] - pv
+                let rv: f32 = if diff > 0.0 { diff } else { 0.0 }
+                res_dist[v] = rv
+                res_sum += rv
+            }
+            let corr_tok: u64 = if res_sum > 1.0e-12 {
+                inkling.tokenizer.sample_from_weights(res_dist.view_of(), mut rng)
+            } else {
+                inkling.tokenizer.sample_from_weights(q_dist.view_of(), mut rng)
+            }
+            emitted.push(corr_tok)
+            let keep_steps: u64 = i + 1
+            let conv_off: u64 = i * n_slots
+            cache.rollback_partial(snap, keep_steps, total_steps, step_convs[conv_off..(conv_off + n_slots)])
+            let acc_cap: Vec<f32> = slice_captured_prefix(step_captured, keep_steps, cap_stride, mut arena)
+            return VerifyResult { emitted, accepted, accepted_captured: acc_cap, snap_backup_bytes: snap_bytes }
+        }
+    }
+
+    // All `k` draft tokens accepted -> sample bonus token from exact target distribution `q_k`!
+    let bonus_tok: u64 = inkling.tokenizer.sample_token(
+        logits_all[(k * v_len)..((k + 1) * v_len)],
+        rt.temperature,
+        rt.top_k,
+        rt.top_p,
+        mut rng,
+    )
+    emitted.push(bonus_tok)
+    let acc_cap: Vec<f32> = slice_captured_prefix(step_captured, total_steps, cap_stride, mut arena)
+    VerifyResult { emitted, accepted, accepted_captured: acc_cap, snap_backup_bytes: snap_bytes }
+}
+
+priv fn slice_captured_prefix(
+    step_captured: [f32],
+    keep_steps: u64,
+    cap_stride: u64,
+    mut arena: inkling.cache.ScratchArena,
+) -> Vec<f32> {
+    let want: u64 = keep_steps * cap_stride
+    if step_captured.len() < want || want == 0 {
+        return []
+    }
+    let out: Vec<f32> = Vec.filled(want, 0.0f32)
+    for i in 0u64..want { out[i] = step_captured[i] }
+    // Keep `arena.captured` synchronized to the LAST ACCEPTED token (never a rejected candidate!).
+    let last_off: u64 = (keep_steps - 1) * cap_stride
+    for i in 0u64..cap_stride { arena.captured[i] = step_captured[last_off + i] }
+    out
 }
 
 /// Coalesced lossless speculative verification round (reads each shared NVFP4/MXFP8 expert ONCE
-/// across all `k + 1` tokens, with O(1) zero-replay rollback on partial draft acceptance!).
-/// Mathematically guaranteed to emit 100% identical greedy tokens AND identical cache state to plain decoding!
-/// Returns `(emitted_tokens, num_accepted)`.
+/// across all `k + 1` tokens, with delta-slot rollback on partial draft acceptance!).
+/// Lossless for BOTH greedy (`temp == 0`) AND stochastic (`temp > 0` via Leviathan/Chen rejection sampling)!
 pub fn verify_draft_coalesced(
     target: inkling.model.Inkling2Model,
     anchor_tok: u64,
     draft_toks: [u64],
+    draft_probs: [f32],
     rt: inkling.config.RuntimeConfig,
+    mut rng: inkling.tokenizer.Rng,
     mut cache: inkling.cache.ModelCache,
     mut arena: inkling.cache.ScratchArena,
-) -> (Vec<u64>, u64) needs { std.tasks.Tasks } {
+) -> VerifyResult needs { std.tasks.Tasks } {
     let k: u64 = draft_toks.len()
     let total_steps: u64 = k + 1
     let batch_toks: Vec<u64> = Vec.with_capacity<u64>(total_steps)
@@ -443,32 +646,14 @@ pub fn verify_draft_coalesced(
     for i in 0u64..k { batch_toks.push(draft_toks[i]) }
 
     let snap = cache.snapshot_for_batch(total_steps)
-    let (logits_all, step_convs) = target.forward_batch_verify_tracked(
+    let (logits_all, step_convs, step_captured) = target.forward_batch_verify_tracked(
         batch_toks.view_of(), rt, true, true, true, mut cache, mut arena,
     )
-
-    let v_len: u64 = target.cfg.unpadded_vocab_size
-    let n_slots: u64 = cache.conv_states.len()
-    let emitted: Vec<u64> = Vec.with_capacity<u64>(total_steps)
-    let accepted: u64 = 0
-
-    for i in 0u64..k {
-        let target_next: u64 = argmax_slice(logits_all[(i * v_len)..((i + 1) * v_len)])
-        emitted.push(target_next)
-        if target_next == draft_toks[i] {
-            accepted += 1
-        } else {
-            // Rejected at draft index `i`: keep steps `0..=i` (`keep_steps = i + 1`) and roll back in O(1)!
-            let keep_steps: u64 = i + 1
-            let conv_off: u64 = i * n_slots
-            cache.rollback_partial(snap, keep_steps, total_steps, step_convs[conv_off..(conv_off + n_slots)])
-            return (emitted, accepted)
-        }
-    }
-    // All `k` draft tokens accepted -> emit bonus token from index `k` with ZERO rollback!
-    let bonus_tok: u64 = argmax_slice(logits_all[(k * v_len)..((k + 1) * v_len)])
-    emitted.push(bonus_tok)
-    (emitted, accepted)
+    verify_logits_exact(
+        logits_all.view_of(), step_convs.view_of(), step_captured.view_of(),
+        draft_toks, draft_probs, target.cfg.unpadded_vocab_size, target.cfg.hidden_size,
+        rt, snap, mut rng, mut cache, mut arena,
+    )
 }
 
 /// Coalesced lossless speculative verification for bounded-LRU SSD-streamed models (`--expert-cache-mb`).
@@ -477,10 +662,12 @@ pub fn verify_draft_coalesced_streaming(
     target: inkling.model.Inkling2Model,
     anchor_tok: u64,
     draft_toks: [u64],
+    draft_probs: [f32],
     rt: inkling.config.RuntimeConfig,
+    mut rng: inkling.tokenizer.Rng,
     mut cache: inkling.cache.ModelCache,
     mut arena: inkling.cache.ScratchArena,
-) -> (Vec<u64>, u64) needs { std.tasks.Tasks, std.sys.Fs } fails { inkling.safetensors.StError } {
+) -> VerifyResult needs { std.tasks.Tasks, std.sys.Fs } fails { inkling.safetensors.StError } {
     let k: u64 = draft_toks.len()
     let total_steps: u64 = k + 1
     let batch_toks: Vec<u64> = Vec.with_capacity<u64>(total_steps)
@@ -488,30 +675,14 @@ pub fn verify_draft_coalesced_streaming(
     for i in 0u64..k { batch_toks.push(draft_toks[i]) }
 
     let snap = cache.snapshot_for_batch(total_steps)
-    let (logits_all, step_convs) = target.forward_batch_verify_tracked_streaming(
+    let (logits_all, step_convs, step_captured) = target.forward_batch_verify_tracked_streaming(
         batch_toks.view_of(), rt, true, true, true, mut cache, mut arena,
     )?
-
-    let v_len: u64 = target.cfg.unpadded_vocab_size
-    let n_slots: u64 = cache.conv_states.len()
-    let emitted: Vec<u64> = Vec.with_capacity<u64>(total_steps)
-    let accepted: u64 = 0
-
-    for i in 0u64..k {
-        let target_next: u64 = argmax_slice(logits_all[(i * v_len)..((i + 1) * v_len)])
-        emitted.push(target_next)
-        if target_next == draft_toks[i] {
-            accepted += 1
-        } else {
-            let keep_steps: u64 = i + 1
-            let conv_off: u64 = i * n_slots
-            cache.rollback_partial(snap, keep_steps, total_steps, step_convs[conv_off..(conv_off + n_slots)])
-            return (emitted, accepted)
-        }
-    }
-    let bonus_tok: u64 = argmax_slice(logits_all[(k * v_len)..((k + 1) * v_len)])
-    emitted.push(bonus_tok)
-    (emitted, accepted)
+    verify_logits_exact(
+        logits_all.view_of(), step_convs.view_of(), step_captured.view_of(),
+        draft_toks, draft_probs, target.cfg.unpadded_vocab_size, target.cfg.hidden_size,
+        rt, snap, mut rng, mut cache, mut arena,
+    )
 }
 
 /// Loads official `mtp.safetensors` DSpark 3-layer drafter + folds `lm_head @ hidden_out.{weight,bias}`
@@ -781,47 +952,168 @@ test "verify_draft_coalesced matches plain sequential decoding identically even 
         let rt = inkling.config.RuntimeConfig.exact_f32()
         let m = inkling.model.build_synthetic_model(cfg, rt, false)
 
-        // Plain sequential greedy decode for 6 tokens after 2-token prompt [3, 7]
+        // Plain sequential greedy decode for 6 tokens after 2-token prompt [3, 7] (recording captured states too!)
         let c_plain = inkling.cache.ModelCache.new(cfg, 2, inkling.config.KvQuant.F32, false, 16)
         let a_plain = inkling.cache.ScratchArena.new(cfg)
         let prompt: [u64; 2] = [3, 7]
         for i in 0u64..2u64 {
-            m.forward_token(prompt[i], rt, i == 1, false, mut c_plain, mut a_plain)
+            m.forward_token(prompt[i], rt, i == 1, true, mut c_plain, mut a_plain)
         }
         let plain_out: Vec<u64> = []
+        let plain_caps: Vec<f32> = []
         let tok: u64 = argmax_slice(a_plain.logits.view_of())
         plain_out.push(tok)
         for _ in 0u64..5u64 {
-            m.forward_token(tok, rt, true, false, mut c_plain, mut a_plain)
+            m.forward_token(tok, rt, true, true, mut c_plain, mut a_plain)
+            for ci in 0u64..a_plain.captured.len() { plain_caps.push(a_plain.captured[ci]) }
             tok = argmax_slice(a_plain.logits.view_of())
             plain_out.push(tok)
         }
 
-        // Coalesced speculative verification with partial rejection + O(1) rollback + full accept!
+        // Coalesced speculative verification with partial rejection + delta rollback + full accept!
         let c_spec = inkling.cache.ModelCache.new(cfg, 2, inkling.config.KvQuant.F32, false, 16)
         let a_spec = inkling.cache.ScratchArena.new(cfg)
-        for i in 0u64..2u64 {
-            m.forward_token(prompt[i], rt, i == 1, false, mut c_spec, mut a_spec)
-        }
+        let rng = inkling.tokenizer.Rng.new(99)
+        let empty_probs: [f32; 0] = []
+        let (_, _, prefill_caps) = m.forward_batch_verify_tracked(prompt, rt, true, true, false, mut c_spec, mut a_spec)
+        // Prefill must capture ALL prompt positions (2 * 4 * H)!
+        assert prefill_caps.len() == 2 * 4 * cfg.hidden_size
         let anchor: u64 = argmax_slice(a_spec.logits.view_of())
+        // Re-run last logits check from batch output (since forward_batch_verify_tracked doesn't populate arena.logits)
+        let c_spec2 = inkling.cache.ModelCache.new(cfg, 2, inkling.config.KvQuant.F32, false, 16)
+        let a_spec2 = inkling.cache.ScratchArena.new(cfg)
+        let (pf_logits, _, pf_caps) = m.forward_batch_verify_tracked(prompt, rt, true, true, false, mut c_spec2, mut a_spec2)
+        assert pf_caps.len() == 2 * 4 * cfg.hidden_size
+        let v_len: u64 = cfg.unpadded_vocab_size
+        anchor = argmax_slice(pf_logits[v_len..(2 * v_len)])
         assert anchor == plain_out[0]
 
-        // Round 1: 1 right + 2 wrong -> partial accept (1) + O(1) rollback (crosses sliding_window=4!)
-        let wrong_tok: u64 = (plain_out[2] + 5) % cfg.unpadded_vocab_size
+        // Round 1: 1 right + 2 wrong -> partial accept (1) + delta rollback (crosses sliding_window=4!)
+        let wrong_tok: u64 = (plain_out[2] + 5) % v_len
         let draft1: [u64; 3] = [plain_out[1], wrong_tok, 11]
-        let (em1, acc1) = verify_draft_coalesced(m, anchor, draft1, rt, mut c_spec, mut a_spec)
-        assert acc1 == 1
-        assert em1.len() == 2
-        assert em1[0] == plain_out[1]
-        assert em1[1] == plain_out[2]
+        let r1 = verify_draft_coalesced(m, anchor, draft1, empty_probs, rt, mut rng, mut c_spec2, mut a_spec2)
+        assert r1.accepted == 1
+        assert r1.emitted.len() == 2
+        assert r1.emitted[0] == plain_out[1]
+        assert r1.emitted[1] == plain_out[2]
+        // Accepted captured states must have EXACTLY `(accepted + 1) = 2` positions (NOT 4!) and match plain decode!
+        let cap_stride: u64 = 4 * cfg.hidden_size
+        assert r1.accepted_captured.len() == 2 * cap_stride
+        for j in 0u64..(2 * cap_stride) {
+            assert std.f32.abs(r1.accepted_captured[j] - plain_caps[j]) < 1.0e-4
+        }
+        // `a_spec2.captured` must match the LAST ACCEPTED step (step 1), NOT rejected step 3!
+        for j in 0u64..cap_stride {
+            assert std.f32.abs(a_spec2.captured[j] - plain_caps[cap_stride + j]) < 1.0e-4
+        }
 
         // Round 2: all 2 right -> accept 2 + emit bonus (3 tokens total) matching plain decode bit-for-bit!
         let draft2: [u64; 2] = [plain_out[3], plain_out[4]]
-        let (em2, acc2) = verify_draft_coalesced(m, em1[1], draft2, rt, mut c_spec, mut a_spec)
-        assert acc2 == 2
-        assert em2.len() == 3
-        assert em2[0] == plain_out[3]
-        assert em2[1] == plain_out[4]
-        assert em2[2] == plain_out[5]
+        let r2 = verify_draft_coalesced(m, r1.emitted[1], draft2, empty_probs, rt, mut rng, mut c_spec2, mut a_spec2)
+        assert r2.accepted == 2
+        assert r2.emitted.len() == 3
+        assert r2.emitted[0] == plain_out[3]
+        assert r2.emitted[1] == plain_out[4]
+        assert r2.emitted[2] == plain_out[5]
+        assert r2.accepted_captured.len() == 3 * cap_stride
+
+        // Verify DSpark DraftCache stays 100% synchronized with target `cache.seq_len` across prefill + multi-token accepts!
+        let mcfg = inkling.config.MtpConfig {
+            hidden_size: 32,
+            num_hidden_layers: 2,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: 16,
+            intermediate_size: 32,
+            rms_norm_eps: 1.0e-6,
+            rope_theta: 1_000_000.0,
+            sliding_window_size: 4,
+            block_size: 4,
+            markov_rank: 8,
+            is_sliding: [true, false],
+            target_layer_ids: [1, 2, 3, 6],
+        }
+        let drafter = build_synthetic_dspark(mcfg, cfg.vocab_size, cfg.unpadded_vocab_size, inkling.config.QuantKind.F32)
+        let dcache = DraftCache.new(mcfg, 16)
+        let _ = drafter.draft_block(m, anchor, pf_caps.view_of(), mcfg.block_size, 0.0, 0, 1.0, mut rng, mut dcache)
+        assert dcache.kv[0].total_seen == 2
+        assert dcache.kv[1].total_seen == 2
+        let _ = drafter.draft_block(m, r1.emitted[1], r1.accepted_captured.view_of(), mcfg.block_size, 0.0, 0, 1.0, mut rng, mut dcache)
+        assert dcache.kv[0].total_seen == 4
+        assert dcache.kv[1].total_seen == 4
+        let _ = drafter.draft_block(m, r2.emitted[2], r2.accepted_captured.view_of(), mcfg.block_size, 0.0, 0, 1.0, mut rng, mut dcache)
+        assert dcache.kv[0].total_seen == 7
+        assert dcache.kv[1].total_seen == 7
+        assert dcache.kv[0].total_seen == c_spec2.seq_len
+        // Sliding draft layer 0 keeps window=4, full draft layer 1 keeps all 7!
+        assert dcache.kv[0].len == 4
+        assert dcache.kv[1].len == 7
     }
 }
+
+test "positive-temperature speculative rejection sampling preserves exact target distribution" {
+    // Target logits over 4 tokens at T=0.8: compute exact target distribution `q`
+    let target_logits: [f32; 8] = [
+        2.0, 1.2, 0.4, -0.5, // step 0 target logits
+        0.5, 1.5, -0.2, 0.8, // bonus step logits
+    ]
+    let q_exact: Vec<f32> = Vec.filled(4, 0.0f32)
+    inkling.tokenizer.compute_sampling_dist(target_logits[0..4], 0.8, 4, 1.0, mut q_exact)
+
+    // Intentionally mismatched drafter distribution `p` (heavily favors token 3 so most drafts reject!)
+    let p_draft: [f32; 4] = [0.05, 0.10, 0.15, 0.70]
+
+    let sliding: Vec<bool> = [true]
+    let cfg = inkling.config.InklingConfig {
+        vocab_size: 4,
+        unpadded_vocab_size: 4,
+        hidden_size: 4,
+        num_hidden_layers: 1,
+        num_attention_heads: 1,
+        num_key_value_heads: 1,
+        head_dim: 4,
+        sliding_window_size: 4,
+        sconv_kernel_size: 4,
+        n_layers_per_attn_res_block: 1,
+        core_start: 0,
+        core_end: 1,
+        num_passes: 1,
+        is_sliding: sliding,
+        ..inkling.config.InklingConfig.tiny_test()
+    }
+    let rt = inkling.config.RuntimeConfig {
+        temperature: 0.8,
+        top_k: 4,
+        top_p: 1.0,
+        ..inkling.config.RuntimeConfig.exact_f32()
+    }
+    let rng = inkling.tokenizer.Rng.new(777)
+    let counts: [u64; 4] = [0; 4]
+    let n_trials: u64 = 4000
+    let dummy_cap: Vec<f32> = Vec.filled(2 * 16, 0.0f32)
+
+    for _ in 0u64..n_trials {
+        let cache = inkling.cache.ModelCache.new(cfg, 1, inkling.config.KvQuant.F32, false, 8)
+        let arena = inkling.cache.ScratchArena.new(cfg)
+        let snap = cache.snapshot_for_batch(2)
+        // Advance cache as if 2 tokens ran
+        cache.seq_len = 2
+        let step_convs: Vec<inkling.cache.VisitConvState> = [cache.conv_states[0].clone(), cache.conv_states[0].clone()]
+        let draft_tok: u64 = inkling.tokenizer.sample_from_weights(p_draft, mut rng)
+        let d_arr: [u64; 1] = [draft_tok]
+        let res = verify_logits_exact(
+            target_logits, step_convs.view_of(), dummy_cap.view_of(),
+            d_arr, p_draft, 4, 4, rt, snap, mut rng, mut cache, mut arena,
+        )
+        assert res.emitted.len() == res.accepted + 1
+        assert cache.seq_len == res.accepted + 1
+        counts[res.emitted[0]] += 1
+    }
+
+    // Empirical frequency of first emitted token MUST match exact target distribution `q_exact`!
+    for v in 0u64..4u64 {
+        let emp: f32 = counts[v].to_f32() / n_trials.to_f32()
+        assert std.f32.abs(emp - q_exact[v]) < 0.035
+    }
+}
+

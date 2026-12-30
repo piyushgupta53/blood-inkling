@@ -238,6 +238,106 @@ pub fn VisitKVCache.append(mut kv: VisitKVCache, k: [f32], v: [f32]) {
     kv.total_seen += 1
 }
 
+/// Overwrites the most recently appended token slot (`len - 1`, or `(write_pos + ring_cap - 1) % ring_cap`)
+/// in place without advancing `len`, `total_seen`, or `write_pos`.
+/// Used by `--share-kv` on loop passes `p > 0` so each token occupies exactly ONE slot per physical layer.
+@overflow(wrap)
+pub fn VisitKVCache.overwrite_last(mut kv: VisitKVCache, k: [f32], v: [f32]) {
+    if kv.len == 0 {
+        kv.append(k, v)
+        return
+    }
+    let slot_dim: u64 = kv.num_kv_heads * kv.head_dim
+    if kv.is_sliding {
+        let last_slot: u64 = (kv.write_pos + kv.ring_cap - 1) % kv.ring_cap
+        let base: u64 = last_slot * slot_dim
+        for i in 0u64..slot_dim {
+            kv.k_f32[base + i] = k[i]
+            kv.v_f32[base + i] = v[i]
+        }
+        return
+    }
+    let pos: u64 = kv.len - 1
+    match kv.kv_quant {
+        .Q8 => {
+            let base_q: u64 = pos * slot_dim
+            let base_s: u64 = pos * kv.num_kv_heads
+            for h in 0u64..kv.num_kv_heads {
+                let h_off: u64 = h * kv.head_dim
+                let k_amax: f32 = 0.0
+                let v_amax: f32 = 0.0
+                for d in 0u64..kv.head_dim {
+                    let ka: f32 = std.f32.abs(k[h_off + d])
+                    let va: f32 = std.f32.abs(v[h_off + d])
+                    if ka > k_amax { k_amax = ka }
+                    if va > v_amax { v_amax = va }
+                }
+                kv.k_scale[base_s + h] = k_amax / 127.0
+                kv.v_scale[base_s + h] = v_amax / 127.0
+                let k_inv: f32 = if k_amax > 1.0e-30 { 127.0 / k_amax } else { 0.0 }
+                let v_inv: f32 = if v_amax > 1.0e-30 { 127.0 / v_amax } else { 0.0 }
+                for d in 0u64..kv.head_dim {
+                    let kq: i32 = std.f32.to_i32_sat(std.f32.clamp(std.f32.round(k[h_off + d] * k_inv), -127.0, 127.0))
+                    let vq: i32 = std.f32.to_i32_sat(std.f32.clamp(std.f32.round(v[h_off + d] * v_inv), -127.0, 127.0))
+                    kv.k_q8[base_q + h_off + d] = kq.to_i8()
+                    kv.v_q8[base_q + h_off + d] = vq.to_i8()
+                }
+            }
+        }
+        .Q4 => {
+            let gs: u64 = kv.q4_group_size
+            let ng_head: u64 = kv.head_dim / gs
+            let half_gs: u64 = gs / 2
+            let groups_per_tok: u64 = kv.num_kv_heads * ng_head
+            let base_q: u64 = pos * (slot_dim / 2)
+            let base_s: u64 = pos * groups_per_tok
+            for h in 0u64..kv.num_kv_heads {
+                let h_off: u64 = h * kv.head_dim
+                for g in 0u64..ng_head {
+                    let g_off: u64 = h_off + g * gs
+                    let k_amax: f32 = 0.0
+                    let v_amax: f32 = 0.0
+                    for d in 0u64..gs {
+                        let ka: f32 = std.f32.abs(k[g_off + d])
+                        let va: f32 = std.f32.abs(v[g_off + d])
+                        if ka > k_amax { k_amax = ka }
+                        if va > v_amax { v_amax = va }
+                    }
+                    let s_idx: u64 = base_s + h * ng_head + g
+                    kv.k_scale[s_idx] = k_amax / 7.0
+                    kv.v_scale[s_idx] = v_amax / 7.0
+                    let k_inv: f32 = if k_amax > 1.0e-30 { 7.0 / k_amax } else { 0.0 }
+                    let v_inv: f32 = if v_amax > 1.0e-30 { 7.0 / v_amax } else { 0.0 }
+                    let q_off: u64 = base_q + (g_off / 2)
+                    for p in 0u64..half_gs {
+                        let k0: i32 = std.f32.to_i32_sat(std.f32.clamp(std.f32.round(k[g_off + 2 * p] * k_inv), -7.0, 7.0)) + 8
+                        let k1: i32 = std.f32.to_i32_sat(std.f32.clamp(std.f32.round(k[g_off + 2 * p + 1] * k_inv), -7.0, 7.0)) + 8
+                        let v0: i32 = std.f32.to_i32_sat(std.f32.clamp(std.f32.round(v[g_off + 2 * p] * v_inv), -7.0, 7.0)) + 8
+                        let v1: i32 = std.f32.to_i32_sat(std.f32.clamp(std.f32.round(v[g_off + 2 * p + 1] * v_inv), -7.0, 7.0)) + 8
+                        kv.k_q4[q_off + p] = (k0.to_u8() & 0x0F) | ((k1.to_u8() & 0x0F) << 4)
+                        kv.v_q4[q_off + p] = (v0.to_u8() & 0x0F) | ((v1.to_u8() & 0x0F) << 4)
+                    }
+                }
+            }
+        }
+        .F32 => {
+            let base: u64 = pos * slot_dim
+            for i in 0u64..slot_dim {
+                kv.k_f32[base + i] = k[i]
+                kv.v_f32[base + i] = v[i]
+            }
+        }
+    }
+}
+
+/// Returns the live payload bytes stored in this `VisitKVCache` (for memory accounting & tests).
+pub fn VisitKVCache.storage_bytes(kv: VisitKVCache) -> u64 {
+    (kv.k_f32.len() + kv.v_f32.len()) * 4
+        + kv.k_q8.len() + kv.v_q8.len()
+        + kv.k_q4.len() + kv.v_q4.len()
+        + (kv.k_scale.len() + kv.v_scale.len()) * 4
+}
+
 /// Physical index of the oldest entry in the sliding ring buffer (0 when not wrapped).
 pub fn VisitKVCache.ring_oldest(kv: VisitKVCache) -> u64 {
     if !kv.is_sliding || kv.len < kv.ring_cap {
@@ -293,28 +393,32 @@ pub fn VisitKVCache.reset(mut kv: VisitKVCache) {
 }
 
 // ============================================================================
-// Bounded LRU SSD Expert Cache (`--expert-cache-mb <MB>`)
+// Bounded Byte-Budgeted LRU SSD Expert Cache (`--expert-cache-mb <MB>`)
 // ============================================================================
 
-/// One pre-allocated RAM slot inside `ExpertLruCache`, holding a single `(layer_idx, expert_id)`
-/// pair's packed `w13` + `w2` weights and scales directly in reusable `std.bytes.Bytes` buffers!
+/// One RAM slot inside `ExpertLruCache`, holding a single `(layer_idx, expert_id)`
+/// pair's packed `w13` + `w2` weights and scales directly in reusable `std.bytes.Bytes` buffers.
 pub struct ExpertLruSlot {
     pub valid: bool
     pub key: u64
     pub last_used: u64
     pub is_mxfp8: bool
+    pub alloc_bytes: u64
     pub w13_w: std.bytes.Bytes
     pub w13_s: std.bytes.Bytes
     pub w2_w: std.bytes.Bytes
     pub w2_s: std.bytes.Bytes
 }
 
-/// Strictly bounded RAM cache of on-disk Safetensors experts (`Flash-MoE` / `ssd-llm` style).
-/// On an 8 GB Mac (`--expert-cache-mb 2560`), keeps the shared backbone in RAM and streams
-/// NVFP4/MXFP8 experts via positional `pread` through a fixed slot pool with ZERO steady-state
-/// heap reallocation and ZERO OS swap thrashing!
+/// Strictly byte-budgeted RAM cache of on-disk Safetensors experts (`Flash-MoE` / `ssd-llm` style).
+/// Tracks exact allocated payload bytes across mixed NVFP4 (~4.27 MiB) and MXFP8 (~7.83 MiB) experts:
+/// - Same-format evictions reuse buffers in-place with ZERO heap allocation.
+/// - Cross-format evictions release oversized buffers so `allocated_bytes <= budget_bytes` holds strictly!
 pub struct ExpertLruCache {
     pub max_slots: u64
+    pub budget_bytes: u64
+    pub allocated_bytes: u64
+    pub peak_allocated_bytes: u64
     pub slots: Vec<ExpertLruSlot>
     pub key_to_slot: Map<u64, u64>
     pub clock: u64
@@ -326,6 +430,9 @@ pub struct ExpertLruCache {
 pub fn ExpertLruCache.disabled() -> ExpertLruCache {
     ExpertLruCache {
         max_slots: 0,
+        budget_bytes: 0,
+        allocated_bytes: 0,
+        peak_allocated_bytes: 0,
         slots: [],
         key_to_slot: Map.new(),
         clock: 0,
@@ -339,6 +446,9 @@ pub fn ExpertLruCache.with_slots(max_slots: u64) -> ExpertLruCache {
     let eff: u64 = if max_slots == 0 { 1 } else { max_slots }
     ExpertLruCache {
         max_slots: eff,
+        budget_bytes: 0,
+        allocated_bytes: 0,
+        peak_allocated_bytes: 0,
         slots: Vec.with_capacity<ExpertLruSlot>(eff),
         key_to_slot: Map.new(),
         clock: 0,
@@ -348,22 +458,30 @@ pub fn ExpertLruCache.with_slots(max_slots: u64) -> ExpertLruCache {
     }
 }
 
-/// Computes the exact bounded slot count for `budget_mb` MiB given the model's per-expert byte size.
+/// Creates a strictly byte-budgeted LRU cache capped at `budget_bytes` (across mixed NVFP4 and MXFP8).
+pub fn ExpertLruCache.with_budget_bytes(budget_bytes: u64, slot_hint: u64) -> ExpertLruCache {
+    if budget_bytes == 0 {
+        return ExpertLruCache.disabled()
+    }
+    let lru = ExpertLruCache.with_slots(slot_hint)
+    lru.budget_bytes = budget_bytes
+    lru
+}
+
+/// Creates a strictly byte-budgeted LRU cache for `budget_mb` MiB given the model's per-expert byte size.
 pub fn ExpertLruCache.for_budget_mb(cfg: inkling.config.InklingConfig, budget_mb: u64) -> ExpertLruCache {
     if budget_mb == 0 {
         return ExpertLruCache.disabled()
     }
     let h: u64 = cfg.hidden_size
     let inter: u64 = cfg.intermediate_size
-    // Worst-case NVFP4 expert pair: `2*inter*(h/2 + h/16) + h*(inter/2 + inter/16)` (~4.5 MiB on 2 Mini).
-    // Include small headroom for MXFP8 coda slots (~8.2 MiB).
+    // NVFP4 expert payload including E4M3 scales: `2*inter*(h/2 + h/16) + h*(inter/2 + inter/16)` (4,478,976 B on 2 Mini).
     let nvfp4_expert_bytes: u64 = (2 * inter) * (h / 2 + h / 16) + h * (inter / 2 + inter / 16)
-    let slot_est: u64 = if nvfp4_expert_bytes > 0 { nvfp4_expert_bytes } else { 4_500_000 }
+    let slot_est: u64 = if nvfp4_expert_bytes > 0 { nvfp4_expert_bytes } else { 4_478_976 }
     let budget_bytes: u64 = budget_mb * 1024 * 1024
     let n_slots: u64 = budget_bytes / slot_est
-    let min_slots: u64 = if cfg.num_experts_per_tok > 2 { cfg.num_experts_per_tok } else { 2 }
-    let final_slots: u64 = if n_slots < min_slots { min_slots } else { n_slots }
-    ExpertLruCache.with_slots(final_slots)
+    let hint: u64 = if n_slots == 0 { 1 } else { n_slots }
+    ExpertLruCache.with_budget_bytes(budget_bytes, hint)
 }
 
 @inline(always)
@@ -372,8 +490,40 @@ priv fn expert_cache_key(layer_idx: u64, expert_id: u64) -> u64 {
     (layer_idx << 32) | (expert_id & 0xFFFF_FFFF)
 }
 
-/// Ensures `(layer_idx, expert_id)` is loaded in the bounded LRU pool, reading ONLY on a miss
-/// via zero-realloc positional `pread` (`read_range_into`). Returns its resident slot index.
+priv fn streamed_expert_payload_bytes(
+    w13: inkling.quant.ExpertWeights,
+    w2: inkling.quant.ExpertWeights,
+) -> u64 {
+    let total: u64 = 0
+    match w13 {
+        .DiskStreamed { w_expert_bytes, s_expert_bytes, .. } => {
+            total += w_expert_bytes + s_expert_bytes
+        }
+        _ => {}
+    }
+    match w2 {
+        .DiskStreamed { w_expert_bytes, s_expert_bytes, .. } => {
+            total += w_expert_bytes + s_expert_bytes
+        }
+        _ => {}
+    }
+    total
+}
+
+priv fn clear_slot_buffers(mut slot: ExpertLruSlot) {
+    slot.valid = false
+    slot.key = 0
+    slot.last_used = 0
+    slot.is_mxfp8 = false
+    slot.alloc_bytes = 0
+    slot.w13_w = std.bytes.Bytes.new()
+    slot.w13_s = std.bytes.Bytes.new()
+    slot.w2_w = std.bytes.Bytes.new()
+    slot.w2_s = std.bytes.Bytes.new()
+}
+
+/// Ensures `(layer_idx, expert_id)` is loaded in the strictly byte-bounded LRU pool, reading ONLY
+/// on a miss via positional `pread` (`read_range_into`). Returns its resident slot index.
 pub fn ExpertLruCache.ensure_expert(
     mut lru: ExpertLruCache,
     layer_idx: u64,
@@ -389,36 +539,109 @@ pub fn ExpertLruCache.ensure_expert(
         return sid
     }
 
-    lru.misses += 1
-    let sid: u64 = if lru.slots.len() < lru.max_slots {
-        let new_id: u64 = lru.slots.len()
-        lru.slots.push(ExpertLruSlot {
-            valid: false,
-            key: 0,
-            last_used: 0,
-            is_mxfp8: false,
-            w13_w: std.bytes.Bytes.new(),
-            w13_s: std.bytes.Bytes.new(),
-            w2_w: std.bytes.Bytes.new(),
-            w2_s: std.bytes.Bytes.new(),
-        })
-        new_id
-    } else {
-        // Evict least-recently-used slot in place (ZERO heap allocation!).
-        let victim: u64 = 0
-        let oldest_t: u64 = lru.slots[0].last_used
-        for i in 1u64..lru.slots.len() {
-            if lru.slots[i].last_used < oldest_t {
-                oldest_t = lru.slots[i].last_used
-                victim = i
-            }
+    let needed: u64 = streamed_expert_payload_bytes(w13, w2)
+    if lru.budget_bytes > 0 && needed > lru.budget_bytes {
+        fail inkling.safetensors.StError.BadHeader {
+            msg: "expert payload ($needed bytes) exceeds configured LRU budget (${lru.budget_bytes} bytes)"
         }
-        if lru.slots[victim].valid {
-            let _ = lru.key_to_slot.remove(lru.slots[victim].key)
-        }
-        victim
     }
 
+    lru.misses += 1
+    let chosen_sid: Option<u64> = .None
+
+    if lru.budget_bytes > 0 {
+        // Strict byte-budget mode: evict LRU entries until `allocated_bytes + needed <= budget_bytes`
+        // (reusing an identical-size victim slot in place with zero reallocation whenever possible!).
+        while lru.allocated_bytes + needed > lru.budget_bytes {
+            let victim_opt: Option<u64> = .None
+            let oldest_t: u64 = 18_446_744_073_709_551_615u64
+            for i in 0u64..lru.slots.len() {
+                if lru.slots[i].valid && lru.slots[i].last_used < oldest_t {
+                    oldest_t = lru.slots[i].last_used
+                    victim_opt = .Some(i)
+                }
+            }
+            let .Some(victim) = victim_opt else { break }
+            let _ = lru.key_to_slot.remove(lru.slots[victim].key)
+            // If victim has exact same payload size AND fits budget, reuse its buffers in-place (0 allocs!).
+            if lru.slots[victim].alloc_bytes == needed && lru.allocated_bytes <= lru.budget_bytes {
+                lru.slots[victim].valid = false
+                chosen_sid = .Some(victim)
+                break
+            }
+            // Otherwise release victim's buffers so MXFP8 capacity never lingers past the budget!
+            lru.allocated_bytes -= lru.slots[victim].alloc_bytes
+            clear_slot_buffers(mut lru.slots[victim])
+        }
+
+        if chosen_sid is .None {
+            // Prefer reusing an empty slot so `lru.slots` stays compact.
+            for i in 0u64..lru.slots.len() {
+                if !lru.slots[i].valid && lru.slots[i].alloc_bytes == 0 {
+                    chosen_sid = .Some(i)
+                    break
+                }
+            }
+        }
+        if chosen_sid is .None {
+            let new_id: u64 = lru.slots.len()
+            lru.slots.push(ExpertLruSlot {
+                valid: false,
+                key: 0,
+                last_used: 0,
+                is_mxfp8: false,
+                alloc_bytes: 0,
+                w13_w: std.bytes.Bytes.new(),
+                w13_s: std.bytes.Bytes.new(),
+                w2_w: std.bytes.Bytes.new(),
+                w2_s: std.bytes.Bytes.new(),
+            })
+            chosen_sid = .Some(new_id)
+        }
+    } else {
+        // Slot-count bounded mode (`with_slots`, used by unit tests).
+        if lru.slots.len() < lru.max_slots {
+            let new_id: u64 = lru.slots.len()
+            lru.slots.push(ExpertLruSlot {
+                valid: false,
+                key: 0,
+                last_used: 0,
+                is_mxfp8: false,
+                alloc_bytes: 0,
+                w13_w: std.bytes.Bytes.new(),
+                w13_s: std.bytes.Bytes.new(),
+                w2_w: std.bytes.Bytes.new(),
+                w2_s: std.bytes.Bytes.new(),
+            })
+            chosen_sid = .Some(new_id)
+        } else {
+            let victim: u64 = 0
+            let oldest_t: u64 = lru.slots[0].last_used
+            for i in 1u64..lru.slots.len() {
+                if lru.slots[i].last_used < oldest_t {
+                    oldest_t = lru.slots[i].last_used
+                    victim = i
+                }
+            }
+            if lru.slots[victim].valid {
+                let _ = lru.key_to_slot.remove(lru.slots[victim].key)
+            }
+            if lru.slots[victim].alloc_bytes != needed {
+                lru.allocated_bytes -= lru.slots[victim].alloc_bytes
+                clear_slot_buffers(mut lru.slots[victim])
+            } else {
+                lru.slots[victim].valid = false
+            }
+            chosen_sid = .Some(victim)
+        }
+    }
+
+    let sid: u64 = match chosen_sid {
+        .Some(s) => s
+        .None => 0
+    }
+
+    let prev_alloc: u64 = lru.slots[sid].alloc_bytes
     let is_mx: bool = false
     match w13 {
         .DiskStreamed {
@@ -456,6 +679,14 @@ pub fn ExpertLruCache.ensure_expert(
         _ => {}
     }
 
+    if prev_alloc != needed {
+        lru.allocated_bytes = lru.allocated_bytes - prev_alloc + needed
+        lru.slots[sid].alloc_bytes = needed
+    }
+    if lru.allocated_bytes > lru.peak_allocated_bytes {
+        lru.peak_allocated_bytes = lru.allocated_bytes
+    }
+
     lru.slots[sid].valid = true
     lru.slots[sid].key = key
     lru.slots[sid].last_used = lru.clock
@@ -464,7 +695,7 @@ pub fn ExpertLruCache.ensure_expert(
     sid
 }
 
-/// Full 48-visit (or variable-loop `24 + 12*(P-1)`) cache for Inkling 2 Mini.
+/// Full 48-visit (or 24-layer shared-KV / variable-loop `24 + 12*(P-1)`) cache for Inkling 2 Mini.
 pub struct ModelCache {
     pub passes: u64
     pub share_loop_kv: bool
@@ -483,15 +714,19 @@ pub fn ModelCache.new(
 ) -> ModelCache {
     let eff_passes: u64 = if passes == 0 { cfg.num_passes } else { passes }
     let n_visits: u64 = cfg.num_visits(eff_passes)
+    // When `share_loop_kv == true`, allocate ONLY `cfg.num_hidden_layers` physical KV caches (real memory savings!).
+    let n_kv_slots: u64 = if share_loop_kv { cfg.num_hidden_layers } else { n_visits }
     let kv_dim: u64 = cfg.num_key_value_heads * cfg.head_dim
-    let kv_caches: Vec<VisitKVCache> = Vec.with_capacity<VisitKVCache>(n_visits)
-    let conv_states: Vec<VisitConvState> = Vec.with_capacity<VisitConvState>(n_visits)
-    for slot in 0u64..n_visits {
+    let kv_caches: Vec<VisitKVCache> = Vec.with_capacity<VisitKVCache>(n_kv_slots)
+    for slot in 0u64..n_kv_slots {
         let layer_idx: u64 = cfg.cache_slot_to_layer(slot)
         let sliding: bool = cfg.is_sliding_layer(layer_idx)
         kv_caches.push(VisitKVCache.new(
             sliding, kv_quant, cfg.num_key_value_heads, cfg.head_dim, cfg.sliding_window_size, initial_full_cap,
         ))
+    }
+    let conv_states: Vec<VisitConvState> = Vec.with_capacity<VisitConvState>(n_visits)
+    for _ in 0u64..n_visits {
         conv_states.push(VisitConvState.new(kv_dim, cfg.hidden_size, cfg.sconv_kernel_size))
     }
     ModelCache {
@@ -504,24 +739,47 @@ pub fn ModelCache.new(
     }
 }
 
+/// Returns total live KV cache payload bytes across all allocated visits/layers.
+pub fn ModelCache.kv_storage_bytes(c: ModelCache) -> u64 {
+    let total: u64 = 0
+    for i in 0u64..c.kv_caches.len() {
+        total += c.kv_caches[i].storage_bytes()
+    }
+    total
+}
+
 pub fn ModelCache.reset(mut c: ModelCache) {
     c.seq_len = 0
     for i in 0u64..c.kv_caches.len() {
         c.kv_caches[i].reset()
+    }
+    for i in 0u64..c.conv_states.len() {
         c.conv_states[i].reset()
     }
 }
 
-/// Snapshot of a sliding ring tail + conv states to support exact rollback during DSpark verification.
+/// Delta-slot snapshot of ONLY the `<= batch_len` sliding ring slots about to be overwritten
+/// (plus conv states) to support exact rollback during DSpark verification with `O(batch_len)`
+/// memory (~2.5 MiB for B=8 on 2 Mini instead of cloning 320 MiB full rings!).
 pub struct SpecSnapshot {
     pub seq_len: u64
     pub conv_states: Vec<VisitConvState>
     pub ring_lens: Vec<u64>
     pub ring_totals: Vec<u64>
     pub ring_writes: Vec<u64>
-    // Saved overwritten ring slots per visit (only needed when ring is already full!)
+    pub ring_saved_steps: Vec<u64>
+    // Delta-slot backups: length `ring_saved_steps[i] * kv_dim` (ONLY slots `(write_pos + s) % cap` for `s < saved_steps`!)
     pub ring_backup_k: Vec<Vec<f32>>
     pub ring_backup_v: Vec<Vec<f32>>
+}
+
+/// Returns total delta-slot ring backup bytes stored in this snapshot (for memory verification).
+pub fn SpecSnapshot.backup_bytes(snap: SpecSnapshot) -> u64 {
+    let total: u64 = 0
+    for i in 0u64..snap.ring_backup_k.len() {
+        total += (snap.ring_backup_k[i].len() + snap.ring_backup_v[i].len()) * 4
+    }
+    total
 }
 
 pub fn ModelCache.snapshot(c: ModelCache) -> SpecSnapshot {
@@ -529,23 +787,44 @@ pub fn ModelCache.snapshot(c: ModelCache) -> SpecSnapshot {
 }
 
 pub fn ModelCache.snapshot_for_batch(c: ModelCache, batch_len: u64) -> SpecSnapshot {
-    let n: u64 = c.kv_caches.len()
-    let convs: Vec<VisitConvState> = Vec.with_capacity<VisitConvState>(n)
-    let r_lens: Vec<u64> = Vec.with_capacity<u64>(n)
-    let r_tots: Vec<u64> = Vec.with_capacity<u64>(n)
-    let r_wr: Vec<u64> = Vec.with_capacity<u64>(n)
-    let bk_k: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n)
-    let bk_v: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n)
-    for i in 0u64..n {
+    let n_kv: u64 = c.kv_caches.len()
+    let n_conv: u64 = c.conv_states.len()
+    let convs: Vec<VisitConvState> = Vec.with_capacity<VisitConvState>(n_conv)
+    for i in 0u64..n_conv {
         convs.push(c.conv_states[i].clone())
+    }
+    let r_lens: Vec<u64> = Vec.with_capacity<u64>(n_kv)
+    let r_tots: Vec<u64> = Vec.with_capacity<u64>(n_kv)
+    let r_wr: Vec<u64> = Vec.with_capacity<u64>(n_kv)
+    let r_saved: Vec<u64> = Vec.with_capacity<u64>(n_kv)
+    let bk_k: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_kv)
+    let bk_v: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_kv)
+    for i in 0u64..n_kv {
         r_lens.push(c.kv_caches[i].len)
         r_tots.push(c.kv_caches[i].total_seen)
         r_wr.push(c.kv_caches[i].write_pos)
-        // Only copy sliding ring contents if batch could overwrite active slots!
+        // Save ONLY the `<= batch_len` sliding ring slots that could overwrite live entries!
         if c.kv_caches[i].is_sliding && c.kv_caches[i].len + batch_len > c.kv_caches[i].ring_cap {
-            bk_k.push(c.kv_caches[i].k_f32.clone())
-            bk_v.push(c.kv_caches[i].v_f32.clone())
+            let cap: u64 = c.kv_caches[i].ring_cap
+            let kv_dim: u64 = c.kv_caches[i].num_kv_heads * c.kv_caches[i].head_dim
+            let n_save: u64 = if batch_len < cap { batch_len } else { cap }
+            let sub_k: Vec<f32> = Vec.filled(n_save * kv_dim, 0.0f32)
+            let sub_v: Vec<f32> = Vec.filled(n_save * kv_dim, 0.0f32)
+            let wp: u64 = c.kv_caches[i].write_pos
+            for s in 0u64..n_save {
+                let phys: u64 = (wp + s) % cap
+                let src_base: u64 = phys * kv_dim
+                let dst_base: u64 = s * kv_dim
+                for d in 0u64..kv_dim {
+                    sub_k[dst_base + d] = c.kv_caches[i].k_f32[src_base + d]
+                    sub_v[dst_base + d] = c.kv_caches[i].v_f32[src_base + d]
+                }
+            }
+            r_saved.push(n_save)
+            bk_k.push(sub_k)
+            bk_v.push(sub_v)
         } else {
+            r_saved.push(0)
             bk_k.push([])
             bk_v.push([])
         }
@@ -556,6 +835,7 @@ pub fn ModelCache.snapshot_for_batch(c: ModelCache, batch_len: u64) -> SpecSnaps
         ring_lens: r_lens,
         ring_totals: r_tots,
         ring_writes: r_wr,
+        ring_saved_steps: r_saved,
         ring_backup_k: bk_k,
         ring_backup_v: bk_v,
     }
@@ -563,16 +843,25 @@ pub fn ModelCache.snapshot_for_batch(c: ModelCache, batch_len: u64) -> SpecSnaps
 
 pub fn ModelCache.restore(mut c: ModelCache, snap: SpecSnapshot) {
     c.seq_len = snap.seq_len
-    let n: u64 = c.kv_caches.len()
-    for i in 0u64..n {
+    for i in 0u64..c.conv_states.len() {
         c.conv_states[i] = snap.conv_states[i].clone()
+    }
+    for i in 0u64..c.kv_caches.len() {
         if c.kv_caches[i].is_sliding {
+            let cap: u64 = c.kv_caches[i].ring_cap
+            let kv_dim: u64 = c.kv_caches[i].num_kv_heads * c.kv_caches[i].head_dim
             c.kv_caches[i].len = snap.ring_lens[i]
             c.kv_caches[i].total_seen = snap.ring_totals[i]
             c.kv_caches[i].write_pos = snap.ring_writes[i]
-            if snap.ring_backup_k[i].len() > 0 {
-                c.kv_caches[i].k_f32 = snap.ring_backup_k[i].clone()
-                c.kv_caches[i].v_f32 = snap.ring_backup_v[i].clone()
+            let n_save: u64 = snap.ring_saved_steps[i]
+            for s in 0u64..n_save {
+                let phys: u64 = (snap.ring_writes[i] + s) % cap
+                let dst_base: u64 = phys * kv_dim
+                let src_base: u64 = s * kv_dim
+                for d in 0u64..kv_dim {
+                    c.kv_caches[i].k_f32[dst_base + d] = snap.ring_backup_k[i][src_base + d]
+                    c.kv_caches[i].v_f32[dst_base + d] = snap.ring_backup_v[i][src_base + d]
+                }
             }
         } else {
             c.kv_caches[i].rollback_full(snap.seq_len)
@@ -580,8 +869,8 @@ pub fn ModelCache.restore(mut c: ModelCache, snap: SpecSnapshot) {
     }
 }
 
-/// Rolls back a batch of `total_steps` tokens to keep the first `keep_steps` tokens in O(1)
-/// without re-running any forward compute! Exact even across wrapped sliding-window rings.
+/// Rolls back a batch of `total_steps` tokens to keep the first `keep_steps` tokens in `O(rejected)`
+/// without re-running any forward compute! Restores ONLY the overwritten delta slots in wrapped rings.
 pub fn ModelCache.rollback_partial(
     mut c: ModelCache,
     snap: SpecSnapshot,
@@ -591,9 +880,10 @@ pub fn ModelCache.rollback_partial(
 ) {
     let target_seq: u64 = snap.seq_len + keep_steps
     c.seq_len = target_seq
-    let n: u64 = c.kv_caches.len()
-    for i in 0u64..n {
+    for i in 0u64..c.conv_states.len() {
         c.conv_states[i] = kept_convs[i].clone()
+    }
+    for i in 0u64..c.kv_caches.len() {
         if c.kv_caches[i].is_sliding {
             let cap: u64 = c.kv_caches[i].ring_cap
             let kv_dim: u64 = c.kv_caches[i].num_kv_heads * c.kv_caches[i].head_dim
@@ -601,13 +891,16 @@ pub fn ModelCache.rollback_partial(
             c.kv_caches[i].len = new_len
             c.kv_caches[i].total_seen = snap.ring_totals[i] + keep_steps
             c.kv_caches[i].write_pos = (snap.ring_writes[i] + keep_steps) % cap
-            if snap.ring_backup_k[i].len() > 0 {
-                for s in keep_steps..total_steps {
-                    let slot: u64 = (snap.ring_writes[i] + s) % cap
-                    let base: u64 = slot * kv_dim
+            let n_save: u64 = snap.ring_saved_steps[i]
+            if n_save > 0 {
+                let end_s: u64 = if total_steps < n_save { total_steps } else { n_save }
+                for s in keep_steps..end_s {
+                    let phys: u64 = (snap.ring_writes[i] + s) % cap
+                    let dst_base: u64 = phys * kv_dim
+                    let src_base: u64 = s * kv_dim
                     for d in 0u64..kv_dim {
-                        c.kv_caches[i].k_f32[base + d] = snap.ring_backup_k[i][base + d]
-                        c.kv_caches[i].v_f32[base + d] = snap.ring_backup_v[i][base + d]
+                        c.kv_caches[i].k_f32[dst_base + d] = snap.ring_backup_k[i][src_base + d]
+                        c.kv_caches[i].v_f32[dst_base + d] = snap.ring_backup_v[i][src_base + d]
                     }
                 }
             }
@@ -787,4 +1080,137 @@ test "sliding ring buffer wraps cleanly and Q8/Q4 full caches roll back" {
     assert full_q4.len == 1
     assert full_q4.k_q4.len() == 4
     assert full_q4.k_scale.len() == 2
+
+    // Verify overwrite_last updates slot in-place without advancing len/total_seen
+    swa.overwrite_last(k1, k1)
+    assert swa.len == 3
+    assert swa.total_seen == 4
+    assert swa.k_f32[0] == 9.0
+    full.overwrite_last(k2, k2)
+    assert full.len == 1
+    full_q4.overwrite_last(k2, k2)
+    assert full_q4.len == 1
 }
+
+test "delta-slot SpecSnapshot uses O(batch_len) memory and rolls back wrapped sliding rings bit-exact" {
+    let sliding: Vec<bool> = [true, false]
+    let cfg = inkling.config.InklingConfig {
+        num_hidden_layers: 2,
+        core_start: 0,
+        core_end: 2,
+        num_passes: 2,
+        num_attention_heads: 2,
+        num_key_value_heads: 1,
+        head_dim: 4,
+        sliding_window_size: 16,
+        hidden_size: 8,
+        sconv_kernel_size: 4,
+        n_layers_per_attn_res_block: 2,
+        is_sliding: sliding,
+        ..inkling.config.InklingConfig.tiny_test()
+    }
+    let c = ModelCache.new(cfg, 2, inkling.config.KvQuant.F32, false, 32)
+    // Shared-KV cache must actually allocate half as many KV slots (2 instead of 4)!
+    let c_shared = ModelCache.new(cfg, 2, inkling.config.KvQuant.F32, true, 32)
+    assert c.kv_caches.len() == 4
+    assert c_shared.kv_caches.len() == 2
+    assert c_shared.kv_storage_bytes() < c.kv_storage_bytes()
+
+    // Fill cache past sliding window (20 tokens > ring_cap=16) so sliding ring has wrapped.
+    for t in 0u64..20u64 {
+        let v: f32 = (t + 1).to_f32()
+        let kv_vec: [f32; 4] = [v, v + 0.1, v + 0.2, v + 0.3]
+        for s in 0u64..c.kv_caches.len() {
+            c.kv_caches[s].append(kv_vec, kv_vec)
+        }
+        c.seq_len += 1
+    }
+
+    // Snapshot for a batch of 3 tokens (must save ONLY 3 slots per sliding visit, NOT 16!)
+    let snap = c.snapshot_for_batch(3)
+    // 2 sliding visits * 3 saved slots * 4 floats * 2 (K+V) * 4 bytes = 192 bytes (vs 1024 bytes for full clone)
+    assert snap.backup_bytes() == 192
+
+    // Simulate 3-token batch overwrite, keep 1 step, roll back steps 1..3
+    let kept_convs: Vec<VisitConvState> = []
+    for t in 0u64..3u64 {
+        let v: f32 = (100 + t).to_f32()
+        let kv_vec: [f32; 4] = [v, v, v, v]
+        for s in 0u64..c.kv_caches.len() {
+            c.kv_caches[s].append(kv_vec, kv_vec)
+        }
+        c.seq_len += 1
+        if t == 0 {
+            for ci in 0u64..c.conv_states.len() { kept_convs.push(c.conv_states[ci].clone()) }
+        }
+    }
+    c.rollback_partial(snap, 1, 3, kept_convs.view_of())
+    assert c.seq_len == 21
+    // Slot `(4 + 0) % 16 = 4` keeps step 0 (`100.0`), while slots 5 & 6 MUST be restored to pre-batch values (`6.0`, `7.0`)!
+    assert c.kv_caches[0].write_pos == 5
+    assert c.kv_caches[0].k_f32[4 * 4] == 100.0
+    assert c.kv_caches[0].k_f32[5 * 4] == 6.0
+    assert c.kv_caches[0].k_f32[6 * 4] == 7.0
+}
+
+test "ExpertLruCache strictly enforces byte budget across mixed NVFP4 and MXFP8 eviction cycles" {
+    provide { std.sys.MemFs } {
+        let f_nv: str = "/nvfp4.bin"
+        let f_mx: str = "/mxfp8.bin"
+        // NVFP4 expert = 100 bytes total (50+10+30+10), MXFP8 expert = 180 bytes total (90+15+60+15)
+        std.sys.Fs.write(f_nv, Vec.filled(1000, 0x11u8))?
+        std.sys.Fs.write(f_mx, Vec.filled(1800, 0x22u8))?
+
+        let nv_w13 = inkling.quant.ExpertWeights.DiskStreamed {
+            num_experts: 8, rows: 10, cols: 10, interleaved: true, is_mxfp8: false,
+            shard_path_w: f_nv.clone(), w_base_off: 0, w_expert_bytes: 50,
+            shard_path_s: f_nv.clone(), s_base_off: 400, s_expert_bytes: 10,
+            global_scale: Vec.filled(8, 1.0f32),
+        }
+        let nv_w2 = inkling.quant.ExpertWeights.DiskStreamed {
+            num_experts: 8, rows: 6, cols: 10, interleaved: false, is_mxfp8: false,
+            shard_path_w: f_nv.clone(), w_base_off: 500, w_expert_bytes: 30,
+            shard_path_s: f_nv.clone(), s_base_off: 800, s_expert_bytes: 10,
+            global_scale: Vec.filled(8, 1.0f32),
+        }
+        let mx_w13 = inkling.quant.ExpertWeights.DiskStreamed {
+            num_experts: 8, rows: 10, cols: 10, interleaved: true, is_mxfp8: true,
+            shard_path_w: f_mx.clone(), w_base_off: 0, w_expert_bytes: 90,
+            shard_path_s: f_mx.clone(), s_base_off: 800, s_expert_bytes: 15,
+            global_scale: Vec.filled(8, 1.0f32),
+        }
+        let mx_w2 = inkling.quant.ExpertWeights.DiskStreamed {
+            num_experts: 8, rows: 6, cols: 10, interleaved: false, is_mxfp8: true,
+            shard_path_w: f_mx.clone(), w_base_off: 1000, w_expert_bytes: 60,
+            shard_path_s: f_mx.clone(), s_base_off: 1500, s_expert_bytes: 15,
+            global_scale: Vec.filled(8, 1.0f32),
+        }
+
+        // Budget = 300 bytes -> holds at most 3 NVFP4 (300 B) OR 1 MXFP8 + 1 NVFP4 (280 B), NEVER 2 MXFP8 (360 B)!
+        let lru = ExpertLruCache.with_budget_bytes(300, 3)
+        for cycle in 0u64..4u64 {
+            let _ = lru.ensure_expert(0, cycle % 4, nv_w13, nv_w2)?
+            let _ = lru.ensure_expert(0, (cycle + 1) % 4, nv_w13, nv_w2)?
+            let _ = lru.ensure_expert(0, (cycle + 2) % 4, nv_w13, nv_w2)?
+            assert lru.allocated_bytes <= 300
+            let _ = lru.ensure_expert(1, cycle % 4, mx_w13, mx_w2)?
+            assert lru.allocated_bytes <= 300
+            let _ = lru.ensure_expert(1, (cycle + 1) % 4, mx_w13, mx_w2)?
+            assert lru.allocated_bytes <= 300
+            let _ = lru.ensure_expert(0, (cycle + 3) % 4, nv_w13, nv_w2)?
+            assert lru.allocated_bytes <= 300
+        }
+        assert lru.peak_allocated_bytes <= 300
+
+        // Budget smaller than a single MXFP8 expert (150 < 180) must fail cleanly instead of exceeding budget!
+        let tiny_lru = ExpertLruCache.with_budget_bytes(150, 1)
+        let too_big_err: bool = try {
+            let _ = tiny_lru.ensure_expert(1, 0, mx_w13, mx_w2)?
+            false
+        } catch {
+            _ => true
+        }
+        assert too_big_err
+    }
+}
+
