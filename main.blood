@@ -266,8 +266,14 @@ priv fn quantize_model_in_memory(src: inkling.model.Inkling2Model, quant_experts
                 (.F32 { data: d13, .. }, .F32 { data: d2, .. }) => {
                     if !is_mxfp8 {
                         (
-                            inkling.quant.quantize_experts_nvfp4(d13.view_of(), n_exp, 2 * inter, h, false),
-                            inkling.quant.quantize_experts_nvfp4(d2.view_of(), n_exp, h, inter, false),
+                            inkling.quant.pack_nvfp4_4rows(
+                                inkling.quant.quantize_experts_nvfp4(d13.view_of(), n_exp, 2 * inter, h, false),
+                                true,
+                            ),
+                            inkling.quant.pack_nvfp4_4rows(
+                                inkling.quant.quantize_experts_nvfp4(d2.view_of(), n_exp, h, inter, false),
+                                false,
+                            ),
                         )
                     } else {
                         (
@@ -721,15 +727,71 @@ priv fn run_bench_dspark(target: inkling.model.Inkling2Model) needs { std.sys.St
     println("  [DSpark Draft-7, n=$rounds] median=${fmt_fixed(med_ms, 2)} ms/round (mean=${fmt_fixed(mean_ms, 2)}, p95=${fmt_fixed(p95_ms, 2)} ms; ${fmt_fixed(med_ms / 7.0, 2)} ms/draft tok)")
 }
 
+priv fn stream_read_chunk_f32(a: [f32]) -> f32 {
+    let n: u64 = a.len()
+    let a0 = std.simd.f32x8.splat(0.0)
+    let a1 = std.simd.f32x8.splat(0.0)
+    let a2 = std.simd.f32x8.splat(0.0)
+    let a3 = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 32 <= n {
+        a0 = std.simd.f32x8.add(a0, std.simd.f32x8.load_slice(a, i))
+        a1 = std.simd.f32x8.add(a1, std.simd.f32x8.load_slice(a, i + 8))
+        a2 = std.simd.f32x8.add(a2, std.simd.f32x8.load_slice(a, i + 16))
+        a3 = std.simd.f32x8.add(a3, std.simd.f32x8.load_slice(a, i + 24))
+        i += 32
+    }
+    std.simd.f32x8.reduce_add(std.simd.f32x8.add(std.simd.f32x8.add(a0, a1), std.simd.f32x8.add(a2, a3)))
+}
+
+/// Measures host DRAM sequential read ceiling in pure Bloodlang (`256 MiB` buffer > L3/SLC).
+/// Returns `(peak_gbs, median_gbs)` across `n_iters` passes.
+priv fn measure_stream_dram_gbs(n_iters: u64) -> (f64, f64) needs { std.sys.Clock, std.tasks.Tasks } {
+    let nt: u64 = std.tasks.Tasks.width()
+    let n_chunks: u64 = if nt > 1 { nt * 4 } else { 1 }
+    let n_elems: u64 = 64 * 1024 * 1024 // 256 MiB
+    let buf: Vec<f32> = Vec.filled(n_elems, 0.25f32)
+    let outs: Vec<f32> = Vec.filled(n_chunks, 0.0f32)
+    let bs = buf.view_of()
+    let ch: u64 = n_elems / n_chunks
+    // Warmup 1 pass
+    std.tasks.par_for_chunks_mut(mut outs, 1) { ci, mut dst =>
+        let off: u64 = ci * ch
+        dst[0] = stream_read_chunk_f32(bs[off..(off + ch)])
+    }
+    let samples: Vec<f64> = Vec.with_capacity<f64>(n_iters)
+    let peak: f64 = 0.0
+    let bytes_gb: f64 = (n_elems.to_f64() * 4.0) / 1.0e9
+    for _ in 0u64..n_iters {
+        let t0: u64 = std.sys.Clock.now()
+        std.tasks.par_for_chunks_mut(mut outs, 1) { ci, mut dst =>
+            let off: u64 = ci * ch
+            dst[0] = stream_read_chunk_f32(bs[off..(off + ch)])
+        }
+        let dt_s: f64 = (std.sys.Clock.now() - t0).to_f64() / 1.0e9
+        let gbs: f64 = bytes_gb / dt_s
+        if gbs > peak { peak = gbs }
+        samples.push(gbs)
+    }
+    let (_, med_gbs, _, _, _) = summarize_samples(samples.view_of())
+    let _sink: f32 = outs[0]
+    (peak + (_sink * 0.0).to_f64(), med_gbs)
+}
+
 priv fn cmd_bench(mode: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let valid: bool = mode == "tiny" || mode == "mini4" || mode == "mini4q4" || mode == "mini8" || mode == "stream" || mode == "all"
+    let valid: bool = mode == "dram" || mode == "tiny" || mode == "mini4" || mode == "mini4q4" || mode == "mini8" || mode == "stream" || mode == "all"
     if !valid {
-        eprintln("ERROR: unknown bench mode '$mode' (expected tiny | mini4 | mini4q4 | mini8 | stream | all)")
+        eprintln("ERROR: unknown bench mode '$mode' (expected dram | tiny | mini4 | mini4q4 | mini8 | stream | all)")
         return 1u8
     }
     println("=== Bloodlang Inkling 2 Mini — CPU Performance Benchmark ===")
     println("Active worker threads (PoolTasks): ${std.tasks.Tasks.width()}")
     println("Scope: forward_token incl. LM head (V=200058) + KV/conv updates; excl. token sampling; synthetic weights, short context.")
+
+    if mode == "dram" || mode == "mini4" || mode == "mini4q4" || mode == "mini8" || mode == "all" {
+        let (peak_bw, med_bw) = measure_stream_dram_gbs(6)
+        println("Host STREAM Read Baseline (256 MiB DRAM, ${std.tasks.Tasks.width()}T): peak=${fmt_fixed(peak_bw, 2)} GB/s | median=${fmt_fixed(med_bw, 2)} GB/s")
+    }
 
     if mode == "tiny" || mode == "all" {
         let cfg_t = inkling.config.InklingConfig.tiny_test()
@@ -1514,9 +1576,12 @@ priv fn cmd_info() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
     println("Active SIMD  : $simd_str")
     println("Host Threads : ${std.tasks.Tasks.width()} worker threads (PoolTasks)")
     println("")
-    println("Official 26.4B Checkpoint Footprint (text-only vs full HF download):")
+    println("Official 26.4B Checkpoint Footprint (verified from HF safetensors header):")
     println("  HF safetensors payload : 19.53 GB total (18.89 GB language model + 0.64 GB vision; MTP separate)")
-    println("  Logical active weights : ~2.40 GB/tok (3-pass / 48v) | ~1.88 GB/tok (2-pass / 36v) | ~1.36 GB/tok (1-pass / 24v)")
+    println("  Active weights / tok (48 visits / 3-pass, 44 NVFP4 + 4 MXFP8 = 1.84 GB active experts):")
+    println("    Raw BF16 dense+LM    : 5.55 GB/tok")
+    println("    Q8 dense + Q4 LM     : 3.79 GB/tok")
+    println("    Q4 dense + Q4 LM     : 3.14 GB/tok (3-pass / 48v) | 2.44 GB/tok (2-pass / 36v) | 1.75 GB/tok (1-pass / 24v)")
     println("")
     println("Total KV Cache Memory (40 sliding FP32 visits @ 1024 window + 8 full-attention visits):")
     println("  1K context   : 384 MiB FP32  |  330 MiB w/ Q4 full-KV (-14.1% total; 6.4x on full layers)")

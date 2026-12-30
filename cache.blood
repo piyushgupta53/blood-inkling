@@ -152,14 +152,20 @@ pub fn VisitKVCache.new(
 }
 
 /// Appends one token's `[num_kv_heads * head_dim]` K and V vectors into this visit's KV cache.
-@overflow(wrap)
 pub fn VisitKVCache.append(mut kv: VisitKVCache, k: [f32], v: [f32]) {
     let slot_dim: u64 = kv.num_kv_heads * kv.head_dim
     if kv.is_sliding {
         let base: u64 = kv.write_pos * slot_dim
-        for i in 0u64..slot_dim {
+        let i: u64 = 0
+        while i + 8 <= slot_dim {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(k, i), mut kv.k_f32, base + i)
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(v, i), mut kv.v_f32, base + i)
+            i += 8
+        }
+        while i < slot_dim {
             kv.k_f32[base + i] = k[i]
             kv.v_f32[base + i] = v[i]
+            i += 1
         }
         kv.write_pos = (kv.write_pos + 1) % kv.ring_cap
         if kv.len < kv.ring_cap {
@@ -933,6 +939,8 @@ pub struct ScratchArena {
     pub v_norm: Vec<f32>
     pub gate_cat: Vec<f32>
     pub gate_z: Vec<f32>
+    pub gate_cat_3: Vec<f32>
+    pub qkv_gate_out: Vec<f32>
     pub fused_qgrs_out: Vec<f32>
     pub q_buf: Vec<f32>
     pub k_buf: Vec<f32>
@@ -964,6 +972,8 @@ pub struct ScratchArena {
     pub final_norm: Vec<f32>
     pub logits: Vec<f32>
     pub x_q32: inkling.quant.QuantActQ8
+    pub k_q32: inkling.quant.QuantActQ8
+    pub v_q32: inkling.quant.QuantActQ8
     pub x_q16: inkling.quant.QuantActQ8
     pub o_q32: inkling.quant.QuantActQ8
     pub act_q16: inkling.quant.QuantActQ8
@@ -1005,6 +1015,8 @@ pub fn ScratchArena.new(cfg: inkling.config.InklingConfig) -> ScratchArena {
         v_norm: Vec.filled(h, 0.0f32),
         gate_cat: Vec.filled(2 * h, 0.0f32),
         gate_z: Vec.filled(cfg.gate_rank, 0.0f32),
+        gate_cat_3: Vec.filled(6 * h, 0.0f32),
+        qkv_gate_out: Vec.filled(3 * h, 0.0f32),
         fused_qgrs_out: Vec.filled(fused_out_dim, 0.0f32),
         q_buf: Vec.filled(q_dim, 0.0f32),
         k_buf: Vec.filled(kv_dim, 0.0f32),
@@ -1036,6 +1048,8 @@ pub fn ScratchArena.new(cfg: inkling.config.InklingConfig) -> ScratchArena {
         final_norm: Vec.filled(h, 0.0f32),
         logits: Vec.filled(cfg.unpadded_vocab_size, 0.0f32),
         x_q32: inkling.quant.QuantActQ8.with_len(h, 32),
+        k_q32: inkling.quant.QuantActQ8.with_len(h, 32),
+        v_q32: inkling.quant.QuantActQ8.with_len(h, 32),
         x_q16: inkling.quant.QuantActQ8.with_len(h, 16),
         o_q32: inkling.quant.QuantActQ8.with_len(q_dim, 32),
         act_q16: inkling.quant.QuantActQ8.with_len(cfg.intermediate_size, 16),

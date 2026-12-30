@@ -806,6 +806,7 @@ priv fn make_synth_dense(rows: u64, cols: u64, dense_quant: inkling.config.Quant
             inkling.quant.DenseMatrix.Q8_32 {
                 rows,
                 cols,
+                packed4: rows >= 4,
                 data: Vec.filled(rows * cols, 17i8),
                 scales: Vec.filled(rows * ng, sc / 127.0),
             }
@@ -816,6 +817,7 @@ priv fn make_synth_dense(rows: u64, cols: u64, dense_quant: inkling.config.Quant
             inkling.quant.DenseMatrix.Q4_32 {
                 rows,
                 cols,
+                packed4: rows >= 4,
                 data: Vec.filled(rows * half, 0x97u8),
                 scales: Vec.filled(rows * ng, sc / 7.0),
             }
@@ -825,6 +827,7 @@ priv fn make_synth_dense(rows: u64, cols: u64, dense_quant: inkling.config.Quant
             inkling.quant.DenseMatrix.Q8_32 {
                 rows,
                 cols,
+                packed4: rows >= 4,
                 data: Vec.filled(rows * cols, 17i8),
                 scales: Vec.filled(rows * ng, sc / 127.0),
             }

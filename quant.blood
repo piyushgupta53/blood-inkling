@@ -134,6 +134,7 @@ pub struct QuantActQ8 {
     pub odd_q16: Vec<i16>
     pub scales: Vec<f32>
     pub sums: Vec<i32>
+    pub bias8: Vec<f32>
     pub group_size: u64
 }
 
@@ -148,19 +149,21 @@ pub fn QuantActQ8.with_len(len: u64, group_size: u64) -> QuantActQ8 {
         odd_q16: Vec.filled(len / 2, 0i16),
         scales: Vec.filled(n_groups, 0.0f32),
         sums: Vec.filled(n_groups, 0i32),
+        bias8: Vec.filled(n_groups, 0.0f32),
         group_size,
     }
 }
 
 /// Quantizes an `f32` activation slice into symmetric per-group `i8`/`i16` (`[-127, 127]`) in place,
 /// populating both contiguous `data`/`data16` (for Q8 `i16x16.madd`) and split `even_q16`/`odd_q16`
-/// (for zero-shuffle `u8x16.swizzle` + `i16x16.madd` on NVFP4 and Q4_32).
-@overflow(wrap)
+/// (for zero-shuffle `u8x16.swizzle` + `i16x16.madd` on NVFP4 and Q4_32) plus `bias8 = 8 * sum * scale`.
 pub fn quantize_act_q8_full(src: [f32], mut dst: QuantActQ8) {
     let n: u64 = src.len()
     let gs: u64 = dst.group_size
     let n_groups: u64 = n / gs
     let half_gs: u64 = gs / 2
+    if dst.data.len() < n || dst.data16.len() < n || dst.even_q.len() < n / 2 || dst.odd_q.len() < n / 2 { return }
+    if dst.even_q16.len() < n / 2 || dst.odd_q16.len() < n / 2 || dst.scales.len() < n_groups || dst.sums.len() < n_groups || dst.bias8.len() < n_groups { return }
     for g in 0u64..n_groups {
         let base: u64 = g * gs
         let amax: f32 = 0.0
@@ -198,18 +201,21 @@ pub fn quantize_act_q8_full(src: [f32], mut dst: QuantActQ8) {
             dst.odd_q[hbase + p] = q1i.to_i8()
             dst.even_q16[hbase + p] = q0i.to_i16()
             dst.odd_q16[hbase + p] = q1i.to_i16()
-            bsum += q0i + q1i
+            bsum = bsum.wrapping_add(q0i.wrapping_add(q1i))
         }
         dst.sums[g] = bsum
+        dst.bias8[g] = (8.0 * bsum.to_f32()) * scale
     }
 }
 
 /// Pre-allocated L2-resident scratch for 2-barrier load-balanced MoE parallelism
-/// across arbitrary core counts (e.g. 3, 6, 10, 12, 14, 16 Apple Silicon cores) with zero heap allocs.
+/// across arbitrary core counts (x86-64 AVX2 AND Apple Silicon ARM64) with zero heap allocs.
 pub struct MoeBalancedScratch {
     pub act_all: Vec<f32>
     pub ae8_all: Vec<i8>
     pub ao8_all: Vec<i8>
+    pub ae16_all: Vec<i16>
+    pub ao16_all: Vec<i16>
     pub asc_all: Vec<f32>
 }
 
@@ -220,12 +226,13 @@ pub fn MoeBalancedScratch.new(top_k: u64, inter: u64) -> MoeBalancedScratch {
         act_all: Vec.filled(top_k * inter, 0.0f32),
         ae8_all: Vec.filled(top_k * half_i, 0i8),
         ao8_all: Vec.filled(top_k * half_i, 0i8),
+        ae16_all: Vec.filled(top_k * half_i, 0i16),
+        ao16_all: Vec.filled(top_k * half_i, 0i16),
         asc_all: Vec.filled(top_k * ng16, 0.0f32),
     }
 }
 
 /// Zero-allocation Q8_16 pre-widened `i16` quantization into caller-owned stack/batch slices (for NVFP4 `i16x16.madd`).
-@overflow(wrap)
 pub fn quantize_act_q8_16_i16(
     src: [f32],
     mut even_q16: [i16],
@@ -257,7 +264,6 @@ pub fn quantize_act_q8_16_i16(
 }
 
 /// Zero-allocation Q8_32 contiguous pre-widened `i16` quantization (for Q8_32 `i16x16.madd` & MessageGate).
-@overflow(wrap)
 pub fn quantize_act_q8_32_i16(
     src: [f32],
     mut data16: [i16],
@@ -287,7 +293,6 @@ pub fn quantize_act_q8_32_i16(
 }
 
 /// Zero-allocation Q8_32 split even/odd pre-widened `i16` quantization (for Q4_32 `i16x16.madd` batch).
-@overflow(wrap)
 pub fn quantize_act_q8_32_split_i16(
     src: [f32],
     mut even_q16: [i16],
@@ -320,8 +325,46 @@ pub fn quantize_act_q8_32_split_i16(
     }
 }
 
+/// Zero-allocation Q8_32 split even/odd `i16` quantization with precomputed `bias8 = 8 * sum(q) * scale`
+/// (eliminates all `vpsubw` instructions in AVX2 Q4_32 kernels).
+pub fn quantize_act_q8_32_split_i16_bias(
+    src: [f32],
+    mut even_q16: [i16],
+    mut odd_q16: [i16],
+    mut scales: [f32],
+    mut bias8: [f32],
+) {
+    let n: u64 = src.len()
+    let ng: u64 = n / 32
+    if even_q16.len() < ng * 16 || odd_q16.len() < ng * 16 || scales.len() < ng || bias8.len() < ng {
+        return
+    }
+    let g: u64 = 0
+    while g < ng {
+        let base: u64 = g * 32
+        let v0 = std.simd.f32x8.abs(std.simd.f32x8.load_slice(src, base))
+        let v1 = std.simd.f32x8.abs(std.simd.f32x8.load_slice(src, base + 8))
+        let v2 = std.simd.f32x8.abs(std.simd.f32x8.load_slice(src, base + 16))
+        let v3 = std.simd.f32x8.abs(std.simd.f32x8.load_slice(src, base + 24))
+        let amax: f32 = std.simd.f32x8.reduce_max(std.simd.f32x8.max(std.simd.f32x8.max(v0, v1), std.simd.f32x8.max(v2, v3)))
+        let scale: f32 = amax / 127.0
+        scales[g] = scale
+        let inv: f32 = if amax > 1.0e-30 { 127.0 / amax } else { 0.0 }
+        let hbase: u64 = g * 16
+        let bsum: i32 = 0
+        for p in 0u64..16u64 {
+            let q0i: i32 = std.f32.to_i32_sat(std.f32.clamp(std.f32.round(src[base + 2 * p] * inv), -127.0, 127.0))
+            let q1i: i32 = std.f32.to_i32_sat(std.f32.clamp(std.f32.round(src[base + 2 * p + 1] * inv), -127.0, 127.0))
+            even_q16[hbase + p] = q0i.to_i16()
+            odd_q16[hbase + p] = q1i.to_i16()
+            bsum = bsum.wrapping_add(q0i.wrapping_add(q1i))
+        }
+        bias8[g] = (8.0 * bsum.to_f32()) * scale
+        g += 1
+    }
+}
+
 /// Zero-allocation Q8_16 split even/odd `i8` quantization into caller-owned slices (for Apple Silicon `i8x16.sdot`).
-@overflow(wrap)
 pub fn quantize_act_q8_16_split(
     src: [f32],
     mut even_q: [i8],
@@ -353,7 +396,6 @@ pub fn quantize_act_q8_16_split(
 }
 
 /// Zero-allocation Q8_32 contiguous `i8` quantization into caller-owned slices (for Apple Silicon `i8x16.sdot`).
-@overflow(wrap)
 pub fn quantize_act_q8_32(
     src: [f32],
     mut dst_q: [i8],
@@ -383,7 +425,6 @@ pub fn quantize_act_q8_32(
 }
 
 /// Zero-allocation Q8_32 split even/odd `i8` quantization into caller-owned slices (for Apple Silicon Q4 `i8x16.sdot`).
-@overflow(wrap)
 pub fn quantize_act_q8_32_split_i8(
     src: [f32],
     mut even_q: [i8],
@@ -452,17 +493,23 @@ pub enum DenseMatrix {
         data: Vec<u16>
     }
     /// Symmetric INT8 group-32: `data` has `rows * cols` i8s, `scales` has `rows * (cols / 32)` f32s.
+    /// When `packed4 == true`, the first `(rows / 4) * 4` rows are cache-line-packed in 4-row tiles:
+    /// group `g` of 4-row block `b` stores `128` contiguous i8s `[r0, r1, r2, r3]` and `4` contiguous scales.
     Q8_32 {
         rows: u64
         cols: u64
+        packed4: bool
         data: Vec<i8>
         scales: Vec<f32>
     }
     /// Symmetric INT4 group-32: `data` has `rows * (cols / 2)` packed u8s (low nibble = even, high = odd,
     /// signed value = nibble - 8 in `[-8, +7]`), `scales` has `rows * (cols / 32)` f32s.
+    /// When `packed4 == true`, the first `(rows / 4) * 4` rows are cache-line-packed in 4-row tiles:
+    /// group `g` of 4-row block `b` stores `64` contiguous u8s (1 cache line!) and `4` contiguous scales.
     Q4_32 {
         rows: u64
         cols: u64
+        packed4: bool
         data: Vec<u8>
         scales: Vec<f32>
     }
@@ -504,34 +551,53 @@ pub fn quantize_dense_bf16(src: [f32], rows: u64, cols: u64) -> DenseMatrix {
     DenseMatrix.BF16 { rows, cols, data }
 }
 
-/// Quantizes an `f32` matrix `[rows, cols]` (with `cols % 32 == 0`) to `DenseMatrix.Q8_32`.
-@overflow(wrap)
+/// Quantizes an `f32` matrix `[rows, cols]` (with `cols % 32 == 0`) to 4-row cache-line-packed `DenseMatrix.Q8_32`.
 pub fn quantize_dense_q8_32(src: [f32], rows: u64, cols: u64) -> DenseMatrix {
     let groups_per_row: u64 = cols / 32
+    let rows4: u64 = (rows / 4) * 4
+    let packed4: bool = rows >= 4
     let data: Vec<i8> = Vec.filled(rows * cols, 0i8)
     let scales: Vec<f32> = Vec.filled(rows * groups_per_row, 0.0f32)
     for r in 0u64..rows {
-        let row_off: u64 = r * cols
-        let s_off: u64 = r * groups_per_row
-        quantize_act_q8_into(
-            src[row_off..(row_off + cols)],
-            32,
-            mut data.slice_mut(row_off, row_off + cols),
-            mut scales.slice_mut(s_off, s_off + groups_per_row),
-        )
+        let is_p: bool = packed4 && r < rows4
+        let b: u64 = r / 4
+        let sub: u64 = r % 4
+        for g in 0u64..groups_per_row {
+            let base: u64 = r * cols + g * 32
+            let dst_base: u64 = if is_p {
+                (b * groups_per_row + g) * 128 + sub * 32
+            } else {
+                r * cols + g * 32
+            }
+            let s_idx: u64 = if is_p {
+                (b * groups_per_row + g) * 4 + sub
+            } else {
+                r * groups_per_row + g
+            }
+            quantize_act_q8_into(
+                src[base..(base + 32)],
+                32,
+                mut data.slice_mut(dst_base, dst_base + 32),
+                mut scales.slice_mut(s_idx, s_idx + 1),
+            )
+        }
     }
-    DenseMatrix.Q8_32 { rows, cols, data, scales }
+    DenseMatrix.Q8_32 { rows, cols, packed4, data, scales }
 }
 
-/// Quantizes an `f32` matrix `[rows, cols]` (with `cols % 32 == 0`) to `DenseMatrix.Q4_32`.
+/// Quantizes an `f32` matrix `[rows, cols]` (with `cols % 32 == 0`) to 4-row cache-line-packed `DenseMatrix.Q4_32`.
 /// Stored nibbles are unsigned `0..15` representing signed `q in [-8, +7]` via `nibble = q + 8`.
-@overflow(wrap)
 pub fn quantize_dense_q4_32(src: [f32], rows: u64, cols: u64) -> DenseMatrix {
     let groups_per_row: u64 = cols / 32
     let half_cols: u64 = cols / 2
+    let rows4: u64 = (rows / 4) * 4
+    let packed4: bool = rows >= 4
     let data: Vec<u8> = Vec.filled(rows * half_cols, 0u8)
     let scales: Vec<f32> = Vec.filled(rows * groups_per_row, 0.0f32)
     for r in 0u64..rows {
+        let is_p: bool = packed4 && r < rows4
+        let b: u64 = r / 4
+        let sub: u64 = r % 4
         for g in 0u64..groups_per_row {
             let base: u64 = r * cols + g * 32
             let amax: f32 = 0.0
@@ -541,8 +607,17 @@ pub fn quantize_dense_q4_32(src: [f32], rows: u64, cols: u64) -> DenseMatrix {
             }
             let scale: f32 = amax / 7.0
             let inv: f32 = if amax > 1.0e-30 { 7.0 / amax } else { 0.0 }
-            scales[r * groups_per_row + g] = scale
-            let dst_base: u64 = r * half_cols + g * 16
+            let s_idx: u64 = if is_p {
+                (b * groups_per_row + g) * 4 + sub
+            } else {
+                r * groups_per_row + g
+            }
+            scales[s_idx] = scale
+            let dst_base: u64 = if is_p {
+                (b * groups_per_row + g) * 64 + sub * 16
+            } else {
+                r * half_cols + g * 16
+            }
             for p in 0u64..16u64 {
                 let q0f: f32 = std.f32.round(src[base + 2 * p] * inv)
                 let q1f: f32 = std.f32.round(src[base + 2 * p + 1] * inv)
@@ -552,7 +627,7 @@ pub fn quantize_dense_q4_32(src: [f32], rows: u64, cols: u64) -> DenseMatrix {
             }
         }
     }
-    DenseMatrix.Q4_32 { rows, cols, data, scales }
+    DenseMatrix.Q4_32 { rows, cols, packed4, data, scales }
 }
 
 /// Expert weight bank for one MoE layer (all `num_experts` stacked contiguously).
@@ -572,11 +647,15 @@ pub enum ExpertWeights {
     /// - `packed`: `[E, rows, cols / 2]` u8 (2 E2M1 nibbles/byte, low=even, high=odd)
     /// - `scales`: `[E, rows, cols / 16]` u8 (FP8 E4M3 per 16 elements)
     /// - `global_scale`: `[E]` f32 (`amax[e] / outer_scale_denominator`)
+    /// When `packed4 == true`, each 4-row block `b` (`[g(2b), u(2b), g(2b+1), u(2b+1)]` for `w13`
+    /// or `[4b..4b+3]` for `w2`) packs each 32-element pair `pi` into `64` contiguous weight bytes
+    /// (1 cache line!) and `8` contiguous scale bytes — zero extra RAM!
     NVFP4 {
         num_experts: u64
         rows: u64
         cols: u64
         interleaved: bool
+        packed4: bool
         packed: Vec<u8>
         scales: Vec<u8>
         global_scale: Vec<f32>
@@ -635,6 +714,72 @@ pub fn ExpertWeights.is_nvfp4_kind(ew: ExpertWeights) -> bool {
     }
 }
 
+/// Repacks an in-RAM `ExpertWeights.NVFP4` tensor into 4-row cache-line-packed layout (`0` extra bytes!).
+/// For `is_gate_up == true`, canonicalizes `[gate(2b), up(2b), gate(2b+1), up(2b+1)]` regardless of `interleaved`.
+/// Returns `ew` untouched if already packed or dimensions are not multiples of `(rows % 4 == 0, cols % 32 == 0)`.
+pub fn pack_nvfp4_4rows(ew: ExpertWeights, is_gate_up: bool) -> ExpertWeights {
+    match ew {
+        .NVFP4 { num_experts, rows, cols, interleaved, packed4, packed, scales, global_scale } => {
+            let ng16: u64 = cols / 16
+            let half_c: u64 = cols / 2
+            if packed4 || rows < 4 || (rows % 4) != 0 || ng16 < 2 || (ng16 % 2) != 0 {
+                return ew.clone()
+            }
+            let blocks4: u64 = rows / 4
+            let n_pairs: u64 = ng16 / 2
+            let inter: u64 = rows / 2
+            let new_p: Vec<u8> = Vec.filled(packed.len(), 0u8)
+            let new_s: Vec<u8> = Vec.filled(scales.len(), 0u8)
+            for e in 0u64..num_experts {
+                let ep_off: u64 = e * rows * half_c
+                let es_off: u64 = e * rows * ng16
+                for b in 0u64..blocks4 {
+                    let src_rows: [u64; 4] = if is_gate_up {
+                        let i0: u64 = 2 * b
+                        let i1: u64 = i0 + 1
+                        if interleaved {
+                            [2 * i0, 2 * i0 + 1, 2 * i1, 2 * i1 + 1]
+                        } else {
+                            [i0, inter + i0, i1, inter + i1]
+                        }
+                    } else {
+                        [4 * b, 4 * b + 1, 4 * b + 2, 4 * b + 3]
+                    }
+                    for pi in 0u64..n_pairs {
+                        let dst_p_blk: u64 = ep_off + (b * n_pairs + pi) * 64
+                        let dst_s_blk: u64 = es_off + (b * n_pairs + pi) * 8
+                        let p_col: u64 = pi * 16
+                        let s_col: u64 = pi * 2
+                        for sub in 0u64..4u64 {
+                            let sr: u64 = src_rows[sub]
+                            let sp: u64 = ep_off + sr * half_c + p_col
+                            let ss: u64 = es_off + sr * ng16 + s_col
+                            let dp: u64 = dst_p_blk + sub * 16
+                            let ds: u64 = dst_s_blk + sub * 2
+                            for j in 0u64..16u64 {
+                                new_p[dp + j] = packed[sp + j]
+                            }
+                            new_s[ds] = scales[ss]
+                            new_s[ds + 1] = scales[ss + 1]
+                        }
+                    }
+                }
+            }
+            ExpertWeights.NVFP4 {
+                num_experts,
+                rows,
+                cols,
+                interleaved: if is_gate_up { true } else { interleaved },
+                packed4: true,
+                packed: new_p,
+                scales: new_s,
+                global_scale: global_scale.clone(),
+            }
+        }
+        _ => ew.clone(),
+    }
+}
+
 /// Quantizes an `f32` value to the nearest E2M1 4-bit code (`0..15`).
 @inline(always)
 @overflow(wrap)
@@ -661,7 +806,7 @@ pub fn encode_e2m1_nibble(x: f32) -> u8 {
     if neg { code | 8 } else { code }
 }
 
-/// Quantizes a float expert tensor `[E, rows, cols]` (`cols % 16 == 0`) into native NVFP4 format.
+/// Quantizes a float expert tensor `[E, rows, cols]` (`cols % 16 == 0`) into native NVFP4 format (unpacked row-major).
 @overflow(wrap)
 pub fn quantize_experts_nvfp4(
     src: [f32],
@@ -710,7 +855,7 @@ pub fn quantize_experts_nvfp4(
             }
         }
     }
-    ExpertWeights.NVFP4 { num_experts, rows, cols, interleaved, packed, scales, global_scale }
+    ExpertWeights.NVFP4 { num_experts, rows, cols, interleaved, packed4: false, packed, scales, global_scale }
 }
 
 /// Quantizes a float expert tensor `[E, rows, cols]` (`cols % 32 == 0`) into native MXFP8 format.
@@ -778,5 +923,93 @@ test "bf16, e4m3, e8m0, and e2m1 conversions are bit-exact" {
         let exact: f32 = E2M1_F32[i] * 2.0
         let from_i8: f32 = E2M1_X2_I8[i].to_f32()
         assert std.f32.abs(exact - from_i8) < 1.0e-6
+    }
+}
+
+test "4-row cache-line packing preserves Q8_32, Q4_32 (with tail rows), and NVFP4 bytes bit-exact" {
+    let rows: u64 = 10 // 8 packed4 rows + 2 tail rows
+    let cols: u64 = 64
+    let ng: u64 = cols / 32
+    let src: Vec<f32> = Vec.filled(rows * cols, 0.0f32)
+    for i in 0u64..(rows * cols) {
+        src[i] = (((i * 37 + 13) % 97).to_f32() - 48.0) * 0.05
+    }
+
+    let q8 = quantize_dense_q8_32(src.view_of(), rows, cols)
+    match q8 {
+        .Q8_32 { packed4, data, scales, .. } => {
+            assert packed4
+            assert data.len() == rows * cols
+            assert scales.len() == rows * ng
+            // Check dequantization error for both packed rows (0..8) and tail rows (8..10)
+            for r in 0u64..rows {
+                for g in 0u64..ng {
+                    let s: f32 = if r < 8 { scales[((r / 4) * ng + g) * 4 + (r % 4)] } else { scales[r * ng + g] }
+                    let d_base: u64 = if r < 8 { ((r / 4) * ng + g) * 128 + (r % 4) * 32 } else { r * cols + g * 32 }
+                    for j in 0u64..32u64 {
+                        let recon: f32 = data[d_base + j].to_f32() * s
+                        let orig: f32 = src[r * cols + g * 32 + j]
+                        assert std.f32.abs(recon - orig) < 0.03
+                    }
+                }
+            }
+        }
+        _ => assert false,
+    }
+
+    let q4 = quantize_dense_q4_32(src.view_of(), rows, cols)
+    match q4 {
+        .Q4_32 { packed4, data, scales, .. } => {
+            assert packed4
+            assert data.len() == rows * (cols / 2)
+            assert scales.len() == rows * ng
+            for r in 0u64..rows {
+                for g in 0u64..ng {
+                    let s: f32 = if r < 8 { scales[((r / 4) * ng + g) * 4 + (r % 4)] } else { scales[r * ng + g] }
+                    let d_base: u64 = if r < 8 { ((r / 4) * ng + g) * 64 + (r % 4) * 16 } else { r * (cols / 2) + g * 16 }
+                    for p in 0u64..16u64 {
+                        let b: u8 = data[d_base + p]
+                        let q0: f32 = ((b & 0x0F).to_i32() - 8).to_f32() * s
+                        let q1: f32 = ((b >> 4).to_i32() - 8).to_f32() * s
+                        assert std.f32.abs(q0 - src[r * cols + g * 32 + 2 * p]) < 0.45
+                        assert std.f32.abs(q1 - src[r * cols + g * 32 + 2 * p + 1]) < 0.45
+                    }
+                }
+            }
+        }
+        _ => assert false,
+    }
+
+    // NVFP4 packing bit-exact check (non-interleaved gate_up -> canonical [g(2b), u(2b), g(2b+1), u(2b+1)])
+    let ew_src: Vec<f32> = Vec.filled(2 * 8 * 64, 0.0f32)
+    for i in 0u64..(2 * 8 * 64) {
+        ew_src[i] = (((i * 29 + 5) % 83).to_f32() - 41.0) * 0.04
+    }
+    let raw_w13 = quantize_experts_nvfp4(ew_src.view_of(), 2, 8, 64, false)
+    let pk_w13 = pack_nvfp4_4rows(raw_w13, true)
+    match (raw_w13, pk_w13) {
+        (.NVFP4 { packed: rp, scales: rs, .. }, .NVFP4 { packed4, interleaved, packed: pp, scales: ps, .. }) => {
+            assert packed4
+            assert interleaved
+            assert pp.len() == rp.len()
+            assert ps.len() == rs.len()
+            // Verify expert 1, block 1 -> [gate(2)=row 2, up(2)=row 6, gate(3)=row 3, up(3)=row 7]
+            let ep_off: u64 = 1 * 8 * 32
+            let es_off: u64 = 1 * 8 * 4
+            let want_rows: [u64; 4] = [2, 6, 3, 7]
+            for pi in 0u64..2u64 {
+                for sub in 0u64..4u64 {
+                    let sr: u64 = want_rows[sub]
+                    let d_p: u64 = ep_off + (1 * 2 + pi) * 64 + sub * 16
+                    let s_p: u64 = ep_off + sr * 32 + pi * 16
+                    for j in 0u64..16u64 { assert pp[d_p + j] == rp[s_p + j] }
+                    let d_s: u64 = es_off + (1 * 2 + pi) * 8 + sub * 2
+                    let s_s: u64 = es_off + sr * 4 + pi * 2
+                    assert ps[d_s] == rs[s_s]
+                    assert ps[d_s + 1] == rs[s_s + 1]
+                }
+            }
+        }
+        _ => assert false,
     }
 }

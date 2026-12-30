@@ -139,27 +139,37 @@ pub fn Inkling2Model.embed_token_into(m: Inkling2Model, tok_id: u64, mut raw_tmp
         .BF16 { data, .. } => {
             for d in 0u64..h { raw_tmp[d] = inkling.quant.bf16_to_f32(data[row_off + d]) }
         }
-        .Q8_32 { data, scales, .. } => {
+        .Q8_32 { rows, packed4, data, scales, .. } => {
             let ng: u64 = h / 32
+            let rows4: u64 = (rows / 4) * 4
+            let is_p: bool = packed4 && tok_id < rows4
+            let b: u64 = tok_id / 4
+            let sub: u64 = tok_id % 4
             let s_off: u64 = tok_id * ng
             for g in 0u64..ng {
-                let sc: f32 = scales[s_off + g]
+                let sc: f32 = if is_p { scales[(b * ng + g) * 4 + sub] } else { scales[s_off + g] }
+                let d_base: u64 = if is_p { (b * ng + g) * 128 + sub * 32 } else { row_off + g * 32 }
                 for j in 0u64..32u64 {
-                    raw_tmp[g * 32 + j] = data[row_off + g * 32 + j].to_f32() * sc
+                    raw_tmp[g * 32 + j] = data[d_base + j].to_f32() * sc
                 }
             }
         }
-        .Q4_32 { data, scales, .. } => {
+        .Q4_32 { rows, packed4, data, scales, .. } => {
             let ng: u64 = h / 32
             let half_h: u64 = h / 2
+            let rows4: u64 = (rows / 4) * 4
+            let is_p: bool = packed4 && tok_id < rows4
+            let b: u64 = tok_id / 4
+            let sub: u64 = tok_id % 4
             let p_off: u64 = tok_id * half_h
             let s_off: u64 = tok_id * ng
             for g in 0u64..ng {
-                let sc: f32 = scales[s_off + g]
+                let sc: f32 = if is_p { scales[(b * ng + g) * 4 + sub] } else { scales[s_off + g] }
+                let d_base: u64 = if is_p { (b * ng + g) * 64 + sub * 16 } else { p_off + g * 16 }
                 for p in 0u64..16u64 {
-                    let b: u8 = data[p_off + g * 16 + p]
-                    let q0: i32 = (b & 0x0F).to_i32() - 8
-                    let q1: i32 = (b >> 4).to_i32() - 8
+                    let bv: u8 = data[d_base + p]
+                    let q0: i32 = (bv & 0x0F).to_i32() - 8
+                    let q1: i32 = (bv >> 4).to_i32() - 8
                     raw_tmp[g * 32 + 2 * p] = q0.to_f32() * sc
                     raw_tmp[g * 32 + 2 * p + 1] = q1.to_f32() * sc
                 }
@@ -258,36 +268,54 @@ priv fn run_layer_token_pre_moe(
     }
 
     if has_messages {
-        // Apply Rank-64 cross-pass message gates for Q, K, V into q_norm/k_norm/v_norm temporarily, then swap
-        if layer.q_gate is .Some(qg) {
-            inkling.kernels.fused_message_gate(
-                arena.q_in.view_of(),
-                arena.all_messages[msg_base..(msg_base + h)],
-                qg.down_proj, qg.forget_proj, qg.gain_proj,
-                h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot,
-                mut arena.gate_cat, mut arena.gate_z, mut arena.q_norm,
-            )
-            copy_slice_f32(arena.q_norm.view_of(), mut arena.q_in)
-        }
-        if layer.k_gate is .Some(kg) {
-            inkling.kernels.fused_message_gate(
-                arena.k_in.view_of(),
-                arena.all_messages[(msg_base + h)..(msg_base + 2 * h)],
-                kg.down_proj, kg.forget_proj, kg.gain_proj,
-                h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot,
-                mut arena.gate_cat, mut arena.gate_z, mut arena.k_norm,
-            )
-            copy_slice_f32(arena.k_norm.view_of(), mut arena.k_in)
-        }
-        if layer.v_gate is .Some(vg) {
-            inkling.kernels.fused_message_gate(
-                arena.v_in.view_of(),
-                arena.all_messages[(msg_base + 2 * h)..(msg_base + 3 * h)],
-                vg.down_proj, vg.forget_proj, vg.gain_proj,
-                h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot,
-                mut arena.gate_cat, mut arena.gate_z, mut arena.v_norm,
-            )
-            copy_slice_f32(arena.v_norm.view_of(), mut arena.v_in)
+        match (layer.q_gate, layer.k_gate, layer.v_gate) {
+            (.Some(qg), .Some(kg), .Some(vg)) => {
+                inkling.kernels.fused_message_gate_qkv_3x(
+                    arena.q_in.view_of(), arena.k_in.view_of(), arena.v_in.view_of(),
+                    layer.is_sliding,
+                    arena.all_messages[msg_base..(msg_base + 3 * h)],
+                    qg.down_proj, qg.forget_proj, qg.gain_proj,
+                    kg.down_proj, kg.forget_proj, kg.gain_proj,
+                    vg.down_proj, vg.forget_proj, vg.gain_proj,
+                    h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot,
+                    mut arena.gate_cat_3, mut arena.qkv_gate_out,
+                )
+                copy_slice_f32(arena.qkv_gate_out[0..h], mut arena.q_in)
+                copy_slice_f32(arena.qkv_gate_out[h..(2 * h)], mut arena.k_in)
+                copy_slice_f32(arena.qkv_gate_out[(2 * h)..(3 * h)], mut arena.v_in)
+            }
+            _ => {
+                if layer.q_gate is .Some(qg) {
+                    inkling.kernels.fused_message_gate(
+                        arena.q_in.view_of(),
+                        arena.all_messages[msg_base..(msg_base + h)],
+                        qg.down_proj, qg.forget_proj, qg.gain_proj,
+                        h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot,
+                        mut arena.gate_cat, mut arena.gate_z, mut arena.q_norm,
+                    )
+                    copy_slice_f32(arena.q_norm.view_of(), mut arena.q_in)
+                }
+                if layer.k_gate is .Some(kg) {
+                    inkling.kernels.fused_message_gate(
+                        arena.k_in.view_of(),
+                        arena.all_messages[(msg_base + h)..(msg_base + 2 * h)],
+                        kg.down_proj, kg.forget_proj, kg.gain_proj,
+                        h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot,
+                        mut arena.gate_cat, mut arena.gate_z, mut arena.k_norm,
+                    )
+                    copy_slice_f32(arena.k_norm.view_of(), mut arena.k_in)
+                }
+                if layer.v_gate is .Some(vg) {
+                    inkling.kernels.fused_message_gate(
+                        arena.v_in.view_of(),
+                        arena.all_messages[(msg_base + 2 * h)..(msg_base + 3 * h)],
+                        vg.down_proj, vg.forget_proj, vg.gain_proj,
+                        h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot,
+                        mut arena.gate_cat, mut arena.gate_z, mut arena.v_norm,
+                    )
+                    copy_slice_f32(arena.v_norm.view_of(), mut arena.v_in)
+                }
+            }
         }
     }
 
@@ -305,34 +333,47 @@ priv fn run_layer_token_pre_moe(
     }
 
     // ------------------------------------------------------------------
-    // 2. Fused Q/Gate/R/Sink + K + V Projections
+    // 2. Fused 1-Barrier Q/Gate/R/Sink + K + V Projections
     // ------------------------------------------------------------------
     let need_q32: bool = match layer.qgrs_proj { .Q8_32 { .. } => true, .Q4_32 { .. } => true, _ => false }
     let qgrs_len: u64 = q_dim + q_dim + r_dim + n_q
+    let qkv_len: u64 = qgrs_len + kv_dim + kv_dim
     if need_q32 {
         inkling.quant.quantize_act_q8_full(arena.q_norm.view_of(), mut arena.x_q32)
     }
-    inkling.kernels.matvec_dense_ex(layer.qgrs_proj, arena.q_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.fused_qgrs_out[0..qgrs_len])
-
     if same_qkv_in {
         // Reuse x_q32 already quantized for q_norm!
-        inkling.kernels.matvec_dense_ex(layer.k_proj, arena.q_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.k_buf)
-        inkling.kernels.matvec_dense_ex(layer.v_proj, arena.q_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.v_buf)
+        inkling.kernels.matvec_qkv_fused_ex(
+            layer.qgrs_proj, layer.k_proj, layer.v_proj,
+            arena.q_norm.view_of(), arena.q_norm.view_of(), arena.q_norm.view_of(),
+            arena.x_q32, arena.x_q32, arena.x_q32,
+            qgrs_len, kv_dim, rt.use_arm_sdot, mut arena.fused_qgrs_out[0..qkv_len],
+        )
     } else {
-        if need_q32 { inkling.quant.quantize_act_q8_full(arena.k_norm.view_of(), mut arena.x_q32) }
-        inkling.kernels.matvec_dense_ex(layer.k_proj, arena.k_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.k_buf)
-        if need_q32 { inkling.quant.quantize_act_q8_full(arena.v_norm.view_of(), mut arena.x_q32) }
-        inkling.kernels.matvec_dense_ex(layer.v_proj, arena.v_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.v_buf)
+        if need_q32 {
+            inkling.quant.quantize_act_q8_full(arena.k_norm.view_of(), mut arena.k_q32)
+            inkling.quant.quantize_act_q8_full(arena.v_norm.view_of(), mut arena.v_q32)
+        }
+        inkling.kernels.matvec_qkv_fused_ex(
+            layer.qgrs_proj, layer.k_proj, layer.v_proj,
+            arena.q_norm.view_of(), arena.k_norm.view_of(), arena.v_norm.view_of(),
+            arena.x_q32, arena.k_q32, arena.v_q32,
+            qgrs_len, kv_dim, rt.use_arm_sdot, mut arena.fused_qgrs_out[0..qkv_len],
+        )
     }
 
-    // Slice Q, Gate, R, Sinks out of fused_qgrs_out
+    // Slice Q, Gate, R, Sinks, K, V out of fused_qgrs_out
     let o1: u64 = q_dim
     let o2: u64 = o1 + q_dim
     let o3: u64 = o2 + r_dim
+    let o4: u64 = qgrs_len
+    let o5: u64 = o4 + kv_dim
     copy_slice_f32(arena.fused_qgrs_out[0..o1], mut arena.q_buf)
     copy_slice_f32(arena.fused_qgrs_out[o1..o2], mut arena.gate_buf)
     copy_slice_f32(arena.fused_qgrs_out[o2..o3], mut arena.r_buf)
-    copy_slice_f32(arena.fused_qgrs_out[o3..qgrs_len], mut arena.sinks_buf)
+    copy_slice_f32(arena.fused_qgrs_out[o3..o4], mut arena.sinks_buf)
+    copy_slice_f32(arena.fused_qgrs_out[o4..o5], mut arena.k_buf)
+    copy_slice_f32(arena.fused_qgrs_out[o5..qkv_len], mut arena.v_buf)
 
     // ------------------------------------------------------------------
     // 3. K & V Short Causal Convolutions (static on SWA, dynamic on Full!)
@@ -476,15 +517,7 @@ priv fn run_layer_token_pre_moe(
     }
 
     // Gated output projection: `o_proj(attn_out * sigmoid(gate_buf))`
-    if rt.use_fast_math {
-        for i in 0u64..q_dim {
-            arena.attn_out[i] = arena.attn_out[i] * inkling.kernels.fast_sigmoid(arena.gate_buf[i])
-        }
-    } else {
-        for i in 0u64..q_dim {
-            arena.attn_out[i] = arena.attn_out[i] * inkling.kernels.sigmoid_f32(arena.gate_buf[i])
-        }
-    }
+    inkling.kernels.mul_sigmoid_inplace(mut arena.attn_out, arena.gate_buf.view_of(), q_dim, rt.use_fast_math)
     let need_o_q32: bool = match layer.o_proj { .Q8_32 { .. } => true, .Q4_32 { .. } => true, _ => false }
     if need_o_q32 {
         inkling.quant.quantize_act_q8_full(arena.attn_out.view_of(), mut arena.o_q32)
@@ -610,7 +643,6 @@ priv fn run_layer_token_post_moe(
 }
 
 /// Runs ONE physical decoder layer visit on a single token (in-RAM experts, ZERO heap allocations!).
-@overflow(wrap)
 priv fn run_layer_token(
     m: Inkling2Model,
     layer: DecoderLayerWeights,
@@ -655,7 +687,6 @@ priv fn run_layer_token(
 }
 
 /// Runs ONE physical decoder layer visit with bounded-LRU SSD expert streaming (`ExpertLruCache`).
-@overflow(wrap)
 priv fn run_layer_token_streaming(
     m: Inkling2Model,
     layer: DecoderLayerWeights,
@@ -848,21 +879,13 @@ pub fn Inkling2Model.forward_token(
             inkling.quant.quantize_act_q8_full(arena.final_norm.view_of(), mut arena.x_q32)
         }
         inkling.kernels.matvec_dense_ex(m.lm_head, arena.final_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.logits)
-        let cap: f32 = cfg.final_logit_softcapping
-        if cap > 0.0 {
-            let inv_cap: f32 = 1.0 / cap
-            for i in 0u64..cfg.unpadded_vocab_size {
-                let x: f32 = arena.logits[i] * inv_cap
-                arena.logits[i] = cap * (if rt.use_fast_math { inkling.kernels.fast_tanh(x) } else { std.f32.tanh(x) })
-            }
-        }
+        inkling.kernels.apply_logit_softcap_inplace(mut arena.logits, cfg.unpadded_vocab_size, cfg.final_logit_softcapping, rt.use_fast_math)
     }
 }
 
 /// Complete single-token forward pass supporting bounded-LRU SSD expert streaming (`--expert-cache-mb`).
 /// Identical math to `forward_token`, streaming any `.DiskStreamed` layer experts through `cache.expert_lru`.
 /// Transactionally restores `cache` on any I/O / `StError` failure so a failed step never advances KV/conv state!
-@overflow(wrap)
 pub fn Inkling2Model.forward_token_streaming(
     m: Inkling2Model,
     tok_id: u64,
@@ -999,14 +1022,7 @@ priv fn Inkling2Model.forward_token_streaming_inner(
             inkling.quant.quantize_act_q8_full(arena.final_norm.view_of(), mut arena.x_q32)
         }
         inkling.kernels.matvec_dense_ex(m.lm_head, arena.final_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.logits)
-        let cap: f32 = cfg.final_logit_softcapping
-        if cap > 0.0 {
-            let inv_cap: f32 = 1.0 / cap
-            for i in 0u64..cfg.unpadded_vocab_size {
-                let x: f32 = arena.logits[i] * inv_cap
-                arena.logits[i] = cap * (if rt.use_fast_math { inkling.kernels.fast_tanh(x) } else { std.f32.tanh(x) })
-            }
-        }
+        inkling.kernels.apply_logit_softcap_inplace(mut arena.logits, cfg.unpadded_vocab_size, cfg.final_logit_softcapping, rt.use_fast_math)
     }
 }
 
@@ -1065,32 +1081,51 @@ priv fn run_layer_token_profiled(
     prof.attn_res_ns += t1 - t0
 
     if has_messages {
-        if layer.q_gate is .Some(qg) {
-            inkling.kernels.fused_message_gate(
-                arena.q_in.view_of(), arena.all_messages[msg_base..(msg_base + h)],
-                qg.down_proj, qg.forget_proj, qg.gain_proj,
-                h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot,
-                mut arena.gate_cat, mut arena.gate_z, mut arena.q_norm,
-            )
-            copy_slice_f32(arena.q_norm.view_of(), mut arena.q_in)
-        }
-        if layer.k_gate is .Some(kg) {
-            inkling.kernels.fused_message_gate(
-                arena.k_in.view_of(), arena.all_messages[(msg_base + h)..(msg_base + 2 * h)],
-                kg.down_proj, kg.forget_proj, kg.gain_proj,
-                h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot,
-                mut arena.gate_cat, mut arena.gate_z, mut arena.k_norm,
-            )
-            copy_slice_f32(arena.k_norm.view_of(), mut arena.k_in)
-        }
-        if layer.v_gate is .Some(vg) {
-            inkling.kernels.fused_message_gate(
-                arena.v_in.view_of(), arena.all_messages[(msg_base + 2 * h)..(msg_base + 3 * h)],
-                vg.down_proj, vg.forget_proj, vg.gain_proj,
-                h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot,
-                mut arena.gate_cat, mut arena.gate_z, mut arena.v_norm,
-            )
-            copy_slice_f32(arena.v_norm.view_of(), mut arena.v_in)
+        match (layer.q_gate, layer.k_gate, layer.v_gate) {
+            (.Some(qg), .Some(kg), .Some(vg)) => {
+                inkling.kernels.fused_message_gate_qkv_3x(
+                    arena.q_in.view_of(), arena.k_in.view_of(), arena.v_in.view_of(),
+                    layer.is_sliding,
+                    arena.all_messages[msg_base..(msg_base + 3 * h)],
+                    qg.down_proj, qg.forget_proj, qg.gain_proj,
+                    kg.down_proj, kg.forget_proj, kg.gain_proj,
+                    vg.down_proj, vg.forget_proj, vg.gain_proj,
+                    h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot,
+                    mut arena.gate_cat_3, mut arena.qkv_gate_out,
+                )
+                copy_slice_f32(arena.qkv_gate_out[0..h], mut arena.q_in)
+                copy_slice_f32(arena.qkv_gate_out[h..(2 * h)], mut arena.k_in)
+                copy_slice_f32(arena.qkv_gate_out[(2 * h)..(3 * h)], mut arena.v_in)
+            }
+            _ => {
+                if layer.q_gate is .Some(qg) {
+                    inkling.kernels.fused_message_gate(
+                        arena.q_in.view_of(), arena.all_messages[msg_base..(msg_base + h)],
+                        qg.down_proj, qg.forget_proj, qg.gain_proj,
+                        h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot,
+                        mut arena.gate_cat, mut arena.gate_z, mut arena.q_norm,
+                    )
+                    copy_slice_f32(arena.q_norm.view_of(), mut arena.q_in)
+                }
+                if layer.k_gate is .Some(kg) {
+                    inkling.kernels.fused_message_gate(
+                        arena.k_in.view_of(), arena.all_messages[(msg_base + h)..(msg_base + 2 * h)],
+                        kg.down_proj, kg.forget_proj, kg.gain_proj,
+                        h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot,
+                        mut arena.gate_cat, mut arena.gate_z, mut arena.k_norm,
+                    )
+                    copy_slice_f32(arena.k_norm.view_of(), mut arena.k_in)
+                }
+                if layer.v_gate is .Some(vg) {
+                    inkling.kernels.fused_message_gate(
+                        arena.v_in.view_of(), arena.all_messages[(msg_base + 2 * h)..(msg_base + 3 * h)],
+                        vg.down_proj, vg.forget_proj, vg.gain_proj,
+                        h, cfg.gate_rank, eps, rt.use_fast_math, rt.use_arm_sdot,
+                        mut arena.gate_cat, mut arena.gate_z, mut arena.v_norm,
+                    )
+                    copy_slice_f32(arena.v_norm.view_of(), mut arena.v_in)
+                }
+            }
         }
     }
     let t2: u64 = std.sys.Clock.now()
@@ -1110,24 +1145,38 @@ priv fn run_layer_token_profiled(
 
     let need_q32: bool = match layer.qgrs_proj { .Q8_32 { .. } => true, .Q4_32 { .. } => true, _ => false }
     let qgrs_len: u64 = q_dim + q_dim + r_dim + n_q
+    let qkv_len: u64 = qgrs_len + kv_dim + kv_dim
     if need_q32 { inkling.quant.quantize_act_q8_full(arena.q_norm.view_of(), mut arena.x_q32) }
-    inkling.kernels.matvec_dense_ex(layer.qgrs_proj, arena.q_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.fused_qgrs_out[0..qgrs_len])
     if same_qkv_in {
-        inkling.kernels.matvec_dense_ex(layer.k_proj, arena.q_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.k_buf)
-        inkling.kernels.matvec_dense_ex(layer.v_proj, arena.q_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.v_buf)
+        inkling.kernels.matvec_qkv_fused_ex(
+            layer.qgrs_proj, layer.k_proj, layer.v_proj,
+            arena.q_norm.view_of(), arena.q_norm.view_of(), arena.q_norm.view_of(),
+            arena.x_q32, arena.x_q32, arena.x_q32,
+            qgrs_len, kv_dim, rt.use_arm_sdot, mut arena.fused_qgrs_out[0..qkv_len],
+        )
     } else {
-        if need_q32 { inkling.quant.quantize_act_q8_full(arena.k_norm.view_of(), mut arena.x_q32) }
-        inkling.kernels.matvec_dense_ex(layer.k_proj, arena.k_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.k_buf)
-        if need_q32 { inkling.quant.quantize_act_q8_full(arena.v_norm.view_of(), mut arena.x_q32) }
-        inkling.kernels.matvec_dense_ex(layer.v_proj, arena.v_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.v_buf)
+        if need_q32 {
+            inkling.quant.quantize_act_q8_full(arena.k_norm.view_of(), mut arena.k_q32)
+            inkling.quant.quantize_act_q8_full(arena.v_norm.view_of(), mut arena.v_q32)
+        }
+        inkling.kernels.matvec_qkv_fused_ex(
+            layer.qgrs_proj, layer.k_proj, layer.v_proj,
+            arena.q_norm.view_of(), arena.k_norm.view_of(), arena.v_norm.view_of(),
+            arena.x_q32, arena.k_q32, arena.v_q32,
+            qgrs_len, kv_dim, rt.use_arm_sdot, mut arena.fused_qgrs_out[0..qkv_len],
+        )
     }
     let o1: u64 = q_dim
     let o2: u64 = o1 + q_dim
     let o3: u64 = o2 + r_dim
+    let o4: u64 = qgrs_len
+    let o5: u64 = o4 + kv_dim
     copy_slice_f32(arena.fused_qgrs_out[0..o1], mut arena.q_buf)
     copy_slice_f32(arena.fused_qgrs_out[o1..o2], mut arena.gate_buf)
     copy_slice_f32(arena.fused_qgrs_out[o2..o3], mut arena.r_buf)
-    copy_slice_f32(arena.fused_qgrs_out[o3..qgrs_len], mut arena.sinks_buf)
+    copy_slice_f32(arena.fused_qgrs_out[o3..o4], mut arena.sinks_buf)
+    copy_slice_f32(arena.fused_qgrs_out[o4..o5], mut arena.k_buf)
+    copy_slice_f32(arena.fused_qgrs_out[o5..qkv_len], mut arena.v_buf)
     let t3: u64 = std.sys.Clock.now()
     prof.attn_proj_ns += t3 - t2
 
@@ -1197,11 +1246,7 @@ priv fn run_layer_token_profiled(
             )
         }
     }
-    if rt.use_fast_math {
-        for i in 0u64..q_dim { arena.attn_out[i] = arena.attn_out[i] * inkling.kernels.fast_sigmoid(arena.gate_buf[i]) }
-    } else {
-        for i in 0u64..q_dim { arena.attn_out[i] = arena.attn_out[i] * inkling.kernels.sigmoid_f32(arena.gate_buf[i]) }
-    }
+    inkling.kernels.mul_sigmoid_inplace(mut arena.attn_out, arena.gate_buf.view_of(), q_dim, rt.use_fast_math)
     let t5: u64 = std.sys.Clock.now()
     prof.attn_core_ns += t5 - t4
 
@@ -1351,14 +1396,7 @@ pub fn Inkling2Model.forward_token_profiled(
     let need_q32: bool = match m.lm_head { .Q8_32 { .. } => true, .Q4_32 { .. } => true, _ => false }
     if need_q32 { inkling.quant.quantize_act_q8_full(arena.final_norm.view_of(), mut arena.x_q32) }
     inkling.kernels.matvec_dense_ex(m.lm_head, arena.final_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.logits)
-    let cap: f32 = cfg.final_logit_softcapping
-    if cap > 0.0 {
-        let inv_cap: f32 = 1.0 / cap
-        for i in 0u64..cfg.unpadded_vocab_size {
-            let x: f32 = arena.logits[i] * inv_cap
-            arena.logits[i] = cap * (if rt.use_fast_math { inkling.kernels.fast_tanh(x) } else { std.f32.tanh(x) })
-        }
-    }
+    inkling.kernels.apply_logit_softcap_inplace(mut arena.logits, cfg.unpadded_vocab_size, cfg.final_logit_softcapping, rt.use_fast_math)
     let tf2: u64 = std.sys.Clock.now()
     prof.lm_head_ns = tf2 - tf1
     prof.total_ns = tf2 - t_start
@@ -1701,7 +1739,6 @@ priv fn run_layer_batch_post_moe(
     }
 }
 
-@overflow(wrap)
 priv fn run_layer_batch_verify(
     m: Inkling2Model,
     layer: DecoderLayerWeights,
@@ -1750,7 +1787,6 @@ priv fn run_layer_batch_verify(
     n_blocks_out
 }
 
-@overflow(wrap)
 priv fn run_layer_batch_verify_streaming(
     m: Inkling2Model,
     layer: DecoderLayerWeights,
@@ -2052,7 +2088,6 @@ pub fn Inkling2Model.forward_batch_verify(
 
 /// Multi-token expert-coalesced forward pass supporting bounded-LRU SSD expert streaming (`--expert-cache-mb`),
 /// with per-step conv-state AND DSpark hidden-state tracking + transactional rollback on `StError`!
-@overflow(wrap)
 pub fn Inkling2Model.forward_batch_verify_tracked_streaming(
     m: Inkling2Model,
     tok_ids: [u64],
@@ -2616,14 +2651,20 @@ priv fn load_layer_experts(
             for e in 0u64..n_exp { g2.push(a2[e] / d2[0]) }
 
             (
-                inkling.quant.ExpertWeights.NVFP4 {
-                    num_experts: n_exp, rows: 2 * inter, cols: h, interleaved: true,
-                    packed: p13, scales: s13, global_scale: g13,
-                },
-                inkling.quant.ExpertWeights.NVFP4 {
-                    num_experts: n_exp, rows: h, cols: inter, interleaved: false,
-                    packed: p2, scales: s2, global_scale: g2,
-                },
+                inkling.quant.pack_nvfp4_4rows(
+                    inkling.quant.ExpertWeights.NVFP4 {
+                        num_experts: n_exp, rows: 2 * inter, cols: h, interleaved: true, packed4: false,
+                        packed: p13, scales: s13, global_scale: g13,
+                    },
+                    true,
+                ),
+                inkling.quant.pack_nvfp4_4rows(
+                    inkling.quant.ExpertWeights.NVFP4 {
+                        num_experts: n_exp, rows: h, cols: inter, interleaved: false, packed4: false,
+                        packed: p2, scales: s2, global_scale: g2,
+                    },
+                    false,
+                ),
             )
         } else {
             // Native MXFP8 (layers 20-23)!
@@ -2977,14 +3018,20 @@ priv fn load_layer_experts_idx(
             for e in 0u64..n_exp { g2.push(a2[e] / d2[0]) }
 
             (
-                inkling.quant.ExpertWeights.NVFP4 {
-                    num_experts: n_exp, rows: 2 * inter, cols: h, interleaved: true,
-                    packed: p13, scales: s13, global_scale: g13,
-                },
-                inkling.quant.ExpertWeights.NVFP4 {
-                    num_experts: n_exp, rows: h, cols: inter, interleaved: false,
-                    packed: p2, scales: s2, global_scale: g2,
-                },
+                inkling.quant.pack_nvfp4_4rows(
+                    inkling.quant.ExpertWeights.NVFP4 {
+                        num_experts: n_exp, rows: 2 * inter, cols: h, interleaved: true, packed4: false,
+                        packed: p13, scales: s13, global_scale: g13,
+                    },
+                    true,
+                ),
+                inkling.quant.pack_nvfp4_4rows(
+                    inkling.quant.ExpertWeights.NVFP4 {
+                        num_experts: n_exp, rows: h, cols: inter, interleaved: false, packed4: false,
+                        packed: p2, scales: s2, global_scale: g2,
+                    },
+                    false,
+                ),
             )
         } else {
             let d13 = idx.read_tensor_u8(w13_key)?
@@ -3044,7 +3091,7 @@ priv fn synth_dense(rows: u64, cols: u64, quant: inkling.config.QuantKind, mut s
                 seed ^= seed << 17
                 data[i] = ((seed & 0xFF).to_i32() - 128).to_i8()
             }
-            (seed, inkling.quant.DenseMatrix.Q8_32 { rows, cols, data, scales })
+            (seed, inkling.quant.DenseMatrix.Q8_32 { rows, cols, packed4: rows >= 4, data, scales })
         }
         .Q4_32 => {
             let ng: u64 = cols / 32
@@ -3057,7 +3104,7 @@ priv fn synth_dense(rows: u64, cols: u64, quant: inkling.config.QuantKind, mut s
                 seed ^= seed << 17
                 data[i] = (seed & 0xFF).to_u8()
             }
-            (seed, inkling.quant.DenseMatrix.Q4_32 { rows, cols, data, scales })
+            (seed, inkling.quant.DenseMatrix.Q4_32 { rows, cols, packed4: rows >= 4, data, scales })
         }
         .BF16 => {
             let data: Vec<u16> = Vec.filled(rows * cols, 0u16)
@@ -3135,9 +3182,11 @@ pub fn build_synthetic_model(
             let p2: Vec<u8> = Vec.filled(n_exp * h * (inter / 2), 0x91u8)
             let s2e: Vec<u8> = Vec.filled(n_exp * h * (inter / 16), 0x38u8)
             let g2: Vec<f32> = Vec.filled(n_exp, 0.01f32)
+            let pk13: bool = (2 * inter) >= 4 && ((2 * inter) % 4) == 0 && (h / 16) >= 2 && ((h / 16) % 2) == 0
+            let pk2: bool = h >= 4 && (h % 4) == 0 && (inter / 16) >= 2 && ((inter / 16) % 2) == 0
             (
-                inkling.quant.ExpertWeights.NVFP4 { num_experts: n_exp, rows: 2 * inter, cols: h, interleaved: true, packed: p13, scales: s13, global_scale: g13 },
-                inkling.quant.ExpertWeights.NVFP4 { num_experts: n_exp, rows: h, cols: inter, interleaved: false, packed: p2, scales: s2e, global_scale: g2 },
+                inkling.quant.ExpertWeights.NVFP4 { num_experts: n_exp, rows: 2 * inter, cols: h, interleaved: true, packed4: pk13, packed: p13, scales: s13, global_scale: g13 },
+                inkling.quant.ExpertWeights.NVFP4 { num_experts: n_exp, rows: h, cols: inter, interleaved: false, packed4: pk2, packed: p2, scales: s2e, global_scale: g2 },
             )
         } else if use_native_nvfp4 && is_mxfp8_layer {
             let d13: Vec<u8> = Vec.filled(n_exp * 2 * inter * h, 0x30u8)

@@ -65,7 +65,7 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
-      - name: Run blood check, unit tests (23/23 incl. zero-alloc @budget), and lint unwired check
+      - name: Run blood check, unit tests (25/25 incl. zero-alloc @budget), and lint unwired check
         run: |
           blood check
           blood test
@@ -118,7 +118,7 @@ jobs:
           echo "ARM64 SIMD opcodes: sdot=${SDOT_CNT}, udot=${UDOT_CNT}, usdot=${USDOT_CNT}, tbl=${TBL_CNT}, fmla=${FMLA_CNT}"
           rm -f reports/disasm_arm64.txt
 
-      - name: Run Apple Silicon benchmarks (info, parity summary, tiny, mini4q4, SSD stream)
+      - name: Run Apple Silicon benchmarks (info, dram, parity summary, tiny, mini4q4, SSD stream)
         run: |
           mkdir -p reports
           REPORT="reports/github_macos_arm64_report.txt"
@@ -129,6 +129,9 @@ jobs:
             echo ""
             echo "=== ./target/inkling info ==="
             ./target/inkling info
+            echo ""
+            echo "=== ./target/inkling bench dram (Host STREAM Read Ceiling) ==="
+            ./target/inkling bench dram
             echo ""
             echo "=== ./target/inkling parity tests/fixtures/tiny_parity --strict-quant ==="
             ./target/inkling parity tests/fixtures/tiny_parity --strict-quant
@@ -194,7 +197,7 @@ jobs:
         run: |
           curl -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION="${BLOOD_VERSION}" sh
 
-      - name: Check, Test (23/23), Lint, Build, Strict Parity & Negative Checks
+      - name: Check, Test (25/25), Lint, Build, Strict Parity & Negative Checks
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
           blood --version
@@ -207,6 +210,7 @@ jobs:
           mkdir -p target
           BLOOD_CPU=native blood build --release --opt 3 --lto thin -o target/inkling
           ./target/inkling info
+          ./target/inkling bench dram
           ./target/inkling parity tests/fixtures/tiny_parity --strict-quant
           set +e
           ./target/inkling parity /no-such-dir; RC1=$?
