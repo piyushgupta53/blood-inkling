@@ -20,6 +20,19 @@ for arg in "$@"; do
     fi
 done
 
+# On virtualized macOS 26 ("Apple M1 (Virtual)"), LLVM's -mcpu=native can fall back
+# to generic arm64 without +dotprod (emitting sdot=0, a ~3x slowdown!). Map Apple
+# Silicon hosts explicitly to apple-m1..m4 so NEON sdot is always emitted.
+if [[ "$CPU" == "native" && "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]]; then
+    BRAND="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)"
+    case "$BRAND" in
+        *M4*) CPU="apple-m4" ;;
+        *M3*) CPU="apple-m3" ;;
+        *M2*) CPU="apple-m2" ;;
+        *)    CPU="apple-m1" ;;
+    esac
+fi
+
 if ! command -v blood >/dev/null 2>&1; then
     if [[ -x "$HOME/.blood/bin/blood" ]]; then
         export PATH="$HOME/.blood/bin:$PATH"
