@@ -1,0 +1,190 @@
+name: Apple Silicon ARM64 CI & Benchmark
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      use_pgo:
+        description: "Build with 2-stage Profile-Guided Optimization (--pgo)"
+        type: boolean
+        default: false
+      run_full_bench:
+        description: "Run full-width mini4q4 + SSD stream benchmarks on macOS ARM64"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.27"
+
+jobs:
+  macos-arm64:
+    name: macOS Apple Silicon (ARM64) — Build, Test & Benchmark
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Collect Apple Silicon host specifications
+        id: hw
+        run: |
+          CHIP="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -m)"
+          CORES="$(sysctl -n hw.ncpu)"
+          P_CORES="$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || echo 'n/a')"
+          E_CORES="$(sysctl -n hw.perflevel1.physicalcpu 2>/dev/null || echo 'n/a')"
+          RAM_BYTES="$(sysctl -n hw.memsize)"
+          RAM_GB="$((RAM_BYTES / 1024 / 1024 / 1024))"
+          OS_VER="$(sw_vers -productVersion)"
+          echo "chip=${CHIP}" >> "$GITHUB_OUTPUT"
+          echo "cores=${CORES}" >> "$GITHUB_OUTPUT"
+          echo "p_cores=${P_CORES}" >> "$GITHUB_OUTPUT"
+          echo "e_cores=${E_CORES}" >> "$GITHUB_OUTPUT"
+          echo "ram_gb=${RAM_GB}" >> "$GITHUB_OUTPUT"
+          echo "os_ver=${OS_VER}" >> "$GITHUB_OUTPUT"
+          echo "Host: ${CHIP} | ${CORES} cores (P=${P_CORES}, E=${E_CORES}) | ${RAM_GB} GB RAM | macOS ${OS_VER}"
+
+      - name: Cache Bloodlang toolchain (${{ env.BLOOD_VERSION }})
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
+      - name: Install Bloodlang ${{ env.BLOOD_VERSION }} (macos-arm64)
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION="${BLOOD_VERSION}" sh
+
+      - name: Configure PATH and verify Bloodlang toolchain
+        run: |
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Run blood check, unit tests (15/15 incl. zero-alloc @budget), and lint unwired check
+        run: |
+          blood check
+          blood test
+          if blood lint 2>&1 | grep -q "unwired_export"; then
+            echo "ERROR: found unwired_export lint warnings!"
+            blood lint 2>&1 | grep "unwired_export"
+            exit 1
+          fi
+          echo "OK: 0 unwired_export warnings"
+
+      - name: Build native Apple Silicon ARM64 release binary
+        run: |
+          chmod +x build_macos.sh
+          if [[ "${{ inputs.use_pgo }}" == "true" ]]; then
+            ./build_macos.sh native --pgo
+          else
+            ./build_macos.sh native
+          fi
+
+      - name: Audit emitted ARM64 NEON SIMD instructions (sdot / usdot / tbl / fmla)
+        id: simd
+        run: |
+          mkdir -p reports
+          otool -tV target/inkling > reports/disasm_arm64.txt
+          SDOT_CNT="$(grep -cE '\bsdot\b' reports/disasm_arm64.txt || true)"
+          USDOT_CNT="$(grep -cE '\busdot\b' reports/disasm_arm64.txt || true)"
+          TBL_CNT="$(grep -cE '\btbl\b' reports/disasm_arm64.txt || true)"
+          FMLA_CNT="$(grep -cE '\bfmla\b' reports/disasm_arm64.txt || true)"
+          echo "sdot=${SDOT_CNT}" >> "$GITHUB_OUTPUT"
+          echo "usdot=${USDOT_CNT}" >> "$GITHUB_OUTPUT"
+          echo "tbl=${TBL_CNT}" >> "$GITHUB_OUTPUT"
+          echo "fmla=${FMLA_CNT}" >> "$GITHUB_OUTPUT"
+          echo "ARM64 SIMD instruction counts: sdot=${SDOT_CNT}, usdot=${USDOT_CNT}, tbl=${TBL_CNT}, fmla=${FMLA_CNT}"
+          rm -f reports/disasm_arm64.txt
+
+      - name: Run Apple Silicon benchmarks (info, tiny, mini4q4, SSD stream)
+        run: |
+          mkdir -p reports
+          REPORT="reports/github_macos_arm64_report.txt"
+          {
+            echo "=== Host ==="
+            echo "Chip: ${{ steps.hw.outputs.chip }} | Cores: ${{ steps.hw.outputs.cores }} (P=${{ steps.hw.outputs.p_cores }}, E=${{ steps.hw.outputs.e_cores }}) | RAM: ${{ steps.hw.outputs.ram_gb }} GB | macOS ${{ steps.hw.outputs.os_ver }}"
+            echo "ARM64 SIMD emitted: sdot=${{ steps.simd.outputs.sdot }}, usdot=${{ steps.simd.outputs.usdot }}, tbl=${{ steps.simd.outputs.tbl }}, fmla=${{ steps.simd.outputs.fmla }}"
+            echo ""
+            echo "=== ./target/inkling info ==="
+            ./target/inkling info
+            echo ""
+            echo "=== ./target/inkling bench tiny ==="
+            ./target/inkling bench tiny
+          } | tee "$REPORT"
+
+          if [[ "${{ github.event_name != 'workflow_dispatch' || inputs.run_full_bench == true }}" == "true" ]]; then
+            {
+              echo ""
+              echo "=== ./target/inkling bench mini4q4 (Full-Width H=2304, 48-Visit Q4-Dense + NVFP4) ==="
+              /usr/bin/time -l ./target/inkling bench mini4q4 2>&1
+              echo ""
+              echo "=== ./target/inkling bench stream (Bounded-LRU SSD Expert Streaming) ==="
+              /usr/bin/time -l ./target/inkling bench stream 2>&1
+            } | tee -a "$REPORT"
+          fi
+
+      - name: Publish Markdown summary to GitHub Step Summary
+        if: always()
+        run: |
+          {
+            echo "## Apple Silicon ARM64 Benchmark Summary"
+            echo ""
+            echo "- **Runner**: \`${{ steps.hw.outputs.chip }}\` (${{ steps.hw.outputs.cores }} cores, P=${{ steps.hw.outputs.p_cores }} / E=${{ steps.hw.outputs.e_cores }}, ${{ steps.hw.outputs.ram_gb }} GB RAM, macOS ${{ steps.hw.outputs.os_ver }})"
+            echo "- **Bloodlang**: \`v${{ env.BLOOD_VERSION }}\` (PGO: \`${{ inputs.use_pgo || false }}\`)"
+            echo "- **Emitted ARM64 NEON instructions**: \`sdot=${{ steps.simd.outputs.sdot }}\`, \`usdot=${{ steps.simd.outputs.usdot }}\`, \`tbl=${{ steps.simd.outputs.tbl }}\`, \`fmla=${{ steps.simd.outputs.fmla }}\`"
+            echo ""
+            if [[ -f reports/github_macos_arm64_report.txt ]]; then
+              echo '```text'
+              cat reports/github_macos_arm64_report.txt
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload ARM64 benchmark report and binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: inkling-macos-arm64-${{ github.run_number }}
+          path: |
+            reports/github_macos_arm64_report.txt
+            target/inkling
+          retention-days: 14
+
+  linux-x86_64:
+    name: Linux x86-64 — Regression Check & Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Bloodlang toolchain (${{ env.BLOOD_VERSION }})
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
+      - name: Install Bloodlang ${{ env.BLOOD_VERSION }} (linux-x86_64)
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION="${BLOOD_VERSION}" sh
+
+      - name: Check, Test, Lint, Build & Smoke Bench
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version
+          blood check
+          blood test
+          if blood lint 2>&1 | grep -q "unwired_export"; then
+            blood lint 2>&1 | grep "unwired_export"
+            exit 1
+          fi
+          mkdir -p target
+          BLOOD_CPU=native blood build --release --opt 3 --lto thin -o target/inkling
+          ./target/inkling info
+          ./target/inkling bench tiny

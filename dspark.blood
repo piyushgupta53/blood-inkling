@@ -1,0 +1,827 @@
+namespace inkling.dspark
+
+/// Weights for one DSpark MTP draft transformer layer (`0..2`).
+/// Layers 0 and 2 use sliding window = 1024; layer 1 uses full attention.
+/// All 3 layers use RoPE (`theta = 1_000_000`), QK RMSNorm, cross-context K/V projections,
+/// DFlare feature-mixing norm, and SwiGLU MLP (`intermediate = 9216`).
+pub struct DraftLayerWeights {
+    pub is_sliding: bool
+    pub dflare_norm: Vec<f32>              // [H]
+    pub input_layernorm: Vec<f32>          // [H]
+    pub post_attention_layernorm: Vec<f32> // [H]
+    pub q_norm: Vec<f32>                   // [head_dim]
+    pub k_norm: Vec<f32>                   // [head_dim]
+    pub k_norm_ctx: Vec<f32>               // [head_dim]
+    pub q_proj: inkling.quant.DenseMatrix      // [q_dim, H]
+    pub k_proj: inkling.quant.DenseMatrix      // [kv_dim, H]
+    pub v_proj: inkling.quant.DenseMatrix      // [kv_dim, H]
+    pub k_proj_ctx: inkling.quant.DenseMatrix  // [kv_dim, H]
+    pub v_proj_ctx: inkling.quant.DenseMatrix  // [kv_dim, H]
+    pub o_proj: inkling.quant.DenseMatrix      // [H, q_dim]
+    pub gate_proj: inkling.quant.DenseMatrix   // [inter, H]
+    pub up_proj: inkling.quant.DenseMatrix     // [inter, H]
+    pub down_proj: inkling.quant.DenseMatrix   // [H, inter]
+}
+
+/// Markov RNN Logit Head for DSpark (`rank = 256`).
+/// Folds `lm_head @ hidden_out.weight` into `fold_weight` (`[unpadded_vocab, rank]`) and
+/// `lm_head @ hidden_out.bias` into `fold_bias` (`[unpadded_vocab]`) at load time!
+pub struct MarkovHeadWeights {
+    pub rank: u64
+    pub dflare_norm: Vec<f32>               // [H]
+    pub markov_w1: Vec<f32>                 // [vocab_size, rank]
+    pub rnn_proj_weight: Vec<f32>           // [3 * rank, 2 * rank + 2 * H]
+    pub rnn_proj_bias: Vec<f32>             // [3 * rank]
+    pub fold_weight: inkling.quant.DenseMatrix // [unpadded_vocab, rank]
+    pub fold_bias: Vec<f32>                 // [unpadded_vocab]
+}
+
+/// Complete 3-layer DSpark MTP Speculative Drafter (`mtp.safetensors`).
+pub struct DSparkDrafter {
+    pub cfg: inkling.config.MtpConfig
+    pub unpadded_vocab: u64
+    pub final_logit_softcap: f32
+    pub fuse_weights_softmax: Vec<f32>  // [4, 4] softmaxed along last axis
+    pub mask_embed: Vec<f32>            // [H]
+    pub norm: Vec<f32>                  // [H]
+    pub layers: Vec<DraftLayerWeights>
+    pub markov: MarkovHeadWeights
+}
+
+/// Persistent KV caches for the 3 DSpark layers (stores target context K/V only; proposals never enter persistent KV).
+pub struct DraftCache {
+    pub kv: Vec<inkling.cache.VisitKVCache>
+}
+
+pub fn DraftCache.new(cfg: inkling.config.MtpConfig, initial_cap: u64) -> DraftCache {
+    let kv: Vec<inkling.cache.VisitKVCache> = Vec.with_capacity<inkling.cache.VisitKVCache>(cfg.num_hidden_layers)
+    for i in 0u64..cfg.num_hidden_layers {
+        kv.push(inkling.cache.VisitKVCache.new(
+            cfg.is_sliding[i], inkling.config.KvQuant.F32, cfg.num_key_value_heads, cfg.head_dim, cfg.sliding_window_size, initial_cap,
+        ))
+    }
+    DraftCache { kv }
+}
+
+/// Adaptive Confidence-Gated Speculative Verify Policy (matching `inkling2-mlx` `ConfidencePolicy`).
+/// Picks the optimal verify prefix length `L in 1..=max_block` maximizing expected tokens per second:
+///   `E[tokens | L] - cost(L) / plain_cost`, falling back to plain decode on unpredictable prose!
+pub struct ConfidencePolicy {
+    pub max_block: u64
+    pub plain_ms: f32
+    pub verify_ms: Vec<f32>
+    pub bin_accept: [f32; 8]
+    pub bin_total: [f32; 8]
+    pub total_drafted: u64
+    pub total_accepted: u64
+    pub total_rounds: u64
+}
+
+pub fn ConfidencePolicy.new(max_block: u64) -> ConfidencePolicy {
+    let vms: Vec<f32> = Vec.with_capacity<f32>(max_block + 1)
+    for l in 0u64..(max_block + 1) {
+        // Prior: each extra verified token adds ~25% of a single-token step via expert coalescing!
+        vms.push(1.0 + 0.25 * l.to_f32())
+    }
+    // Prior calibrated acceptance per confidence bin [0..1]
+    let ba: [f32; 8] = [0.2, 0.5, 1.0, 1.6, 2.2, 2.8, 3.4, 3.8]
+    let bt: [f32; 8] = [4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0]
+    ConfidencePolicy {
+        max_block,
+        plain_ms: 1.0,
+        verify_ms: vms,
+        bin_accept: ba,
+        bin_total: bt,
+        total_drafted: 0,
+        total_accepted: 0,
+        total_rounds: 0,
+    }
+}
+
+pub fn ConfidencePolicy.bin_of(conf: f32) -> u64 {
+    let idx: i32 = std.f32.to_i32_sat(std.f32.clamp(conf * 8.0, 0.0, 7.0))
+    idx.to_u64()
+}
+
+/// Chooses optimal verify prefix length `L in 1..=min(max_block, draft_confs.len() + 1)`
+/// from the drafter's own token probabilities `draft_confs`.
+pub fn ConfidencePolicy.choose_verify_len(p: ConfidencePolicy, draft_confs: [f32]) -> u64 {
+    let max_l: u64 = if draft_confs.len() + 1 < p.max_block { draft_confs.len() + 1 } else { p.max_block }
+    let best_l: u64 = 1
+    let best_gain: f32 = 0.0
+    let cum_prob: f32 = 1.0
+    let expected_toks: f32 = 1.0
+    for k in 0u64..(max_l - 1) {
+        let bin: u64 = ConfidencePolicy.bin_of(draft_confs[k])
+        let p_acc: f32 = p.bin_accept[bin] / p.bin_total[bin]
+        cum_prob = cum_prob * p_acc
+        expected_toks += cum_prob
+        let l: u64 = k + 2
+        let cost_ratio: f32 = p.verify_ms[l] / p.plain_ms
+        let gain: f32 = expected_toks - cost_ratio
+        if gain > best_gain {
+            best_gain = gain
+            best_l = l
+        }
+    }
+    best_l
+}
+
+pub fn ConfidencePolicy.observe(mut p: ConfidencePolicy, draft_confs: [f32], verified: u64, accepted: u64, elapsed_ms: f32) {
+    p.total_rounds += 1
+    p.total_drafted += verified
+    p.total_accepted += accepted
+    let l: u64 = verified + 1
+    if l < p.verify_ms.len() && elapsed_ms > 0.0 {
+        p.verify_ms[l] = 0.7 * p.verify_ms[l] + 0.3 * elapsed_ms
+    }
+    let check_n: u64 = if accepted < verified { accepted + 1 } else { verified }
+    for k in 0u64..check_n {
+        let bin: u64 = ConfidencePolicy.bin_of(draft_confs[k])
+        p.bin_accept[bin] = 0.9 * p.bin_accept[bin] + (if k < accepted { 1.0 } else { 0.0 })
+        p.bin_total[bin] = 0.9 * p.bin_total[bin] + 1.0
+    }
+}
+
+/// Applies NeoX-style rotary position embedding (half-split) in place to a single head `[head_dim]`.
+@overflow(wrap)
+pub fn apply_rope_head(mut x: [f32], head_dim: u64, pos: u64, theta: f32) {
+    let half: u64 = head_dim / 2
+    let p_f: f32 = pos.to_f32()
+    for i in 0u64..half {
+        let freq: f32 = 1.0 / std.f32.pow(theta, (2 * i).to_f32() / head_dim.to_f32())
+        let ang: f32 = p_f * freq
+        let (s, c) = std.f32.sin_cos(ang)
+        let x0: f32 = x[i]
+        let x1: f32 = x[i + half]
+        x[i] = x0 * c - x1 * s
+        x[i + half] = x0 * s + x1 * c
+    }
+}
+
+/// DFlare feature mix: combines the 4 captured target hidden states `[4 * H]` with `softmax(fuse_weight[row])`
+/// and applies `dflare_norm`.
+@overflow(wrap)
+pub fn dflare_mix(
+    captured: [f32],
+    fuse_row: [f32],
+    norm_w: [f32],
+    hidden: u64,
+    eps: f32,
+    mut tmp: [f32],
+    mut out: [f32],
+) {
+    let a0: f32 = fuse_row[0]
+    let a1: f32 = fuse_row[1]
+    let a2: f32 = fuse_row[2]
+    let a3: f32 = fuse_row[3]
+    for d in 0u64..hidden {
+        tmp[d] = captured[d] * a0
+            + captured[hidden + d] * a1
+            + captured[2 * hidden + d] * a2
+            + captured[3 * hidden + d] * a3
+    }
+    inkling.kernels.rms_norm_weighted(tmp, norm_w, eps, mut out)
+}
+
+/// Runs one DSpark draft proposal round:
+/// Takes `anchor_tok` (the last verified token) and the 4 captured target hidden states `[4 * H]`,
+/// runs the 3 bidirectional draft layers + target `lm_head` + Markov RNN head, and returns
+/// `(draft_tokens, draft_confidences)` of length `block_size - 1` (up to 7 tokens)!
+@overflow(wrap)
+pub fn DSparkDrafter.draft_block(
+    d: DSparkDrafter,
+    target: inkling.model.Inkling2Model,
+    anchor_tok: u64,
+    captured_h: [f32],
+    block_size: u64,
+    mut dcache: DraftCache,
+) -> (Vec<u64>, Vec<f32>) needs { std.tasks.Tasks } {
+    let cfg = d.cfg
+    let h: u64 = cfg.hidden_size
+    let b_len: u64 = cfg.block_size
+    let count: u64 = if block_size > 1 && block_size <= b_len { block_size - 1 } else { b_len - 1 }
+    let n_q: u64 = cfg.num_attention_heads
+    let n_kv: u64 = cfg.num_key_value_heads
+    let hd: u64 = cfg.head_dim
+    let q_dim: u64 = n_q * hd
+    let kv_dim: u64 = n_kv * hd
+    let eps: f32 = cfg.rms_norm_eps
+
+    // Build `[embed(anchor_tok), mask_embed, ..., mask_embed]` of shape `[b_len, H]`
+    let x: Vec<f32> = Vec.filled(b_len * h, 0.0f32)
+    let residual: Vec<f32> = Vec.filled(b_len * h, 0.0f32)
+    let tmp_h: Vec<f32> = Vec.filled(h, 0.0f32)
+    target.embed_token_into(anchor_tok, mut tmp_h, mut x[0..h])
+    for t in 1u64..b_len {
+        for i in 0u64..h { x[t * h + i] = d.mask_embed[i] }
+    }
+
+    let ctx_buf: Vec<f32> = Vec.filled(h, 0.0f32)
+    let norm_all: Vec<f32> = Vec.filled(b_len * h, 0.0f32)
+    let q_all: Vec<f32> = Vec.filled(b_len * q_dim, 0.0f32)
+    let bk_all: Vec<f32> = Vec.filled(b_len * kv_dim, 0.0f32)
+    let bv_all: Vec<f32> = Vec.filled(b_len * kv_dim, 0.0f32)
+    let ck_buf: Vec<f32> = Vec.filled(kv_dim, 0.0f32)
+    let cv_buf: Vec<f32> = Vec.filled(kv_dim, 0.0f32)
+    let attn_all: Vec<f32> = Vec.filled(b_len * q_dim, 0.0f32)
+    let o_all: Vec<f32> = Vec.filled(b_len * h, 0.0f32)
+    let gate_all: Vec<f32> = Vec.filled(b_len * cfg.intermediate_size, 0.0f32)
+    let up_all: Vec<f32> = Vec.filled(b_len * cfg.intermediate_size, 0.0f32)
+    let xq32 = inkling.quant.QuantActQ8.with_len(h, 32)
+
+    for li in 0u64..cfg.num_hidden_layers {
+        let layer = d.layers[li]
+        // DFlare context from captured target hidden states
+        dflare_mix(captured_h, d.fuse_weights_softmax[(li * 4)..((li + 1) * 4)], layer.dflare_norm.view_of(), h, eps, mut tmp_h, mut ctx_buf)
+
+        // Append target context K/V into persistent draft KV cache (with RoPE at `offset`)
+        let offset: u64 = dcache.kv[li].total_seen
+        inkling.quant.quantize_act_q8_full(ctx_buf.view_of(), mut xq32)
+        inkling.kernels.matvec_dense(layer.k_proj_ctx, ctx_buf.view_of(), xq32, mut ck_buf)
+        inkling.kernels.matvec_dense(layer.v_proj_ctx, ctx_buf.view_of(), xq32, mut cv_buf)
+        for kh in 0u64..n_kv {
+            let off: u64 = kh * hd
+            inkling.kernels.rms_norm_weighted(ck_buf[off..(off + hd)], layer.k_norm_ctx.view_of(), eps, mut tmp_h[0..hd])
+            for j in 0u64..hd { ck_buf[off + j] = tmp_h[j] }
+            apply_rope_head(mut ck_buf[off..(off + hd)], hd, offset, cfg.rope_theta)
+        }
+        dcache.kv[li].append(ck_buf.view_of(), cv_buf.view_of())
+        let block_pos_base: u64 = offset + 1
+
+        // Residual update + Input RMSNorm across all `b_len` tokens
+        for t in 0u64..b_len {
+            let t_off: u64 = t * h
+            if li > 0 {
+                for i in 0u64..h { residual[t_off + i] = x[t_off + i] + residual[t_off + i] }
+            } else {
+                for i in 0u64..h { residual[t_off + i] = x[t_off + i] }
+            }
+            inkling.kernels.rms_norm_weighted(residual[t_off..(t_off + h)], layer.input_layernorm.view_of(), eps, mut norm_all[t_off..(t_off + h)])
+        }
+
+        // Weight-coalesced Q, K, V projections across all `b_len = 8` tokens (each matrix read ONCE from DRAM!)
+        inkling.kernels.matmul_dense_batch(layer.q_proj, norm_all.view_of(), b_len, mut q_all)
+        inkling.kernels.matmul_dense_batch(layer.k_proj, norm_all.view_of(), b_len, mut bk_all)
+        inkling.kernels.matmul_dense_batch(layer.v_proj, norm_all.view_of(), b_len, mut bv_all)
+
+        for t in 0u64..b_len {
+            for qh in 0u64..n_q {
+                let off: u64 = t * q_dim + qh * hd
+                inkling.kernels.rms_norm_weighted(q_all[off..(off + hd)], layer.q_norm.view_of(), eps, mut tmp_h[0..hd])
+                for j in 0u64..hd { q_all[off + j] = tmp_h[j] }
+                apply_rope_head(mut q_all[off..(off + hd)], hd, block_pos_base + t, cfg.rope_theta)
+            }
+            for kh in 0u64..n_kv {
+                let off: u64 = t * kv_dim + kh * hd
+                inkling.kernels.rms_norm_weighted(bk_all[off..(off + hd)], layer.k_norm.view_of(), eps, mut tmp_h[0..hd])
+                for j in 0u64..hd { bk_all[off + j] = tmp_h[j] }
+                apply_rope_head(mut bk_all[off..(off + hd)], hd, block_pos_base + t, cfg.rope_theta)
+            }
+        }
+
+        // Bidirectional block attention over `[persistent_kv, block_kv]`
+        let gqa: u64 = n_q / n_kv
+        let scale: f32 = 1.0 / std.f32.sqrt(hd.to_f32())
+        let kv_len: u64 = dcache.kv[li].len
+        let oldest: u64 = dcache.kv[li].ring_oldest()
+        let rcap: u64 = dcache.kv[li].ring_cap
+
+        for t in 0u64..b_len {
+            let ao_t: u64 = t * q_dim
+            for qh in 0u64..n_q {
+                let kh: u64 = qh / gqa
+                let q_off: u64 = t * q_dim + qh * hd
+                let o_off: u64 = ao_t + qh * hd
+                let m_sc: f32 = -1.0e30
+                let l_sum: f32 = 0.0
+                for j in 0u64..hd { attn_all[o_off + j] = 0.0 }
+
+                for step in 0u64..kv_len {
+                    let phys: u64 = if layer.is_sliding { (oldest + step) % rcap } else { step }
+                    let kv_off: u64 = phys * kv_dim + kh * hd
+                    let sc: f32 = inkling.kernels.dot_f32(q_all.view_of(), q_off, dcache.kv[li].k_f32.view_of(), kv_off, hd) * scale
+                    if sc > m_sc {
+                        let a: f32 = if l_sum == 0.0 { 0.0 } else { std.f32.exp(m_sc - sc) }
+                        l_sum = l_sum * a + 1.0
+                        m_sc = sc
+                        for j in 0u64..hd { attn_all[o_off + j] = attn_all[o_off + j] * a + dcache.kv[li].v_f32[kv_off + j] }
+                    } else {
+                        let w: f32 = std.f32.exp(sc - m_sc)
+                        l_sum += w
+                        for j in 0u64..hd { attn_all[o_off + j] = std.f32.fma(dcache.kv[li].v_f32[kv_off + j], w, attn_all[o_off + j]) }
+                    }
+                }
+                for bt in 0u64..b_len {
+                    let b_off: u64 = bt * kv_dim + kh * hd
+                    let sc: f32 = inkling.kernels.dot_f32(q_all.view_of(), q_off, bk_all.view_of(), b_off, hd) * scale
+                    if sc > m_sc {
+                        let a: f32 = std.f32.exp(m_sc - sc)
+                        l_sum = l_sum * a + 1.0
+                        m_sc = sc
+                        for j in 0u64..hd { attn_all[o_off + j] = attn_all[o_off + j] * a + bv_all[b_off + j] }
+                    } else {
+                        let w: f32 = std.f32.exp(sc - m_sc)
+                        l_sum += w
+                        for j in 0u64..hd { attn_all[o_off + j] = std.f32.fma(bv_all[b_off + j], w, attn_all[o_off + j]) }
+                    }
+                }
+                let inv_l: f32 = 1.0 / l_sum
+                for j in 0u64..hd { attn_all[o_off + j] = attn_all[o_off + j] * inv_l }
+            }
+        }
+
+        // Weight-coalesced O_proj + SwiGLU MLP across all `b_len = 8` tokens (each MLP matrix read ONCE!)
+        inkling.kernels.matmul_dense_batch(layer.o_proj, attn_all.view_of(), b_len, mut o_all)
+        for i in 0u64..(b_len * h) { residual[i] = residual[i] + o_all[i] }
+
+        for t in 0u64..b_len {
+            let t_off: u64 = t * h
+            inkling.kernels.rms_norm_weighted(residual[t_off..(t_off + h)], layer.post_attention_layernorm.view_of(), eps, mut norm_all[t_off..(t_off + h)])
+        }
+        inkling.kernels.matmul_dense_batch(layer.gate_proj, norm_all.view_of(), b_len, mut gate_all)
+        inkling.kernels.matmul_dense_batch(layer.up_proj, norm_all.view_of(), b_len, mut up_all)
+        for i in 0u64..(b_len * cfg.intermediate_size) {
+            let g: f32 = gate_all[i]
+            gate_all[i] = (g * inkling.kernels.sigmoid_f32(g)) * up_all[i]
+        }
+        inkling.kernels.matmul_dense_batch(layer.down_proj, gate_all.view_of(), b_len, mut x)
+    }
+
+    // Final norm on all `count` proposal positions + ONE batched `target.lm_head` projection (reads lm_head ONCE!)
+    let rank: u64 = d.markov.rank
+    dflare_mix(captured_h, d.fuse_weights_softmax[12..16], d.markov.dflare_norm.view_of(), h, eps, mut tmp_h, mut ctx_buf)
+
+    let prop_norms: Vec<f32> = Vec.filled(count * h, 0.0f32)
+    for step in 0u64..count {
+        let t_off: u64 = (step + 1) * h
+        for i in 0u64..h { tmp_h[i] = x[t_off + i] + residual[t_off + i] }
+        inkling.kernels.rms_norm_weighted(tmp_h.view_of(), d.norm.view_of(), eps, mut prop_norms[(step * h)..((step + 1) * h)])
+    }
+    let all_base_logits: Vec<f32> = Vec.filled(count * d.unpadded_vocab, 0.0f32)
+    inkling.kernels.matmul_dense_batch(target.lm_head, prop_norms.view_of(), count, mut all_base_logits)
+
+    let state: Vec<f32> = Vec.filled(rank, 0.0f32)
+    let latent: Vec<f32> = Vec.filled(rank, 0.0f32)
+    let rnn_in: Vec<f32> = Vec.filled(2 * rank + 2 * h, 0.0f32)
+    let rnn_raw: Vec<f32> = Vec.filled(3 * rank, 0.0f32)
+    let bias_logits: Vec<f32> = Vec.filled(d.unpadded_vocab, 0.0f32)
+    let lq32 = inkling.quant.QuantActQ8.with_len(rank, 32)
+
+    let out_toks: Vec<u64> = Vec.with_capacity<u64>(count)
+    let out_confs: Vec<f32> = Vec.with_capacity<f32>(count)
+    let prev_tok: u64 = anchor_tok
+    let in_dim: u64 = 2 * rank + 2 * h
+
+    for step in 0u64..count {
+        let pn_off: u64 = step * h
+        let bl_off: u64 = step * d.unpadded_vocab
+
+        // Markov RNN step: `[state, markov_w1[prev_tok], norm_buf, f_rnn]` -> `[gate, candidate, output]`
+        for i in 0u64..rank { rnn_in[i] = state[i] }
+        let w1_off: u64 = prev_tok * rank
+        for i in 0u64..rank { rnn_in[rank + i] = d.markov.markov_w1[w1_off + i] }
+        for i in 0u64..h { rnn_in[2 * rank + i] = prop_norms[pn_off + i] }
+        for i in 0u64..h { rnn_in[2 * rank + h + i] = ctx_buf[i] }
+
+        for r in 0u64..(3 * rank) {
+            rnn_raw[r] = inkling.kernels.dot_f32(d.markov.rnn_proj_weight.view_of(), r * in_dim, rnn_in.view_of(), 0, in_dim)
+                + d.markov.rnn_proj_bias[r]
+        }
+        for i in 0u64..rank {
+            let gate: f32 = inkling.kernels.sigmoid_f32(rnn_raw[i])
+            let cand: f32 = std.f32.tanh(rnn_raw[rank + i])
+            state[i] = gate * state[i] + (1.0 - gate) * cand
+            latent[i] = std.f32.tanh(rnn_raw[2 * rank + i])
+        }
+
+        // Folded Markov logit bias + softcap + greedy pick + confidence
+        inkling.quant.quantize_act_q8_full(latent.view_of(), mut lq32)
+        inkling.kernels.matvec_dense(d.markov.fold_weight, latent.view_of(), lq32, mut bias_logits)
+
+        let cap: f32 = d.final_logit_softcap
+        let best_id: u64 = 0
+        let best_val: f32 = -1.0e30
+        for v in 0u64..d.unpadded_vocab {
+            let raw: f32 = all_base_logits[bl_off + v] + bias_logits[v] + d.markov.fold_bias[v]
+            let z: f32 = if cap > 0.0 { cap * inkling.kernels.fast_tanh(raw / cap) } else { raw }
+            all_base_logits[bl_off + v] = z
+            if z > best_val {
+                best_val = z
+                best_id = v
+            }
+        }
+        let exp_sum: f32 = 0.0
+        for v in 0u64..d.unpadded_vocab {
+            exp_sum += std.f32.exp(all_base_logits[bl_off + v] - best_val)
+        }
+        let conf: f32 = 1.0 / exp_sum
+        prev_tok = best_id
+        out_toks.push(best_id)
+        out_confs.push(conf)
+    }
+
+    (out_toks, out_confs)
+}
+
+/// Coalesced lossless speculative verification round (reads each shared NVFP4/MXFP8 expert ONCE
+/// across all `k + 1` tokens, with O(1) zero-replay rollback on partial draft acceptance!).
+/// Mathematically guaranteed to emit 100% identical greedy tokens AND identical cache state to plain decoding!
+/// Returns `(emitted_tokens, num_accepted)`.
+pub fn verify_draft_coalesced(
+    target: inkling.model.Inkling2Model,
+    anchor_tok: u64,
+    draft_toks: [u64],
+    rt: inkling.config.RuntimeConfig,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+) -> (Vec<u64>, u64) needs { std.tasks.Tasks } {
+    let k: u64 = draft_toks.len()
+    let total_steps: u64 = k + 1
+    let batch_toks: Vec<u64> = Vec.with_capacity<u64>(total_steps)
+    batch_toks.push(anchor_tok)
+    for i in 0u64..k { batch_toks.push(draft_toks[i]) }
+
+    let snap = cache.snapshot_for_batch(total_steps)
+    let (logits_all, step_convs) = target.forward_batch_verify_tracked(
+        batch_toks.view_of(), rt, true, true, true, mut cache, mut arena,
+    )
+
+    let v_len: u64 = target.cfg.unpadded_vocab_size
+    let n_slots: u64 = cache.conv_states.len()
+    let emitted: Vec<u64> = Vec.with_capacity<u64>(total_steps)
+    let accepted: u64 = 0
+
+    for i in 0u64..k {
+        let target_next: u64 = argmax_slice(logits_all[(i * v_len)..((i + 1) * v_len)])
+        emitted.push(target_next)
+        if target_next == draft_toks[i] {
+            accepted += 1
+        } else {
+            // Rejected at draft index `i`: keep steps `0..=i` (`keep_steps = i + 1`) and roll back in O(1)!
+            let keep_steps: u64 = i + 1
+            let conv_off: u64 = i * n_slots
+            cache.rollback_partial(snap, keep_steps, total_steps, step_convs[conv_off..(conv_off + n_slots)])
+            return (emitted, accepted)
+        }
+    }
+    // All `k` draft tokens accepted -> emit bonus token from index `k` with ZERO rollback!
+    let bonus_tok: u64 = argmax_slice(logits_all[(k * v_len)..((k + 1) * v_len)])
+    emitted.push(bonus_tok)
+    (emitted, accepted)
+}
+
+/// Coalesced lossless speculative verification for bounded-LRU SSD-streamed models (`--expert-cache-mb`).
+/// Reads each shared NVFP4/MXFP8 expert from SSD AT MOST ONCE across all `k + 1` tokens!
+pub fn verify_draft_coalesced_streaming(
+    target: inkling.model.Inkling2Model,
+    anchor_tok: u64,
+    draft_toks: [u64],
+    rt: inkling.config.RuntimeConfig,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+) -> (Vec<u64>, u64) needs { std.tasks.Tasks, std.sys.Fs } fails { inkling.safetensors.StError } {
+    let k: u64 = draft_toks.len()
+    let total_steps: u64 = k + 1
+    let batch_toks: Vec<u64> = Vec.with_capacity<u64>(total_steps)
+    batch_toks.push(anchor_tok)
+    for i in 0u64..k { batch_toks.push(draft_toks[i]) }
+
+    let snap = cache.snapshot_for_batch(total_steps)
+    let (logits_all, step_convs) = target.forward_batch_verify_tracked_streaming(
+        batch_toks.view_of(), rt, true, true, true, mut cache, mut arena,
+    )?
+
+    let v_len: u64 = target.cfg.unpadded_vocab_size
+    let n_slots: u64 = cache.conv_states.len()
+    let emitted: Vec<u64> = Vec.with_capacity<u64>(total_steps)
+    let accepted: u64 = 0
+
+    for i in 0u64..k {
+        let target_next: u64 = argmax_slice(logits_all[(i * v_len)..((i + 1) * v_len)])
+        emitted.push(target_next)
+        if target_next == draft_toks[i] {
+            accepted += 1
+        } else {
+            let keep_steps: u64 = i + 1
+            let conv_off: u64 = i * n_slots
+            cache.rollback_partial(snap, keep_steps, total_steps, step_convs[conv_off..(conv_off + n_slots)])
+            return (emitted, accepted)
+        }
+    }
+    let bonus_tok: u64 = argmax_slice(logits_all[(k * v_len)..((k + 1) * v_len)])
+    emitted.push(bonus_tok)
+    (emitted, accepted)
+}
+
+/// Loads official `mtp.safetensors` DSpark 3-layer drafter + folds `lm_head @ hidden_out.{weight,bias}`
+/// at load time so each Markov head step costs only a `[unpadded_vocab, 256]` matvec instead of `[V, 2304]`!
+pub fn load_dspark_safetensors(
+    bytes: [u8],
+    cfg: inkling.config.MtpConfig,
+    target: inkling.model.Inkling2Model,
+    dense_quant: inkling.config.QuantKind,
+    head_quant: inkling.config.QuantKind,
+) -> DSparkDrafter needs { std.tasks.Tasks } fails { inkling.safetensors.StError } {
+    let hdr = inkling.safetensors.parse_header(bytes)?
+    let h: u64 = cfg.hidden_size
+    let rank: u64 = cfg.markov_rank
+    let v_unpad: u64 = target.cfg.unpadded_vocab_size
+
+    // Fuse weights [4, 4] -> row-wise softmax
+    let raw_fuse: Vec<f32> = inkling.safetensors.read_tensor_f32(bytes, hdr, "fuse_weight")?
+    let fuse_sm: Vec<f32> = Vec.filled(16, 0.0f32)
+    for row in 0u64..4u64 {
+        let base: u64 = row * 4
+        let mx: f32 = raw_fuse[base]
+        for c in 1u64..4u64 { if raw_fuse[base + c] > mx { mx = raw_fuse[base + c] } }
+        let denom: f32 = 0.0
+        for c in 0u64..4u64 {
+            let ex: f32 = std.f32.exp(raw_fuse[base + c] - mx)
+            fuse_sm[base + c] = ex
+            denom += ex
+        }
+        let inv: f32 = 1.0 / denom
+        for c in 0u64..4u64 { fuse_sm[base + c] = fuse_sm[base + c] * inv }
+    }
+
+    let mask_embed: Vec<f32> = inkling.safetensors.read_tensor_f32(bytes, hdr, "mask_embed")?
+    let norm: Vec<f32> = inkling.safetensors.read_tensor_f32(bytes, hdr, "norm.weight")?
+
+    let layers: Vec<DraftLayerWeights> = Vec.with_capacity<DraftLayerWeights>(cfg.num_hidden_layers)
+    for l in 0u64..cfg.num_hidden_layers {
+        let p: str = "layers.$l."
+        layers.push(DraftLayerWeights {
+            is_sliding: cfg.is_sliding[l],
+            dflare_norm: inkling.safetensors.read_tensor_f32(bytes, hdr, "${p}dflare_norm.weight")?,
+            input_layernorm: inkling.safetensors.read_tensor_f32(bytes, hdr, "${p}input_layernorm.weight")?,
+            post_attention_layernorm: inkling.safetensors.read_tensor_f32(bytes, hdr, "${p}post_attention_layernorm.weight")?,
+            q_norm: inkling.safetensors.read_tensor_f32(bytes, hdr, "${p}self_attn.q_norm.weight")?,
+            k_norm: inkling.safetensors.read_tensor_f32(bytes, hdr, "${p}self_attn.k_norm.weight")?,
+            k_norm_ctx: inkling.safetensors.read_tensor_f32(bytes, hdr, "${p}self_attn.k_norm_ctx.weight")?,
+            q_proj: inkling.safetensors.read_dense_matrix(bytes, hdr, "${p}self_attn.q_proj.weight", dense_quant)?,
+            k_proj: inkling.safetensors.read_dense_matrix(bytes, hdr, "${p}self_attn.k_proj.weight", dense_quant)?,
+            v_proj: inkling.safetensors.read_dense_matrix(bytes, hdr, "${p}self_attn.v_proj.weight", dense_quant)?,
+            k_proj_ctx: inkling.safetensors.read_dense_matrix(bytes, hdr, "${p}self_attn.k_proj_ctx.weight", dense_quant)?,
+            v_proj_ctx: inkling.safetensors.read_dense_matrix(bytes, hdr, "${p}self_attn.v_proj_ctx.weight", dense_quant)?,
+            o_proj: inkling.safetensors.read_dense_matrix(bytes, hdr, "${p}self_attn.o_proj.weight", dense_quant)?,
+            gate_proj: inkling.safetensors.read_dense_matrix(bytes, hdr, "${p}mlp.gate_proj.weight", dense_quant)?,
+            up_proj: inkling.safetensors.read_dense_matrix(bytes, hdr, "${p}mlp.up_proj.weight", dense_quant)?,
+            down_proj: inkling.safetensors.read_dense_matrix(bytes, hdr, "${p}mlp.down_proj.weight", dense_quant)?,
+        })
+    }
+
+    // Markov RNN head + load-time weight folding: `fold_weight = lm_head @ hidden_out.weight` ([V, rank])
+    let m_dflare_norm: Vec<f32> = inkling.safetensors.read_tensor_f32(bytes, hdr, "markov_head.dflare_norm.weight")?
+    let markov_w1: Vec<f32> = inkling.safetensors.read_tensor_f32(bytes, hdr, "markov_head.markov_w1.weight")?
+    let rnn_proj_weight: Vec<f32> = inkling.safetensors.read_tensor_f32(bytes, hdr, "markov_head.rnn_proj.weight")?
+    let rnn_proj_bias: Vec<f32> = inkling.safetensors.read_tensor_f32(bytes, hdr, "markov_head.rnn_proj.bias")?
+    let hidden_out_w: Vec<f32> = inkling.safetensors.read_tensor_f32(bytes, hdr, "markov_head.hidden_out.weight")? // [H, rank]
+    let hidden_out_b: Vec<f32> = inkling.safetensors.read_tensor_f32(bytes, hdr, "markov_head.hidden_out.bias")?   // [H]
+
+    let xq = inkling.quant.QuantActQ8.with_len(h, 32)
+    let need_q32: bool = match target.lm_head { .Q8_32 { .. } => true, .Q4_32 { .. } => true, _ => false }
+    // Fold bias: `fold_bias = lm_head @ hidden_out_b`
+    let fold_bias: Vec<f32> = Vec.filled(v_unpad, 0.0f32)
+    if need_q32 { inkling.quant.quantize_act_q8_full(hidden_out_b.view_of(), mut xq) }
+    inkling.kernels.matvec_dense(target.lm_head, hidden_out_b.view_of(), xq, mut fold_bias)
+
+    // Fold weight: for each rank column `c`, compute `col_out = lm_head @ hidden_out_w[:, c]` -> store row-major `[V, rank]`
+    let fold_w_f32: Vec<f32> = Vec.filled(v_unpad * rank, 0.0f32)
+    let col_in: Vec<f32> = Vec.filled(h, 0.0f32)
+    let col_out: Vec<f32> = Vec.filled(v_unpad, 0.0f32)
+    for c in 0u64..rank {
+        for r in 0u64..h { col_in[r] = hidden_out_w[r * rank + c] }
+        if need_q32 { inkling.quant.quantize_act_q8_full(col_in.view_of(), mut xq) }
+        inkling.kernels.matvec_dense(target.lm_head, col_in.view_of(), xq, mut col_out)
+        for v in 0u64..v_unpad { fold_w_f32[v * rank + c] = col_out[v] }
+    }
+    let fold_weight: inkling.quant.DenseMatrix = match head_quant {
+        .F32 => inkling.quant.DenseMatrix.F32 { rows: v_unpad, cols: rank, data: fold_w_f32 },
+        .BF16 => inkling.quant.quantize_dense_bf16(fold_w_f32.view_of(), v_unpad, rank),
+        .Q8_32 => inkling.quant.quantize_dense_q8_32(fold_w_f32.view_of(), v_unpad, rank),
+        .Q4_32 => inkling.quant.quantize_dense_q4_32(fold_w_f32.view_of(), v_unpad, rank),
+        _ => inkling.quant.quantize_dense_q8_32(fold_w_f32.view_of(), v_unpad, rank),
+    }
+
+    DSparkDrafter {
+        cfg: cfg.clone(),
+        unpadded_vocab: v_unpad,
+        final_logit_softcap: target.cfg.final_logit_softcapping,
+        fuse_weights_softmax: fuse_sm,
+        mask_embed,
+        norm,
+        layers,
+        markov: MarkovHeadWeights {
+            rank,
+            dflare_norm: m_dflare_norm,
+            markov_w1,
+            rnn_proj_weight,
+            rnn_proj_bias,
+            fold_weight,
+            fold_bias,
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn make_synth_dense(rows: u64, cols: u64, dense_quant: inkling.config.QuantKind) -> inkling.quant.DenseMatrix {
+    let sc: f32 = 1.0 / std.f32.sqrt(cols.to_f32())
+    match dense_quant {
+        .F32 => inkling.quant.DenseMatrix.F32 { rows, cols, data: Vec.filled(rows * cols, 0.01f32) },
+        .BF16 => inkling.quant.DenseMatrix.BF16 { rows, cols, data: Vec.filled(rows * cols, inkling.quant.f32_to_bf16(0.01f32)) },
+        .Q8_32 => {
+            let ng: u64 = cols / 32
+            inkling.quant.DenseMatrix.Q8_32 {
+                rows,
+                cols,
+                data: Vec.filled(rows * cols, 17i8),
+                scales: Vec.filled(rows * ng, sc / 127.0),
+            }
+        }
+        .Q4_32 => {
+            let ng: u64 = cols / 32
+            let half: u64 = cols / 2
+            inkling.quant.DenseMatrix.Q4_32 {
+                rows,
+                cols,
+                data: Vec.filled(rows * half, 0x97u8),
+                scales: Vec.filled(rows * ng, sc / 7.0),
+            }
+        }
+        _ => {
+            let ng: u64 = cols / 32
+            inkling.quant.DenseMatrix.Q8_32 {
+                rows,
+                cols,
+                data: Vec.filled(rows * cols, 17i8),
+                scales: Vec.filled(rows * ng, sc / 127.0),
+            }
+        }
+    }
+}
+
+/// Builds a synthetic DSpark drafter for offline benchmarking and tests.
+pub fn build_synthetic_dspark(
+    cfg: inkling.config.MtpConfig,
+    vocab_size: u64,
+    unpadded_vocab: u64,
+    dense_quant: inkling.config.QuantKind,
+) -> DSparkDrafter {
+    let h: u64 = cfg.hidden_size
+    let q_dim: u64 = cfg.num_attention_heads * cfg.head_dim
+    let kv_dim: u64 = cfg.num_key_value_heads * cfg.head_dim
+    let inter: u64 = cfg.intermediate_size
+    let rank: u64 = cfg.markov_rank
+    let layers: Vec<DraftLayerWeights> = Vec.with_capacity<DraftLayerWeights>(cfg.num_hidden_layers)
+    for l in 0u64..cfg.num_hidden_layers {
+        layers.push(DraftLayerWeights {
+            is_sliding: cfg.is_sliding[l],
+            dflare_norm: Vec.filled(h, 1.0f32),
+            input_layernorm: Vec.filled(h, 1.0f32),
+            post_attention_layernorm: Vec.filled(h, 1.0f32),
+            q_norm: Vec.filled(cfg.head_dim, 1.0f32),
+            k_norm: Vec.filled(cfg.head_dim, 1.0f32),
+            k_norm_ctx: Vec.filled(cfg.head_dim, 1.0f32),
+            q_proj: make_synth_dense(q_dim, h, dense_quant),
+            k_proj: make_synth_dense(kv_dim, h, dense_quant),
+            v_proj: make_synth_dense(kv_dim, h, dense_quant),
+            k_proj_ctx: make_synth_dense(kv_dim, h, dense_quant),
+            v_proj_ctx: make_synth_dense(kv_dim, h, dense_quant),
+            o_proj: make_synth_dense(h, q_dim, dense_quant),
+            gate_proj: make_synth_dense(inter, h, dense_quant),
+            up_proj: make_synth_dense(inter, h, dense_quant),
+            down_proj: make_synth_dense(h, inter, dense_quant),
+        })
+    }
+    DSparkDrafter {
+        cfg: cfg.clone(),
+        unpadded_vocab,
+        final_logit_softcap: 30.0,
+        fuse_weights_softmax: Vec.filled(16, 0.25f32),
+        mask_embed: Vec.filled(h, 0.02f32),
+        norm: Vec.filled(h, 1.0f32),
+        layers,
+        markov: MarkovHeadWeights {
+            rank,
+            dflare_norm: Vec.filled(h, 1.0f32),
+            markov_w1: Vec.filled(vocab_size * rank, 0.01f32),
+            rnn_proj_weight: Vec.filled(3 * rank * (2 * rank + 2 * h), 0.005f32),
+            rnn_proj_bias: Vec.filled(3 * rank, 0.0f32),
+            fold_weight: make_synth_dense(unpadded_vocab, rank, dense_quant),
+            fold_bias: Vec.filled(unpadded_vocab, 0.0f32),
+        },
+    }
+}
+
+priv fn argmax_slice(xs: [f32]) -> u64 {
+    let best_i: u64 = 0
+    let best_v: f32 = -1.0e30
+    for i in 0u64..xs.len() {
+        if xs[i] > best_v {
+            best_v = xs[i]
+            best_i = i
+        }
+    }
+    best_i
+}
+
+test "ConfidencePolicy adapts verify block length and RoPE preserves norm" {
+    let pol = ConfidencePolicy.new(8)
+    let high_conf: [f32; 4] = [0.95, 0.92, 0.90, 0.88]
+    let low_conf: [f32; 4] = [0.10, 0.10, 0.10, 0.10]
+    let l_hi: u64 = pol.choose_verify_len(high_conf)
+    let l_lo: u64 = pol.choose_verify_len(low_conf)
+    assert l_hi >= 2
+    assert l_lo == 1
+
+    let head: [f32; 8] = [1.0, -0.5, 0.25, 0.75, -1.2, 0.3, 0.6, -0.4]
+    let norm_before: f32 = inkling.kernels.dot_f32(head, 0, head, 0, 8)
+    apply_rope_head(mut head, 8, 17, 1_000_000.0)
+    let norm_after: f32 = inkling.kernels.dot_f32(head, 0, head, 0, 8)
+    assert std.f32.abs(norm_before - norm_after) < 1.0e-5
+}
+
+test "verify_draft_coalesced matches plain sequential decoding identically even with partial rejections" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let sliding: Vec<bool> = [true, true, false, true]
+        let cfg = inkling.config.InklingConfig {
+            vocab_size: 32,
+            unpadded_vocab_size: 32,
+            hidden_size: 32,
+            num_hidden_layers: 4,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: 16,
+            d_rel: 4,
+            rel_extent: 8,
+            sliding_window_size: 4,
+            log_scaling_n_floor: 4.0,
+            log_scaling_alpha: 0.1,
+            rms_norm_eps: 1.0e-6,
+            qk_l2_clip_threshold: 22.627417,
+            rel_l2_clip_threshold: 8.0,
+            sconv_kernel_size: 4,
+            n_layers_per_attn_res_block: 2,
+            n_routed_experts: 4,
+            num_experts_per_tok: 2,
+            intermediate_size: 32,
+            mlp_gate_softcap: 4.0,
+            mlp_up_softcap: 25.0,
+            route_scale: 8.0,
+            final_logit_softcapping: 30.0,
+            core_start: 1,
+            core_end: 3,
+            num_passes: 2,
+            gate_rank: 8,
+            is_varloop: false,
+            eos_token_id: 1,
+            is_sliding: sliding,
+        }
+        let rt = inkling.config.RuntimeConfig.exact_f32()
+        let m = inkling.model.build_synthetic_model(cfg, rt, false)
+
+        // Plain sequential greedy decode for 6 tokens after 2-token prompt [3, 7]
+        let c_plain = inkling.cache.ModelCache.new(cfg, 2, inkling.config.KvQuant.F32, false, 16)
+        let a_plain = inkling.cache.ScratchArena.new(cfg)
+        let prompt: [u64; 2] = [3, 7]
+        for i in 0u64..2u64 {
+            m.forward_token(prompt[i], rt, i == 1, false, mut c_plain, mut a_plain)
+        }
+        let plain_out: Vec<u64> = []
+        let tok: u64 = argmax_slice(a_plain.logits.view_of())
+        plain_out.push(tok)
+        for _ in 0u64..5u64 {
+            m.forward_token(tok, rt, true, false, mut c_plain, mut a_plain)
+            tok = argmax_slice(a_plain.logits.view_of())
+            plain_out.push(tok)
+        }
+
+        // Coalesced speculative verification with partial rejection + O(1) rollback + full accept!
+        let c_spec = inkling.cache.ModelCache.new(cfg, 2, inkling.config.KvQuant.F32, false, 16)
+        let a_spec = inkling.cache.ScratchArena.new(cfg)
+        for i in 0u64..2u64 {
+            m.forward_token(prompt[i], rt, i == 1, false, mut c_spec, mut a_spec)
+        }
+        let anchor: u64 = argmax_slice(a_spec.logits.view_of())
+        assert anchor == plain_out[0]
+
+        // Round 1: 1 right + 2 wrong -> partial accept (1) + O(1) rollback (crosses sliding_window=4!)
+        let wrong_tok: u64 = (plain_out[2] + 5) % cfg.unpadded_vocab_size
+        let draft1: [u64; 3] = [plain_out[1], wrong_tok, 11]
+        let (em1, acc1) = verify_draft_coalesced(m, anchor, draft1, rt, mut c_spec, mut a_spec)
+        assert acc1 == 1
+        assert em1.len() == 2
+        assert em1[0] == plain_out[1]
+        assert em1[1] == plain_out[2]
+
+        // Round 2: all 2 right -> accept 2 + emit bonus (3 tokens total) matching plain decode bit-for-bit!
+        let draft2: [u64; 2] = [plain_out[3], plain_out[4]]
+        let (em2, acc2) = verify_draft_coalesced(m, em1[1], draft2, rt, mut c_spec, mut a_spec)
+        assert acc2 == 2
+        assert em2.len() == 3
+        assert em2[0] == plain_out[3]
+        assert em2[1] == plain_out[4]
+        assert em2[2] == plain_out[5]
+    }
+}

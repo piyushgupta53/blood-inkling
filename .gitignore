@@ -1,0 +1,15 @@
+.blood/
+target/
+reports/
+models/
+.hf-venv/
+*.profraw
+*.profdata
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/inkling

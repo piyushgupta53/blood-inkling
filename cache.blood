@@ -1,0 +1,788 @@
+namespace inkling.cache
+
+/// Four short causal convolution states (`kernel_size - 1 = 3` history steps each)
+/// for a single layer visit (K, V, post-attention, post-MLP).
+pub struct VisitConvState {
+    pub k_state: Vec<f32>
+    pub v_state: Vec<f32>
+    pub attn_state: Vec<f32>
+    pub mlp_state: Vec<f32>
+}
+
+pub fn VisitConvState.new(kv_dim: u64, hidden: u64, kernel_size: u64) -> VisitConvState {
+    let hist: u64 = kernel_size - 1
+    VisitConvState {
+        k_state: Vec.filled(hist * kv_dim, 0.0f32),
+        v_state: Vec.filled(hist * kv_dim, 0.0f32),
+        attn_state: Vec.filled(hist * hidden, 0.0f32),
+        mlp_state: Vec.filled(hist * hidden, 0.0f32),
+    }
+}
+
+pub fn VisitConvState.reset(mut s: VisitConvState) {
+    for i in 0u64..s.k_state.len() { s.k_state[i] = 0.0 }
+    for i in 0u64..s.v_state.len() { s.v_state[i] = 0.0 }
+    for i in 0u64..s.attn_state.len() { s.attn_state[i] = 0.0 }
+    for i in 0u64..s.mlp_state.len() { s.mlp_state[i] = 0.0 }
+}
+
+/// Per-visit KV cache supporting:
+/// - **Sliding Window Ring Buffer** (`is_sliding == true`): bounded `ring_cap = sliding_window_size`
+///   physical slots in F32, zero reallocation, zero ring-reordering copies on decode!
+/// - **Full Attention Growable Cache** (`is_sliding == false`): exact `F32`, per-head `Q8` (4x smaller),
+///   or per-group-32 `Q4` (`TurboQuant`-inspired 6.4x smaller memory & bandwidth!).
+pub struct VisitKVCache {
+    pub is_sliding: bool
+    pub kv_quant: inkling.config.KvQuant
+    pub num_kv_heads: u64
+    pub head_dim: u64
+    pub q4_group_size: u64
+    pub ring_cap: u64
+    pub len: u64
+    pub total_seen: u64
+    pub write_pos: u64
+    // F32 storage (used when `kv_quant == F32` or `is_sliding`)
+    pub k_f32: Vec<f32>
+    pub v_f32: Vec<f32>
+    // Q8 storage (used for full-attention layers when `kv_quant == Q8`)
+    pub k_q8: Vec<i8>
+    pub v_q8: Vec<i8>
+    // Q4 packed storage (used for full-attention layers when `kv_quant == Q4`, 2 nibbles/byte, biased +8)
+    pub k_q4: Vec<u8>
+    pub v_q4: Vec<u8>
+    // Shared scale vectors (`len * num_kv_heads` for Q8, `len * num_kv_heads * (head_dim / q4_group_size)` for Q4)
+    pub k_scale: Vec<f32>
+    pub v_scale: Vec<f32>
+}
+
+pub fn VisitKVCache.new(
+    is_sliding: bool,
+    kv_quant: inkling.config.KvQuant,
+    num_kv_heads: u64,
+    head_dim: u64,
+    sliding_window: u64,
+    initial_full_cap: u64,
+) -> VisitKVCache {
+    let slot_dim: u64 = num_kv_heads * head_dim
+    let q4_gs: u64 = if head_dim >= 32 && (head_dim % 32) == 0 { 32 } else { head_dim }
+    if is_sliding {
+        VisitKVCache {
+            is_sliding: true,
+            kv_quant: inkling.config.KvQuant.F32,
+            num_kv_heads,
+            head_dim,
+            q4_group_size: q4_gs,
+            ring_cap: sliding_window,
+            len: 0,
+            total_seen: 0,
+            write_pos: 0,
+            k_f32: Vec.filled(sliding_window * slot_dim, 0.0f32),
+            v_f32: Vec.filled(sliding_window * slot_dim, 0.0f32),
+            k_q8: [],
+            v_q8: [],
+            k_q4: [],
+            v_q4: [],
+            k_scale: [],
+            v_scale: [],
+        }
+    } else {
+        match kv_quant {
+            .Q8 => VisitKVCache {
+                is_sliding: false,
+                kv_quant: inkling.config.KvQuant.Q8,
+                num_kv_heads,
+                head_dim,
+                q4_group_size: q4_gs,
+                ring_cap: 0,
+                len: 0,
+                total_seen: 0,
+                write_pos: 0,
+                k_f32: [],
+                v_f32: [],
+                k_q8: Vec.with_capacity<i8>(initial_full_cap * slot_dim),
+                v_q8: Vec.with_capacity<i8>(initial_full_cap * slot_dim),
+                k_q4: [],
+                v_q4: [],
+                k_scale: Vec.with_capacity<f32>(initial_full_cap * num_kv_heads),
+                v_scale: Vec.with_capacity<f32>(initial_full_cap * num_kv_heads),
+            },
+            .Q4 => {
+                let groups_per_tok: u64 = num_kv_heads * (head_dim / q4_gs)
+                VisitKVCache {
+                    is_sliding: false,
+                    kv_quant: inkling.config.KvQuant.Q4,
+                    num_kv_heads,
+                    head_dim,
+                    q4_group_size: q4_gs,
+                    ring_cap: 0,
+                    len: 0,
+                    total_seen: 0,
+                    write_pos: 0,
+                    k_f32: [],
+                    v_f32: [],
+                    k_q8: [],
+                    v_q8: [],
+                    k_q4: Vec.with_capacity<u8>(initial_full_cap * (slot_dim / 2)),
+                    v_q4: Vec.with_capacity<u8>(initial_full_cap * (slot_dim / 2)),
+                    k_scale: Vec.with_capacity<f32>(initial_full_cap * groups_per_tok),
+                    v_scale: Vec.with_capacity<f32>(initial_full_cap * groups_per_tok),
+                }
+            }
+            .F32 => VisitKVCache {
+                is_sliding: false,
+                kv_quant: inkling.config.KvQuant.F32,
+                num_kv_heads,
+                head_dim,
+                q4_group_size: q4_gs,
+                ring_cap: 0,
+                len: 0,
+                total_seen: 0,
+                write_pos: 0,
+                k_f32: Vec.with_capacity<f32>(initial_full_cap * slot_dim),
+                v_f32: Vec.with_capacity<f32>(initial_full_cap * slot_dim),
+                k_q8: [],
+                v_q8: [],
+                k_q4: [],
+                v_q4: [],
+                k_scale: [],
+                v_scale: [],
+            },
+        }
+    }
+}
+
+/// Appends one token's `[num_kv_heads * head_dim]` K and V vectors into this visit's KV cache.
+@overflow(wrap)
+pub fn VisitKVCache.append(mut kv: VisitKVCache, k: [f32], v: [f32]) {
+    let slot_dim: u64 = kv.num_kv_heads * kv.head_dim
+    if kv.is_sliding {
+        let base: u64 = kv.write_pos * slot_dim
+        for i in 0u64..slot_dim {
+            kv.k_f32[base + i] = k[i]
+            kv.v_f32[base + i] = v[i]
+        }
+        kv.write_pos = (kv.write_pos + 1) % kv.ring_cap
+        if kv.len < kv.ring_cap {
+            kv.len += 1
+        }
+        kv.total_seen += 1
+        return
+    }
+    match kv.kv_quant {
+        .Q8 => {
+            for h in 0u64..kv.num_kv_heads {
+                let h_off: u64 = h * kv.head_dim
+                let k_amax: f32 = 0.0
+                let v_amax: f32 = 0.0
+                for d in 0u64..kv.head_dim {
+                    let ka: f32 = std.f32.abs(k[h_off + d])
+                    let va: f32 = std.f32.abs(v[h_off + d])
+                    if ka > k_amax { k_amax = ka }
+                    if va > v_amax { v_amax = va }
+                }
+                let ks: f32 = k_amax / 127.0
+                let vs: f32 = v_amax / 127.0
+                let k_inv: f32 = if k_amax > 1.0e-30 { 127.0 / k_amax } else { 0.0 }
+                let v_inv: f32 = if v_amax > 1.0e-30 { 127.0 / v_amax } else { 0.0 }
+                kv.k_scale.push(ks)
+                kv.v_scale.push(vs)
+                for d in 0u64..kv.head_dim {
+                    let kq: i32 = std.f32.to_i32_sat(std.f32.clamp(std.f32.round(k[h_off + d] * k_inv), -127.0, 127.0))
+                    let vq: i32 = std.f32.to_i32_sat(std.f32.clamp(std.f32.round(v[h_off + d] * v_inv), -127.0, 127.0))
+                    kv.k_q8.push(kq.to_i8())
+                    kv.v_q8.push(vq.to_i8())
+                }
+            }
+        }
+        .Q4 => {
+            let gs: u64 = kv.q4_group_size
+            let ng_head: u64 = kv.head_dim / gs
+            let half_gs: u64 = gs / 2
+            for h in 0u64..kv.num_kv_heads {
+                let h_off: u64 = h * kv.head_dim
+                for g in 0u64..ng_head {
+                    let g_off: u64 = h_off + g * gs
+                    let k_amax: f32 = 0.0
+                    let v_amax: f32 = 0.0
+                    for d in 0u64..gs {
+                        let ka: f32 = std.f32.abs(k[g_off + d])
+                        let va: f32 = std.f32.abs(v[g_off + d])
+                        if ka > k_amax { k_amax = ka }
+                        if va > v_amax { v_amax = va }
+                    }
+                    let ks: f32 = k_amax / 7.0
+                    let vs: f32 = v_amax / 7.0
+                    let k_inv: f32 = if k_amax > 1.0e-30 { 7.0 / k_amax } else { 0.0 }
+                    let v_inv: f32 = if v_amax > 1.0e-30 { 7.0 / v_amax } else { 0.0 }
+                    kv.k_scale.push(ks)
+                    kv.v_scale.push(vs)
+                    for p in 0u64..half_gs {
+                        let k0: i32 = std.f32.to_i32_sat(std.f32.clamp(std.f32.round(k[g_off + 2 * p] * k_inv), -7.0, 7.0)) + 8
+                        let k1: i32 = std.f32.to_i32_sat(std.f32.clamp(std.f32.round(k[g_off + 2 * p + 1] * k_inv), -7.0, 7.0)) + 8
+                        let v0: i32 = std.f32.to_i32_sat(std.f32.clamp(std.f32.round(v[g_off + 2 * p] * v_inv), -7.0, 7.0)) + 8
+                        let v1: i32 = std.f32.to_i32_sat(std.f32.clamp(std.f32.round(v[g_off + 2 * p + 1] * v_inv), -7.0, 7.0)) + 8
+                        kv.k_q4.push((k0.to_u8() & 0x0F) | ((k1.to_u8() & 0x0F) << 4))
+                        kv.v_q4.push((v0.to_u8() & 0x0F) | ((v1.to_u8() & 0x0F) << 4))
+                    }
+                }
+            }
+        }
+        .F32 => {
+            for i in 0u64..slot_dim {
+                kv.k_f32.push(k[i])
+                kv.v_f32.push(v[i])
+            }
+        }
+    }
+    kv.len += 1
+    kv.total_seen += 1
+}
+
+/// Physical index of the oldest entry in the sliding ring buffer (0 when not wrapped).
+pub fn VisitKVCache.ring_oldest(kv: VisitKVCache) -> u64 {
+    if !kv.is_sliding || kv.len < kv.ring_cap {
+        0
+    } else {
+        kv.write_pos
+    }
+}
+
+/// Truncates a full-attention cache back to `new_len` tokens (used on DSpark rejection rollback).
+pub fn VisitKVCache.rollback_full(mut kv: VisitKVCache, new_len: u64) {
+    if kv.is_sliding || new_len >= kv.len {
+        return
+    }
+    let slot_dim: u64 = kv.num_kv_heads * kv.head_dim
+    match kv.kv_quant {
+        .Q8 => {
+            kv.k_q8.truncate(new_len * slot_dim)
+            kv.v_q8.truncate(new_len * slot_dim)
+            kv.k_scale.truncate(new_len * kv.num_kv_heads)
+            kv.v_scale.truncate(new_len * kv.num_kv_heads)
+        }
+        .Q4 => {
+            let groups_per_tok: u64 = kv.num_kv_heads * (kv.head_dim / kv.q4_group_size)
+            kv.k_q4.truncate(new_len * (slot_dim / 2))
+            kv.v_q4.truncate(new_len * (slot_dim / 2))
+            kv.k_scale.truncate(new_len * groups_per_tok)
+            kv.v_scale.truncate(new_len * groups_per_tok)
+        }
+        .F32 => {
+            kv.k_f32.truncate(new_len * slot_dim)
+            kv.v_f32.truncate(new_len * slot_dim)
+        }
+    }
+    kv.len = new_len
+    kv.total_seen = new_len
+}
+
+pub fn VisitKVCache.reset(mut kv: VisitKVCache) {
+    kv.len = 0
+    kv.total_seen = 0
+    kv.write_pos = 0
+    if !kv.is_sliding {
+        kv.k_f32.clear()
+        kv.v_f32.clear()
+        kv.k_q8.clear()
+        kv.v_q8.clear()
+        kv.k_q4.clear()
+        kv.v_q4.clear()
+        kv.k_scale.clear()
+        kv.v_scale.clear()
+    }
+}
+
+// ============================================================================
+// Bounded LRU SSD Expert Cache (`--expert-cache-mb <MB>`)
+// ============================================================================
+
+/// One pre-allocated RAM slot inside `ExpertLruCache`, holding a single `(layer_idx, expert_id)`
+/// pair's packed `w13` + `w2` weights and scales directly in reusable `std.bytes.Bytes` buffers!
+pub struct ExpertLruSlot {
+    pub valid: bool
+    pub key: u64
+    pub last_used: u64
+    pub is_mxfp8: bool
+    pub w13_w: std.bytes.Bytes
+    pub w13_s: std.bytes.Bytes
+    pub w2_w: std.bytes.Bytes
+    pub w2_s: std.bytes.Bytes
+}
+
+/// Strictly bounded RAM cache of on-disk Safetensors experts (`Flash-MoE` / `ssd-llm` style).
+/// On an 8 GB Mac (`--expert-cache-mb 2560`), keeps the shared backbone in RAM and streams
+/// NVFP4/MXFP8 experts via positional `pread` through a fixed slot pool with ZERO steady-state
+/// heap reallocation and ZERO OS swap thrashing!
+pub struct ExpertLruCache {
+    pub max_slots: u64
+    pub slots: Vec<ExpertLruSlot>
+    pub key_to_slot: Map<u64, u64>
+    pub clock: u64
+    pub hits: u64
+    pub misses: u64
+    pub bytes_read: u64
+}
+
+pub fn ExpertLruCache.disabled() -> ExpertLruCache {
+    ExpertLruCache {
+        max_slots: 0,
+        slots: [],
+        key_to_slot: Map.new(),
+        clock: 0,
+        hits: 0,
+        misses: 0,
+        bytes_read: 0,
+    }
+}
+
+pub fn ExpertLruCache.with_slots(max_slots: u64) -> ExpertLruCache {
+    let eff: u64 = if max_slots == 0 { 1 } else { max_slots }
+    ExpertLruCache {
+        max_slots: eff,
+        slots: Vec.with_capacity<ExpertLruSlot>(eff),
+        key_to_slot: Map.new(),
+        clock: 0,
+        hits: 0,
+        misses: 0,
+        bytes_read: 0,
+    }
+}
+
+/// Computes the exact bounded slot count for `budget_mb` MiB given the model's per-expert byte size.
+pub fn ExpertLruCache.for_budget_mb(cfg: inkling.config.InklingConfig, budget_mb: u64) -> ExpertLruCache {
+    if budget_mb == 0 {
+        return ExpertLruCache.disabled()
+    }
+    let h: u64 = cfg.hidden_size
+    let inter: u64 = cfg.intermediate_size
+    // Worst-case NVFP4 expert pair: `2*inter*(h/2 + h/16) + h*(inter/2 + inter/16)` (~4.5 MiB on 2 Mini).
+    // Include small headroom for MXFP8 coda slots (~8.2 MiB).
+    let nvfp4_expert_bytes: u64 = (2 * inter) * (h / 2 + h / 16) + h * (inter / 2 + inter / 16)
+    let slot_est: u64 = if nvfp4_expert_bytes > 0 { nvfp4_expert_bytes } else { 4_500_000 }
+    let budget_bytes: u64 = budget_mb * 1024 * 1024
+    let n_slots: u64 = budget_bytes / slot_est
+    let min_slots: u64 = if cfg.num_experts_per_tok > 2 { cfg.num_experts_per_tok } else { 2 }
+    let final_slots: u64 = if n_slots < min_slots { min_slots } else { n_slots }
+    ExpertLruCache.with_slots(final_slots)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn expert_cache_key(layer_idx: u64, expert_id: u64) -> u64 {
+    (layer_idx << 32) | (expert_id & 0xFFFF_FFFF)
+}
+
+/// Ensures `(layer_idx, expert_id)` is loaded in the bounded LRU pool, reading ONLY on a miss
+/// via zero-realloc positional `pread` (`read_range_into`). Returns its resident slot index.
+pub fn ExpertLruCache.ensure_expert(
+    mut lru: ExpertLruCache,
+    layer_idx: u64,
+    expert_id: u64,
+    w13: inkling.quant.ExpertWeights,
+    w2: inkling.quant.ExpertWeights,
+) -> u64 needs { std.sys.Fs } fails { inkling.safetensors.StError } {
+    let key: u64 = expert_cache_key(layer_idx, expert_id)
+    lru.clock += 1
+    if lru.key_to_slot.get_view(key) is .Some(sid) {
+        lru.slots[sid].last_used = lru.clock
+        lru.hits += 1
+        return sid
+    }
+
+    lru.misses += 1
+    let sid: u64 = if lru.slots.len() < lru.max_slots {
+        let new_id: u64 = lru.slots.len()
+        lru.slots.push(ExpertLruSlot {
+            valid: false,
+            key: 0,
+            last_used: 0,
+            is_mxfp8: false,
+            w13_w: std.bytes.Bytes.new(),
+            w13_s: std.bytes.Bytes.new(),
+            w2_w: std.bytes.Bytes.new(),
+            w2_s: std.bytes.Bytes.new(),
+        })
+        new_id
+    } else {
+        // Evict least-recently-used slot in place (ZERO heap allocation!).
+        let victim: u64 = 0
+        let oldest_t: u64 = lru.slots[0].last_used
+        for i in 1u64..lru.slots.len() {
+            if lru.slots[i].last_used < oldest_t {
+                oldest_t = lru.slots[i].last_used
+                victim = i
+            }
+        }
+        if lru.slots[victim].valid {
+            let _ = lru.key_to_slot.remove(lru.slots[victim].key)
+        }
+        victim
+    }
+
+    let is_mx: bool = false
+    match w13 {
+        .DiskStreamed {
+            is_mxfp8, shard_path_w, w_base_off, w_expert_bytes,
+            shard_path_s, s_base_off, s_expert_bytes, ..
+        } => {
+            is_mx = is_mxfp8
+            inkling.safetensors.read_range_into(
+                shard_path_w, w_base_off + expert_id * w_expert_bytes, w_expert_bytes,
+                mut lru.slots[sid].w13_w,
+            )?
+            inkling.safetensors.read_range_into(
+                shard_path_s, s_base_off + expert_id * s_expert_bytes, s_expert_bytes,
+                mut lru.slots[sid].w13_s,
+            )?
+            lru.bytes_read += w_expert_bytes + s_expert_bytes
+        }
+        _ => {}
+    }
+    match w2 {
+        .DiskStreamed {
+            shard_path_w, w_base_off, w_expert_bytes,
+            shard_path_s, s_base_off, s_expert_bytes, ..
+        } => {
+            inkling.safetensors.read_range_into(
+                shard_path_w, w_base_off + expert_id * w_expert_bytes, w_expert_bytes,
+                mut lru.slots[sid].w2_w,
+            )?
+            inkling.safetensors.read_range_into(
+                shard_path_s, s_base_off + expert_id * s_expert_bytes, s_expert_bytes,
+                mut lru.slots[sid].w2_s,
+            )?
+            lru.bytes_read += w_expert_bytes + s_expert_bytes
+        }
+        _ => {}
+    }
+
+    lru.slots[sid].valid = true
+    lru.slots[sid].key = key
+    lru.slots[sid].last_used = lru.clock
+    lru.slots[sid].is_mxfp8 = is_mx
+    lru.key_to_slot.insert(key, sid)
+    sid
+}
+
+/// Full 48-visit (or variable-loop `24 + 12*(P-1)`) cache for Inkling 2 Mini.
+pub struct ModelCache {
+    pub passes: u64
+    pub share_loop_kv: bool
+    pub seq_len: u64
+    pub kv_caches: Vec<VisitKVCache>
+    pub conv_states: Vec<VisitConvState>
+    pub expert_lru: ExpertLruCache
+}
+
+pub fn ModelCache.new(
+    cfg: inkling.config.InklingConfig,
+    passes: u64,
+    kv_quant: inkling.config.KvQuant,
+    share_loop_kv: bool,
+    initial_full_cap: u64,
+) -> ModelCache {
+    let eff_passes: u64 = if passes == 0 { cfg.num_passes } else { passes }
+    let n_visits: u64 = cfg.num_visits(eff_passes)
+    let kv_dim: u64 = cfg.num_key_value_heads * cfg.head_dim
+    let kv_caches: Vec<VisitKVCache> = Vec.with_capacity<VisitKVCache>(n_visits)
+    let conv_states: Vec<VisitConvState> = Vec.with_capacity<VisitConvState>(n_visits)
+    for slot in 0u64..n_visits {
+        let layer_idx: u64 = cfg.cache_slot_to_layer(slot)
+        let sliding: bool = cfg.is_sliding_layer(layer_idx)
+        kv_caches.push(VisitKVCache.new(
+            sliding, kv_quant, cfg.num_key_value_heads, cfg.head_dim, cfg.sliding_window_size, initial_full_cap,
+        ))
+        conv_states.push(VisitConvState.new(kv_dim, cfg.hidden_size, cfg.sconv_kernel_size))
+    }
+    ModelCache {
+        passes: eff_passes,
+        share_loop_kv,
+        seq_len: 0,
+        kv_caches,
+        conv_states,
+        expert_lru: ExpertLruCache.disabled(),
+    }
+}
+
+pub fn ModelCache.reset(mut c: ModelCache) {
+    c.seq_len = 0
+    for i in 0u64..c.kv_caches.len() {
+        c.kv_caches[i].reset()
+        c.conv_states[i].reset()
+    }
+}
+
+/// Snapshot of a sliding ring tail + conv states to support exact rollback during DSpark verification.
+pub struct SpecSnapshot {
+    pub seq_len: u64
+    pub conv_states: Vec<VisitConvState>
+    pub ring_lens: Vec<u64>
+    pub ring_totals: Vec<u64>
+    pub ring_writes: Vec<u64>
+    // Saved overwritten ring slots per visit (only needed when ring is already full!)
+    pub ring_backup_k: Vec<Vec<f32>>
+    pub ring_backup_v: Vec<Vec<f32>>
+}
+
+pub fn ModelCache.snapshot(c: ModelCache) -> SpecSnapshot {
+    c.snapshot_for_batch(1)
+}
+
+pub fn ModelCache.snapshot_for_batch(c: ModelCache, batch_len: u64) -> SpecSnapshot {
+    let n: u64 = c.kv_caches.len()
+    let convs: Vec<VisitConvState> = Vec.with_capacity<VisitConvState>(n)
+    let r_lens: Vec<u64> = Vec.with_capacity<u64>(n)
+    let r_tots: Vec<u64> = Vec.with_capacity<u64>(n)
+    let r_wr: Vec<u64> = Vec.with_capacity<u64>(n)
+    let bk_k: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n)
+    let bk_v: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n)
+    for i in 0u64..n {
+        convs.push(c.conv_states[i].clone())
+        r_lens.push(c.kv_caches[i].len)
+        r_tots.push(c.kv_caches[i].total_seen)
+        r_wr.push(c.kv_caches[i].write_pos)
+        // Only copy sliding ring contents if batch could overwrite active slots!
+        if c.kv_caches[i].is_sliding && c.kv_caches[i].len + batch_len > c.kv_caches[i].ring_cap {
+            bk_k.push(c.kv_caches[i].k_f32.clone())
+            bk_v.push(c.kv_caches[i].v_f32.clone())
+        } else {
+            bk_k.push([])
+            bk_v.push([])
+        }
+    }
+    SpecSnapshot {
+        seq_len: c.seq_len,
+        conv_states: convs,
+        ring_lens: r_lens,
+        ring_totals: r_tots,
+        ring_writes: r_wr,
+        ring_backup_k: bk_k,
+        ring_backup_v: bk_v,
+    }
+}
+
+pub fn ModelCache.restore(mut c: ModelCache, snap: SpecSnapshot) {
+    c.seq_len = snap.seq_len
+    let n: u64 = c.kv_caches.len()
+    for i in 0u64..n {
+        c.conv_states[i] = snap.conv_states[i].clone()
+        if c.kv_caches[i].is_sliding {
+            c.kv_caches[i].len = snap.ring_lens[i]
+            c.kv_caches[i].total_seen = snap.ring_totals[i]
+            c.kv_caches[i].write_pos = snap.ring_writes[i]
+            if snap.ring_backup_k[i].len() > 0 {
+                c.kv_caches[i].k_f32 = snap.ring_backup_k[i].clone()
+                c.kv_caches[i].v_f32 = snap.ring_backup_v[i].clone()
+            }
+        } else {
+            c.kv_caches[i].rollback_full(snap.seq_len)
+        }
+    }
+}
+
+/// Rolls back a batch of `total_steps` tokens to keep the first `keep_steps` tokens in O(1)
+/// without re-running any forward compute! Exact even across wrapped sliding-window rings.
+pub fn ModelCache.rollback_partial(
+    mut c: ModelCache,
+    snap: SpecSnapshot,
+    keep_steps: u64,
+    total_steps: u64,
+    kept_convs: [VisitConvState],
+) {
+    let target_seq: u64 = snap.seq_len + keep_steps
+    c.seq_len = target_seq
+    let n: u64 = c.kv_caches.len()
+    for i in 0u64..n {
+        c.conv_states[i] = kept_convs[i].clone()
+        if c.kv_caches[i].is_sliding {
+            let cap: u64 = c.kv_caches[i].ring_cap
+            let kv_dim: u64 = c.kv_caches[i].num_kv_heads * c.kv_caches[i].head_dim
+            let new_len: u64 = if snap.ring_lens[i] + keep_steps < cap { snap.ring_lens[i] + keep_steps } else { cap }
+            c.kv_caches[i].len = new_len
+            c.kv_caches[i].total_seen = snap.ring_totals[i] + keep_steps
+            c.kv_caches[i].write_pos = (snap.ring_writes[i] + keep_steps) % cap
+            if snap.ring_backup_k[i].len() > 0 {
+                for s in keep_steps..total_steps {
+                    let slot: u64 = (snap.ring_writes[i] + s) % cap
+                    let base: u64 = slot * kv_dim
+                    for d in 0u64..kv_dim {
+                        c.kv_caches[i].k_f32[base + d] = snap.ring_backup_k[i][base + d]
+                        c.kv_caches[i].v_f32[base + d] = snap.ring_backup_v[i][base + d]
+                    }
+                }
+            }
+        } else {
+            c.kv_caches[i].rollback_full(target_seq)
+        }
+    }
+}
+
+/// Pre-allocated zero-allocation scratch arena reused across every single decode token!
+/// Guarantees `@budget(max_heap_allocs: 0)` on the single-token decode hot path.
+pub struct ScratchArena {
+    pub hidden: u64
+    pub max_blocks: u64
+    pub h: Vec<f32>
+    pub block_residual: Vec<f32>
+    pub norm_partial: Vec<f32>
+    pub norm_blocks: Vec<f32>
+    pub pre_loop_h: Vec<f32>
+    pub pre_loop_norm_blocks: Vec<f32>
+    pub prev_pass_h: Vec<f32>
+    pub prev_pass_norm_blocks: Vec<f32>
+    pub all_messages: Vec<f32>
+    pub attn_mixed: Vec<f32>
+    pub q_in: Vec<f32>
+    pub k_in: Vec<f32>
+    pub v_in: Vec<f32>
+    pub q_norm: Vec<f32>
+    pub k_norm: Vec<f32>
+    pub v_norm: Vec<f32>
+    pub gate_cat: Vec<f32>
+    pub gate_z: Vec<f32>
+    pub fused_qgrs_out: Vec<f32>
+    pub q_buf: Vec<f32>
+    pub k_buf: Vec<f32>
+    pub v_buf: Vec<f32>
+    pub k_conv_out: Vec<f32>
+    pub v_conv_out: Vec<f32>
+    pub r_buf: Vec<f32>
+    pub sinks_buf: Vec<f32>
+    pub gate_buf: Vec<f32>
+    pub rel_logits: Vec<f32>
+    pub dyn_k_taps: Vec<f32>
+    pub dyn_v_taps: Vec<f32>
+    pub attn_out: Vec<f32>
+    pub o_proj_out: Vec<f32>
+    pub attn_conv_out: Vec<f32>
+    pub residual: Vec<f32>
+    pub mlp_mixed: Vec<f32>
+    pub mlp_gated: Vec<f32>
+    pub mlp_in: Vec<f32>
+    pub moe_act: Vec<f32>
+    pub moe_out: Vec<f32>
+    pub moe_exp_outs: Vec<f32>
+    pub mlp_conv_out: Vec<f32>
+    pub router_scores: Vec<f32>
+    pub router_keys: Vec<f32>
+    pub router_indices: Vec<u64>
+    pub router_weights: Vec<f32>
+    pub final_mixed: Vec<f32>
+    pub final_norm: Vec<f32>
+    pub logits: Vec<f32>
+    pub x_q32: inkling.quant.QuantActQ8
+    pub x_q16: inkling.quant.QuantActQ8
+    pub o_q32: inkling.quant.QuantActQ8
+    pub act_q16: inkling.quant.QuantActQ8
+    // 4 captured hidden states for DSpark MTP (`[visit5, visit23, visit41, visit48]`)
+    pub captured: Vec<f32>
+}
+
+pub fn ScratchArena.new(cfg: inkling.config.InklingConfig) -> ScratchArena {
+    let h: u64 = cfg.hidden_size
+    let q_dim: u64 = cfg.num_attention_heads * cfg.head_dim
+    let kv_dim: u64 = cfg.num_key_value_heads * cfg.head_dim
+    let r_dim: u64 = cfg.num_attention_heads * cfg.d_rel
+    let n_q: u64 = cfg.num_attention_heads
+    let max_rel: u64 = if cfg.rel_extent > cfg.sliding_window_size { cfg.rel_extent } else { cfg.sliding_window_size }
+    let max_blocks: u64 = (cfg.num_hidden_layers / cfg.n_layers_per_attn_res_block) + 4
+    let n_loop: u64 = cfg.num_loop_layers()
+    let fused_out_dim: u64 = q_dim + q_dim + r_dim + n_q + kv_dim + kv_dim
+    let dyn_tap_dim: u64 = cfg.num_key_value_heads * cfg.sconv_kernel_size
+
+    ScratchArena {
+        hidden: h,
+        max_blocks,
+        h: Vec.filled(h, 0.0f32),
+        block_residual: Vec.filled(h, 0.0f32),
+        norm_partial: Vec.filled(h, 0.0f32),
+        norm_blocks: Vec.filled(max_blocks * h, 0.0f32),
+        pre_loop_h: Vec.filled(h, 0.0f32),
+        pre_loop_norm_blocks: Vec.filled(max_blocks * h, 0.0f32),
+        prev_pass_h: Vec.filled(h, 0.0f32),
+        prev_pass_norm_blocks: Vec.filled(max_blocks * h, 0.0f32),
+        all_messages: Vec.filled(n_loop * 4 * h, 0.0f32),
+        attn_mixed: Vec.filled(3 * h, 0.0f32),
+        q_in: Vec.filled(h, 0.0f32),
+        k_in: Vec.filled(h, 0.0f32),
+        v_in: Vec.filled(h, 0.0f32),
+        q_norm: Vec.filled(h, 0.0f32),
+        k_norm: Vec.filled(h, 0.0f32),
+        v_norm: Vec.filled(h, 0.0f32),
+        gate_cat: Vec.filled(2 * h, 0.0f32),
+        gate_z: Vec.filled(cfg.gate_rank, 0.0f32),
+        fused_qgrs_out: Vec.filled(fused_out_dim, 0.0f32),
+        q_buf: Vec.filled(q_dim, 0.0f32),
+        k_buf: Vec.filled(kv_dim, 0.0f32),
+        v_buf: Vec.filled(kv_dim, 0.0f32),
+        k_conv_out: Vec.filled(kv_dim, 0.0f32),
+        v_conv_out: Vec.filled(kv_dim, 0.0f32),
+        r_buf: Vec.filled(r_dim, 0.0f32),
+        sinks_buf: Vec.filled(n_q, 0.0f32),
+        gate_buf: Vec.filled(q_dim, 0.0f32),
+        rel_logits: Vec.filled(n_q * max_rel, 0.0f32),
+        dyn_k_taps: Vec.filled(dyn_tap_dim, 0.0f32),
+        dyn_v_taps: Vec.filled(dyn_tap_dim, 0.0f32),
+        attn_out: Vec.filled(q_dim, 0.0f32),
+        o_proj_out: Vec.filled(h, 0.0f32),
+        attn_conv_out: Vec.filled(h, 0.0f32),
+        residual: Vec.filled(h, 0.0f32),
+        mlp_mixed: Vec.filled(h, 0.0f32),
+        mlp_gated: Vec.filled(h, 0.0f32),
+        mlp_in: Vec.filled(h, 0.0f32),
+        moe_act: Vec.filled(cfg.intermediate_size, 0.0f32),
+        moe_out: Vec.filled(h, 0.0f32),
+        moe_exp_outs: Vec.filled(cfg.num_experts_per_tok * h, 0.0f32),
+        mlp_conv_out: Vec.filled(h, 0.0f32),
+        router_scores: Vec.filled(cfg.n_routed_experts, 0.0f32),
+        router_keys: Vec.filled(cfg.n_routed_experts, 0.0f32),
+        router_indices: Vec.filled(cfg.num_experts_per_tok, 0u64),
+        router_weights: Vec.filled(cfg.num_experts_per_tok, 0.0f32),
+        final_mixed: Vec.filled(h, 0.0f32),
+        final_norm: Vec.filled(h, 0.0f32),
+        logits: Vec.filled(cfg.unpadded_vocab_size, 0.0f32),
+        x_q32: inkling.quant.QuantActQ8.with_len(h, 32),
+        x_q16: inkling.quant.QuantActQ8.with_len(h, 16),
+        o_q32: inkling.quant.QuantActQ8.with_len(q_dim, 32),
+        act_q16: inkling.quant.QuantActQ8.with_len(cfg.intermediate_size, 16),
+        captured: Vec.filled(4 * h, 0.0f32),
+    }
+}
+
+test "sliding ring buffer wraps cleanly and Q8/Q4 full caches roll back" {
+    let swa = VisitKVCache.new(true, inkling.config.KvQuant.F32, 2, 4, 3, 0)
+    let k0: [f32; 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    let k1: [f32; 8] = [9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]
+    let k2: [f32; 8] = [17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0, 24.0]
+    let k3: [f32; 8] = [25.0, 26.0, 27.0, 28.0, 29.0, 30.0, 31.0, 32.0]
+    swa.append(k0, k0)
+    swa.append(k1, k1)
+    swa.append(k2, k2)
+    assert swa.len == 3
+    assert swa.ring_oldest() == 0
+    swa.append(k3, k3)
+    assert swa.len == 3
+    assert swa.ring_oldest() == 1
+    assert swa.k_f32[0] == 25.0
+
+    let full = VisitKVCache.new(false, inkling.config.KvQuant.Q8, 2, 4, 0, 8)
+    full.append(k0, k0)
+    full.append(k1, k1)
+    full.append(k2, k2)
+    assert full.len == 3
+    full.rollback_full(1)
+    assert full.len == 1
+    assert full.k_q8.len() == 8
+    assert full.k_scale.len() == 2
+
+    let full_q4 = VisitKVCache.new(false, inkling.config.KvQuant.Q4, 2, 4, 0, 8)
+    full_q4.append(k0, k0)
+    full_q4.append(k1, k1)
+    full_q4.append(k2, k2)
+    assert full_q4.len == 3
+    assert full_q4.k_q4.len() == 12
+    full_q4.rollback_full(1)
+    assert full_q4.len == 1
+    assert full_q4.k_q4.len() == 4
+    assert full_q4.k_scale.len() == 2
+}

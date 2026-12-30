@@ -1,0 +1,445 @@
+namespace inkling.config
+
+/// Quantization mode for linear weights and experts.
+@derive(Copy, Eq, Show)
+pub enum QuantKind {
+    F32
+    BF16
+    Q8_32
+    Q4_32
+    NVFP4
+    MXFP8
+}
+
+/// Complete architectural configuration for Inkling 2 Mini (`inkling2_loop`).
+pub struct InklingConfig {
+    pub vocab_size: u64
+    pub unpadded_vocab_size: u64
+    pub hidden_size: u64
+    pub num_hidden_layers: u64
+    pub num_attention_heads: u64
+    pub num_key_value_heads: u64
+    pub head_dim: u64
+    pub d_rel: u64
+    pub rel_extent: u64
+    pub sliding_window_size: u64
+    pub log_scaling_n_floor: f32
+    pub log_scaling_alpha: f32
+    pub rms_norm_eps: f32
+    pub qk_l2_clip_threshold: f32
+    pub rel_l2_clip_threshold: f32
+    pub sconv_kernel_size: u64
+    pub n_layers_per_attn_res_block: u64
+    pub n_routed_experts: u64
+    pub num_experts_per_tok: u64
+    pub intermediate_size: u64
+    pub mlp_gate_softcap: f32
+    pub mlp_up_softcap: f32
+    pub route_scale: f32
+    pub final_logit_softcapping: f32
+    pub core_start: u64
+    pub core_end: u64
+    pub num_passes: u64
+    pub gate_rank: u64
+    pub is_varloop: bool
+    pub eos_token_id: u64
+    pub is_sliding: Vec<bool>
+}
+
+/// Configuration for the bundled 3-layer DSpark MTP speculative drafter.
+pub struct MtpConfig {
+    pub hidden_size: u64
+    pub num_hidden_layers: u64
+    pub num_attention_heads: u64
+    pub num_key_value_heads: u64
+    pub head_dim: u64
+    pub intermediate_size: u64
+    pub rms_norm_eps: f32
+    pub rope_theta: f32
+    pub sliding_window_size: u64
+    pub block_size: u64
+    pub markov_rank: u64
+    pub is_sliding: Vec<bool>
+    pub target_layer_ids: Vec<u64>
+}
+
+/// Full-attention KV cache precision mode (sliding window always stays compact exact F32).
+@derive(Copy, Eq, Show)
+pub enum KvQuant {
+    F32
+    Q8
+    Q4
+}
+
+/// Auto-detects whether to use the Apple Silicon / ARM64 NEON `sdot`/`usdot` 128-bit fast path
+/// (`Aarch64`) vs the x86-64 AVX2 `i16x16.madd` (`vpmaddwd`) fast path (`X86_64`).
+pub fn detect_default_arm_sdot() -> bool {
+    match std.os.host_arch_raw() {
+        .Some(.Aarch64) => true,
+        _ => false,
+    }
+}
+
+/// Runtime optimization knobs for the CPU inference engine.
+@derive(Copy)
+pub struct RuntimeConfig {
+    pub num_passes: u64
+    pub share_loop_kv: bool
+    pub kv_quant: KvQuant
+    pub fast_sdot: bool
+    pub use_arm_sdot: bool
+    pub dense_quant: QuantKind
+    pub lm_head_quant: QuantKind
+    pub use_fast_math: bool
+    pub use_speculative: bool
+    pub max_verify_block: u64
+    pub expert_cache_mb: u64
+    pub temperature: f32
+    pub top_k: u64
+    pub top_p: f32
+    pub seed: u64
+}
+
+pub fn RuntimeConfig.default_fast() -> RuntimeConfig {
+    RuntimeConfig {
+        num_passes: 0,
+        share_loop_kv: false,
+        kv_quant: KvQuant.Q8,
+        fast_sdot: true,
+        use_arm_sdot: detect_default_arm_sdot(),
+        dense_quant: QuantKind.Q8_32,
+        lm_head_quant: QuantKind.Q4_32,
+        use_fast_math: true,
+        use_speculative: false,
+        max_verify_block: 8,
+        expert_cache_mb: 0,
+        temperature: 0.0,
+        top_k: 40,
+        top_p: 0.95,
+        seed: 42,
+    }
+}
+
+pub fn RuntimeConfig.exact_f32() -> RuntimeConfig {
+    RuntimeConfig {
+        num_passes: 0,
+        share_loop_kv: false,
+        kv_quant: KvQuant.F32,
+        fast_sdot: false,
+        use_arm_sdot: false,
+        dense_quant: QuantKind.F32,
+        lm_head_quant: QuantKind.F32,
+        use_fast_math: false,
+        use_speculative: false,
+        max_verify_block: 1,
+        expert_cache_mb: 0,
+        temperature: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        seed: 42,
+    }
+}
+
+/// Official Inkling 2 Mini (26.4B total, 3.4B unique / 5.4B looped active) configuration.
+pub fn InklingConfig.official_2_mini() -> InklingConfig {
+    let sliding: Vec<bool> = Vec.with_capacity<bool>(24)
+    for i in 0u64..24u64 {
+        // Every 6-layer block has 5 sliding layers (0..4 mod 6) and 1 full-attention layer (5 mod 6).
+        sliding.push((i % 6) != 5)
+    }
+    InklingConfig {
+        vocab_size: 201_024,
+        unpadded_vocab_size: 200_058,
+        hidden_size: 2304,
+        num_hidden_layers: 24,
+        num_attention_heads: 24,
+        num_key_value_heads: 8,
+        head_dim: 128,
+        d_rel: 16,
+        rel_extent: 1024,
+        sliding_window_size: 1024,
+        log_scaling_n_floor: 8192.0,
+        log_scaling_alpha: 0.1,
+        rms_norm_eps: 1.0e-6,
+        qk_l2_clip_threshold: 22.627417,
+        rel_l2_clip_threshold: 8.0,
+        sconv_kernel_size: 4,
+        n_layers_per_attn_res_block: 6,
+        n_routed_experts: 128,
+        num_experts_per_tok: 8,
+        intermediate_size: 1152,
+        mlp_gate_softcap: 4.0,
+        mlp_up_softcap: 25.0,
+        route_scale: 8.0,
+        final_logit_softcapping: 30.0,
+        core_start: 6,
+        core_end: 18,
+        num_passes: 3,
+        gate_rank: 64,
+        is_varloop: false,
+        eos_token_id: 200_006,
+        is_sliding: sliding,
+    }
+}
+
+/// Compact 8-layer looped MoE configuration matching `/home/antigravity/research/tiny_ref/` for fast tests.
+pub fn InklingConfig.tiny_test() -> InklingConfig {
+    let sliding: Vec<bool> = [true, false, true, false, true, true, true, false]
+    InklingConfig {
+        vocab_size: 512,
+        unpadded_vocab_size: 500,
+        hidden_size: 128,
+        num_hidden_layers: 8,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 32,
+        d_rel: 8,
+        rel_extent: 16,
+        sliding_window_size: 8,
+        log_scaling_n_floor: 4.0,
+        log_scaling_alpha: 0.1,
+        rms_norm_eps: 1.0e-6,
+        qk_l2_clip_threshold: 22.627417,
+        rel_l2_clip_threshold: 8.0,
+        sconv_kernel_size: 4,
+        n_layers_per_attn_res_block: 2,
+        n_routed_experts: 8,
+        num_experts_per_tok: 2,
+        intermediate_size: 64,
+        mlp_gate_softcap: 4.0,
+        mlp_up_softcap: 25.0,
+        route_scale: 8.0,
+        final_logit_softcapping: 30.0,
+        core_start: 2,
+        core_end: 6,
+        num_passes: 3,
+        gate_rank: 16,
+        is_varloop: false,
+        eos_token_id: 1,
+        is_sliding: sliding,
+    }
+}
+
+pub fn MtpConfig.official_2_mini() -> MtpConfig {
+    let sliding: Vec<bool> = [true, false, true]
+    let targets: Vec<u64> = [5, 23, 41, 48]
+    MtpConfig {
+        hidden_size: 2304,
+        num_hidden_layers: 3,
+        num_attention_heads: 24,
+        num_key_value_heads: 8,
+        head_dim: 128,
+        intermediate_size: 9216,
+        rms_norm_eps: 1.0e-6,
+        rope_theta: 1_000_000.0,
+        sliding_window_size: 1024,
+        block_size: 8,
+        markov_rank: 256,
+        is_sliding: sliding,
+        target_layer_ids: targets,
+    }
+}
+
+pub fn InklingConfig.num_loop_layers(cfg: InklingConfig) -> u64 {
+    cfg.core_end - cfg.core_start
+}
+
+pub fn InklingConfig.is_loop_layer(cfg: InklingConfig, layer_idx: u64) -> bool {
+    layer_idx >= cfg.core_start && layer_idx < cfg.core_end
+}
+
+pub fn InklingConfig.is_sliding_layer(cfg: InklingConfig, layer_idx: u64) -> bool {
+    cfg.is_sliding[layer_idx]
+}
+
+pub fn InklingConfig.num_visits(cfg: InklingConfig, passes: u64) -> u64 {
+    let p: u64 = if passes == 0 { cfg.num_passes } else { passes }
+    cfg.num_hidden_layers + (p - 1) * (cfg.core_end - cfg.core_start)
+}
+
+pub fn InklingConfig.gqa_groups(cfg: InklingConfig) -> u64 {
+    cfg.num_attention_heads / cfg.num_key_value_heads
+}
+
+/// Maps a cache slot index (`0..num_visits`) back to its physical layer index (`0..num_hidden_layers`).
+pub fn InklingConfig.cache_slot_to_layer(cfg: InklingConfig, slot: u64) -> u64 {
+    if slot < cfg.num_hidden_layers {
+        slot
+    } else {
+        let n_loop: u64 = cfg.core_end - cfg.core_start
+        cfg.core_start + ((slot - cfg.num_hidden_layers) % n_loop)
+    }
+}
+
+/// Maps a logical visit in execution order (0..num_visits) to its cache slot index,
+/// matching Hugging Face `transformers` (`cache_offset = num_hidden_layers + (pass - 1)*n_loop - core_start`).
+pub fn InklingConfig.visit_to_cache_slot(cfg: InklingConfig, pass_idx: u64, layer_idx: u64, share_loop_kv: bool) -> u64 {
+    if pass_idx == 0 || share_loop_kv {
+        layer_idx
+    } else {
+        let n_loop: u64 = cfg.core_end - cfg.core_start
+        cfg.num_hidden_layers + (pass_idx - 1) * n_loop + (layer_idx - cfg.core_start)
+    }
+}
+
+/// Maps trained 3-pass DSpark target visit indices to a runtime `passes` count.
+pub fn InklingConfig.map_dspark_visit(cfg: InklingConfig, trained_visit: u64, passes: u64) -> u64 {
+    let trained: u64 = cfg.num_passes
+    let s: u64 = cfg.core_start
+    let n: u64 = cfg.core_end - cfg.core_start
+    let total_trained: u64 = cfg.num_visits(trained)
+    if trained_visit < s {
+        return trained_visit
+    }
+    if trained_visit >= total_trained {
+        return cfg.num_visits(passes)
+    }
+    if trained_visit >= s + trained * n {
+        let post_off: u64 = trained_visit - (s + trained * n)
+        return s + passes * n + post_off
+    }
+    let rel: u64 = trained_visit - s
+    let p_orig: u64 = rel / n
+    let j: u64 = rel % n
+    let p_new: u64 = if p_orig == trained - 1 {
+        passes - 1
+    } else {
+        let mid: u64 = passes / 2
+        if mid < passes - 1 { mid } else { passes - 1 }
+    }
+    s + p_new * n + j
+}
+
+pub enum ConfigError {
+    BadJson { msg: str }
+    Invalid { msg: str }
+}
+
+/// Parses either a Hugging Face `Inkling-2-Mini/config.json` (nested `text_config`)
+/// or a flat `tiny_ref/config.json`.
+pub fn parse_config_json(bytes: [u8]) -> InklingConfig fails { ConfigError } {
+    let root = std.json.Cursor.new(bytes)
+    let tc = root.opt_field("text_config") catch { _ => fail .BadJson { msg: "invalid root JSON" } }
+    let c = match tc {
+        .Some(sub) => sub,
+        .None => root,
+    }
+    let eos: u64 = root.u64_or("eos_token_id", 200_006) catch { _ => 200_006 }
+
+    let vocab_size: u64 = c.u64_or("vocab_size", 201_024) catch { _ => fail .BadJson { msg: "bad vocab_size" } }
+    let unpadded_vocab_size: u64 = c.u64_or("unpadded_vocab_size", vocab_size) catch { _ => vocab_size }
+    let hidden_size: u64 = c.u64_or("hidden_size", 2304) catch { _ => fail .BadJson { msg: "bad hidden_size" } }
+    let num_hidden_layers: u64 = c.u64_or("num_hidden_layers", 24) catch { _ => fail .BadJson { msg: "bad num_hidden_layers" } }
+    let num_attention_heads: u64 = c.u64_or("num_attention_heads", 24) catch { _ => 24 }
+    let num_key_value_heads: u64 = c.u64_or("num_key_value_heads", 8) catch { _ => 8 }
+    let head_dim: u64 = c.u64_or("head_dim", 128) catch { _ => 128 }
+    let d_rel: u64 = c.u64_or("d_rel", 16) catch { _ => 16 }
+    let rel_extent: u64 = c.u64_or("rel_extent", 1024) catch { _ => 1024 }
+    let sliding_window_size: u64 = c.u64_or("sliding_window_size", 1024) catch { _ => 1024 }
+    let log_scaling_n_floor: f32 = (c.f64_or("log_scaling_n_floor", 8192.0) catch { _ => 8192.0 }).to_f32()
+    let log_scaling_alpha: f32 = (c.f64_or("log_scaling_alpha", 0.1) catch { _ => 0.1 }).to_f32()
+    let rms_norm_eps: f32 = (c.f64_or("rms_norm_eps", 1.0e-6) catch { _ => 1.0e-6 }).to_f32()
+    let qk_l2_clip_threshold: f32 = (c.f64_or("qk_l2_clip_threshold", 22.627417) catch { _ => 22.627417 }).to_f32()
+    let rel_l2_clip_threshold: f32 = (c.f64_or("rel_l2_clip_threshold", 8.0) catch { _ => 8.0 }).to_f32()
+    let sconv_kernel_size: u64 = c.u64_or("sconv_kernel_size", 4) catch { _ => 4 }
+    let n_layers_per_attn_res_block: u64 = c.u64_or("n_layers_per_attn_res_block", 6) catch { _ => 6 }
+    let n_routed_experts: u64 = c.u64_or("n_routed_experts", 128) catch { _ => 128 }
+    let num_experts_per_tok: u64 = c.u64_or("num_experts_per_tok", 8) catch { _ => 8 }
+    let intermediate_size: u64 = c.u64_or("intermediate_size", 1152) catch { _ => 1152 }
+    let mlp_gate_softcap: f32 = (c.f64_or("mlp_gate_softcap", 4.0) catch { _ => 4.0 }).to_f32()
+    let mlp_up_softcap: f32 = (c.f64_or("mlp_up_softcap", 25.0) catch { _ => 25.0 }).to_f32()
+    let route_scale: f32 = (c.f64_or("route_scale", 8.0) catch { _ => 8.0 }).to_f32()
+    let final_logit_softcapping: f32 = (c.f64_or("final_logit_softcapping", 30.0) catch { _ => 30.0 }).to_f32()
+
+    let core_start: u64 = 6
+    let core_end: u64 = 18
+    let num_passes: u64 = 3
+    let gate_rank: u64 = 64
+    let is_varloop: bool = false
+
+    let lc_opt = c.opt_field("loop_config") catch { _ => .None }
+    if lc_opt is .Some(lc) {
+        core_start = lc.u64_or("core_start", 6) catch { _ => 6 }
+        core_end = lc.u64_or("core_end", 18) catch { _ => 18 }
+        num_passes = lc.u64_or("num_passes", 3) catch { _ => 3 }
+        gate_rank = lc.u64_or("gate_rank", 64) catch { _ => 64 }
+        is_varloop = lc.bool_or("is_varloop", false) catch { _ => false }
+    } else {
+        core_start = c.u64_or("loop_layer_index_start", 6) catch { _ => 6 }
+        core_end = c.u64_or("loop_layer_index_end", 18) catch { _ => 18 }
+        num_passes = c.u64_or("loop_num_passes", 3) catch { _ => 3 }
+        gate_rank = c.u64_or("loop_gate_rank", 64) catch { _ => 64 }
+    }
+
+    let sliding: Vec<bool> = Vec.filled(num_hidden_layers, false)
+    let local_opt = c.opt_field("local_layer_ids") catch { _ => .None }
+    if local_opt is .Some(arr) {
+        let cur = arr
+        while true {
+            let elem_opt = cur.next_elem() catch { _ => .None }
+            let .Some(el) = elem_opt else { break }
+            let idx: u64 = el.as_u64() catch { _ => fail .BadJson { msg: "bad local_layer_id" } }
+            if idx < num_hidden_layers {
+                sliding[idx] = true
+            }
+        }
+    } else {
+        for i in 0u64..num_hidden_layers {
+            sliding[i] = (i % n_layers_per_attn_res_block) != (n_layers_per_attn_res_block - 1)
+        }
+    }
+
+    InklingConfig {
+        vocab_size,
+        unpadded_vocab_size,
+        hidden_size,
+        num_hidden_layers,
+        num_attention_heads,
+        num_key_value_heads,
+        head_dim,
+        d_rel,
+        rel_extent,
+        sliding_window_size,
+        log_scaling_n_floor,
+        log_scaling_alpha,
+        rms_norm_eps,
+        qk_l2_clip_threshold,
+        rel_l2_clip_threshold,
+        sconv_kernel_size,
+        n_layers_per_attn_res_block,
+        n_routed_experts,
+        num_experts_per_tok,
+        intermediate_size,
+        mlp_gate_softcap,
+        mlp_up_softcap,
+        route_scale,
+        final_logit_softcapping,
+        core_start,
+        core_end,
+        num_passes,
+        gate_rank,
+        is_varloop,
+        eos_token_id: eos,
+        is_sliding: sliding,
+    }
+}
+
+test "official config dimensions and visit schedule" {
+    let cfg = InklingConfig.official_2_mini()
+    assert cfg.num_visits(3) == 48
+    assert cfg.num_visits(1) == 24
+    assert cfg.num_visits(2) == 36
+    assert cfg.num_visits(5) == 72
+    assert cfg.is_sliding_layer(0)
+    assert !cfg.is_sliding_layer(5)
+    assert !cfg.is_sliding_layer(11)
+    assert !cfg.is_sliding_layer(17)
+    assert !cfg.is_sliding_layer(23)
+    assert cfg.visit_to_cache_slot(0, 6, false) == 6
+    assert cfg.visit_to_cache_slot(1, 6, false) == 24
+    assert cfg.visit_to_cache_slot(2, 17, false) == 47
+    assert cfg.map_dspark_visit(5, 3) == 5
+    assert cfg.map_dspark_visit(23, 3) == 23
+    assert cfg.map_dspark_visit(41, 3) == 41
+    assert cfg.map_dspark_visit(48, 3) == 48
+}

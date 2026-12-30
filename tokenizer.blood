@@ -1,0 +1,743 @@
+namespace inkling.tokenizer
+
+/// Deterministic xorshift64* PRNG for reproducible top-k / top-p sampling.
+@derive(Copy)
+pub struct Rng {
+    pub state: u64
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    Rng { state: if seed == 0 { 0x9E3779B97F4A7C15 } else { seed } }
+}
+
+@overflow(wrap)
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    let x: u64 = r.state
+    x ^= x >> 12
+    x ^= x << 25
+    x ^= x >> 27
+    r.state = x
+    x * 0x2545F4914F6CDD1D
+}
+
+@overflow(wrap)
+pub fn Rng.next_f32(mut r: Rng) -> f32 {
+    ((r.next_u64() >> 40).to_f32()) / 16777216.0
+}
+
+/// Argmax / Temperature / Top-K / Top-P token sampler over logits `[unpadded_vocab]`.
+pub fn sample_token(logits: [f32], temperature: f32, top_k: u64, top_p: f32, mut rng: Rng) -> u64 {
+    let n: u64 = logits.len()
+    if temperature <= 1.0e-5 {
+        let best_i: u64 = 0
+        let best_v: f32 = -1.0e30
+        for i in 0u64..n {
+            if logits[i] > best_v {
+                best_v = logits[i]
+                best_i = i
+            }
+        }
+        return best_i
+    }
+
+    // Collect top-K candidates (default 64 if top_k == 0 for fast O(V) sampling on 200k vocab!)
+    let k: u64 = if top_k == 0 || top_k > 256 { 64 } else { top_k }
+    let cand_v: Vec<f32> = Vec.filled(k, -1.0e30f32)
+    let cand_i: Vec<u64> = Vec.filled(k, 0u64)
+    let inv_t: f32 = 1.0 / temperature
+    for i in 0u64..n {
+        let v: f32 = logits[i] * inv_t
+        if v > cand_v[k - 1] {
+            let p: u64 = k - 1
+            while p > 0 && v > cand_v[p - 1] {
+                cand_v[p] = cand_v[p - 1]
+                cand_i[p] = cand_i[p - 1]
+                p -= 1
+            }
+            cand_v[p] = v
+            cand_i[p] = i
+        }
+    }
+    let max_v: f32 = cand_v[0]
+    let probs: Vec<f32> = Vec.with_capacity<f32>(k)
+    let sum: f32 = 0.0
+    for j in 0u64..k {
+        let e: f32 = std.f32.exp(cand_v[j] - max_v)
+        probs.push(e)
+        sum += e
+    }
+    let inv_sum: f32 = 1.0 / sum
+    let cum: f32 = 0.0
+    let cutoff: u64 = k
+    for j in 0u64..k {
+        probs[j] = probs[j] * inv_sum
+        cum += probs[j]
+        if cum >= top_p && cutoff == k {
+            cutoff = j + 1
+        }
+    }
+    let renorm: f32 = 0.0
+    for j in 0u64..cutoff { renorm += probs[j] }
+    let target_r: f32 = rng.next_f32() * renorm
+    let acc: f32 = 0.0
+    for j in 0u64..cutoff {
+        acc += probs[j]
+        if acc >= target_r {
+            return cand_i[j]
+        }
+    }
+    cand_i[0]
+}
+
+/// Special / added token entry matched verbatim before BPE pre-tokenization.
+pub struct SpecialToken {
+    pub content: str
+    pub id: u64
+}
+
+/// Exact Hugging Face Byte-Level BPE Tokenizer (`tokenizer.json`).
+/// Supports:
+/// - `model.vocab` + `model.merges` (both legacy `"a b"` string and `tokenizers 0.20+` `["a", "b"]` array formats)
+/// - `added_tokens` (exact longest-first matching for `<|im_start|>`, `<|im_end|>`, `<think>`, etc.)
+/// - Exact GPT-2 / Hugging Face `ByteLevel` byte<->Unicode reversible table (`Ġ`, `Ċ`, etc.)
+/// - GPT-4 / `o200k` / Qwen-compatible pre-tokenization (contractions, 1..3-digit number chunks, whitespace, words)
+/// - Exact lowest-rank-pair BPE merge loop + lossless UTF-8 byte decoding!
+pub struct Tokenizer {
+    pub id_to_piece: Vec<str>
+    pub piece_to_id: Map<str, u64>
+    pub merge_ranks: Map<str, u64>
+    pub special_tokens: Vec<SpecialToken>
+    pub special_id_set: Map<u64, bool>
+    pub is_byte_level: bool
+    pub byte_to_bpe: Vec<str>
+    pub cp_to_byte: Vec<i16>
+}
+
+pub enum TokError {
+    BadJson { msg: str }
+}
+
+/// Builds the exact GPT-2 / Hugging Face `ByteLevel` reversible byte <-> Unicode tables:
+/// - Printable ASCII `33..=126` and Latin-1 `161..=172`, `174..=255` map to themselves.
+/// - The remaining 68 bytes (`0..=32`, `127..=160`, `173`) map sequentially to `U+0100..U+0143` (`256..=323`).
+priv fn build_byte_level_tables() -> (Vec<str>, Vec<i16>) {
+    let byte_to_bpe: Vec<str> = Vec.filled(256, "")
+    let cp_to_byte: Vec<i16> = Vec.filled(324, -1i16)
+    let is_direct: Vec<bool> = Vec.filled(256, false)
+    for b in 33u64..127u64 { is_direct[b] = true }
+    for b in 161u64..173u64 { is_direct[b] = true }
+    for b in 174u64..256u64 { is_direct[b] = true }
+
+    let next_cp: u32 = 256u32
+    for b in 0u64..256u64 {
+        let cp: u32 = if is_direct[b] {
+            b.to_u32()
+        } else {
+            let c: u32 = next_cp
+            next_cp += 1
+            c
+        }
+        byte_to_bpe[b] = std.text.from_scalar(cp)
+        cp_to_byte[cp.to_u64()] = b.to_i16()
+    }
+    (byte_to_bpe, cp_to_byte)
+}
+
+/// Collision-free merge pair key using ASCII Unit Separator (0x1F, never inside ByteLevel BPE pieces).
+priv fn merge_pair_key(a: str, b: str) -> str {
+    let sep: str = std.text.from_scalar(31u32)
+    let out: str = std.text.with_capacity(a.len() + b.len() + 1)
+    out.push(a)
+    out.push(sep)
+    out.push(b)
+    out
+}
+
+pub fn Tokenizer.empty() -> Tokenizer {
+    let (byte_to_bpe, cp_to_byte) = build_byte_level_tables()
+    Tokenizer {
+        id_to_piece: [],
+        piece_to_id: Map.new(),
+        merge_ranks: Map.new(),
+        special_tokens: [],
+        special_id_set: Map.new(),
+        is_byte_level: true,
+        byte_to_bpe,
+        cp_to_byte,
+    }
+}
+
+pub fn Tokenizer.from_json(bytes: [u8]) -> Tokenizer fails { TokError } {
+    let root = std.json.Cursor.new(bytes)
+    let model = root.field("model") catch { _ => fail .BadJson { msg: "missing model" } }
+    let vocab = model.field("vocab") catch { _ => fail .BadJson { msg: "missing vocab" } }
+
+    let piece_to_id: Map<str, u64> = Map.new()
+    let max_id: u64 = 0
+    let has_vocab: bool = false
+    while true {
+        let f_opt = vocab.next_field() catch { _ => .None }
+        let .Some(f) = f_opt else { break }
+        let piece: str = f.key_str() catch { _ => continue }
+        let id: u64 = f.value.as_u64() catch { _ => continue }
+        if !has_vocab || id > max_id { max_id = id }
+        has_vocab = true
+        piece_to_id.insert(move piece, id)
+    }
+
+    // Parse BPE `model.merges` (supports BOTH `"a b"` strings AND `["a", "b"]` 2-string arrays!)
+    let merge_ranks: Map<str, u64> = Map.new()
+    let merges_opt = model.opt_field("merges") catch { _ => .None }
+    if merges_opt is .Some(m_cur) {
+        let it = m_cur
+        let rank: u64 = 0
+        while true {
+            let el_opt = it.next_elem() catch { _ => .None }
+            let .Some(el) = el_opt else { break }
+            let kind = el.kind() catch { _ => std.json.Kind.Null }
+            match kind {
+                .Str => {
+                    let s: str = el.as_str() catch { _ => "" }
+                    let sp_opt: Option<u64> = try { .Some(std.text.find(s, " ")?) } catch { _ => .None }
+                    if sp_opt is .Some(sp) {
+                        if sp > 0 && sp + 1 < s.len() {
+                            let a: str = s[0..sp].clone()
+                            let b: str = s[(sp + 1)..s.len()].clone()
+                            merge_ranks.insert(merge_pair_key(a, b), rank)
+                        }
+                    }
+                    rank += 1
+                }
+                .Array => {
+                    let arr = el
+                    let a_opt = arr.next_elem() catch { _ => .None }
+                    let b_opt = arr.next_elem() catch { _ => .None }
+                    if a_opt is .Some(ac) {
+                        if b_opt is .Some(bc) {
+                            let a: str = ac.as_str() catch { _ => "" }
+                            let b: str = bc.as_str() catch { _ => "" }
+                            if a.len() > 0 && b.len() > 0 {
+                                merge_ranks.insert(merge_pair_key(a, b), rank)
+                            }
+                        }
+                    }
+                    rank += 1
+                }
+                _ => { rank += 1 }
+            }
+        }
+    }
+
+    // Parse `added_tokens` (special tokens like `<|im_start|>`, `<|im_end|>`, `<think>`, etc.)
+    let special_tokens: Vec<SpecialToken> = []
+    let special_id_set: Map<u64, bool> = Map.new()
+    let added_opt = root.opt_field("added_tokens") catch { _ => .None }
+    if added_opt is .Some(a_cur) {
+        let it = a_cur
+        while true {
+            let el_opt = it.next_elem() catch { _ => .None }
+            let .Some(el) = el_opt else { break }
+            let content: str = el.str_or("content", "") catch { _ => "" }
+            let id_opt = el.opt_u64("id") catch { _ => .None }
+            if content.len() > 0 {
+                if id_opt is .Some(id) {
+                    if !has_vocab || id > max_id { max_id = id }
+                    has_vocab = true
+                    piece_to_id.insert(content.clone(), id)
+                    special_tokens.push(SpecialToken { content, id })
+                    special_id_set.insert(id, true)
+                }
+            }
+        }
+    }
+
+    // Sort special_tokens longest-first so longer special tags win over shorter prefixes.
+    let ns: u64 = special_tokens.len()
+    for i in 1u64..ns {
+        let j: u64 = i
+        while j > 0 && special_tokens[j].content.len() > special_tokens[j - 1].content.len() {
+            let tmp = special_tokens[j].clone()
+            special_tokens[j] = special_tokens[j - 1].clone()
+            special_tokens[j - 1] = tmp
+            j -= 1
+        }
+    }
+
+    let id_to_piece: Vec<str> = if has_vocab { Vec.filled(max_id + 1, "") } else { [] }
+    piece_to_id.for_each { k, v =>
+        if v < id_to_piece.len() {
+            id_to_piece[v] = k.clone()
+        }
+    }
+
+    // Detect ByteLevel encoding automatically from decoder/pre_tokenizer metadata or presence of `Ġ` (U+0120).
+    let is_byte_level: bool = false
+    let dec_opt = root.opt_field("decoder") catch { _ => .None }
+    if dec_opt is .Some(dec) {
+        let dt: str = dec.str_or("type", "") catch { _ => "" }
+        if dt == "ByteLevel" { is_byte_level = true }
+    }
+    let pt_opt = root.opt_field("pre_tokenizer") catch { _ => .None }
+    if pt_opt is .Some(pt) {
+        let ptt: str = pt.str_or("type", "") catch { _ => "" }
+        if ptt == "ByteLevel" { is_byte_level = true }
+        if ptt == "Sequence" {
+            let pts_opt = pt.opt_field("pretokenizers") catch { _ => .None }
+            if pts_opt is .Some(pts) {
+                let pit = pts
+                while true {
+                    let sub_opt = pit.next_elem() catch { _ => .None }
+                    let .Some(sub) = sub_opt else { break }
+                    let st: str = sub.str_or("type", "") catch { _ => "" }
+                    if st == "ByteLevel" { is_byte_level = true }
+                }
+            }
+        }
+    }
+    let g_dot: str = std.text.from_scalar(0x0120u32) // 'Ġ'
+    if piece_to_id.contains(g_dot) {
+        is_byte_level = true
+    }
+
+    let (byte_to_bpe, cp_to_byte) = build_byte_level_tables()
+    Tokenizer {
+        id_to_piece,
+        piece_to_id,
+        merge_ranks,
+        special_tokens,
+        special_id_set,
+        is_byte_level,
+        byte_to_bpe,
+        cp_to_byte,
+    }
+}
+
+/// Formats a user message with Inkling 2's reasoning effort system control header.
+pub fn format_inkling2_prompt(user_msg: str, reasoning_effort: str) -> str {
+    let effort_val: str = match reasoning_effort {
+        "none" => "0.0",
+        "minimal" => "0.1",
+        "low" => "0.2",
+        "medium" => "0.7",
+        "high" => "0.9",
+        "xhigh" => "0.99",
+        "max" => "0.99",
+        _ => reasoning_effort,
+    }
+    "<|im_start|>system\nreasoning_effort: $effort_val<|im_end|>\n<|im_start|>user\n$user_msg<|im_end|>\n<|im_start|>assistant\n"
+}
+
+@inline(always)
+priv fn is_ascii_letter(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+@inline(always)
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+@inline(always)
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+@inline(always)
+priv fn is_newline(b: u8) -> bool {
+    b == 10 || b == 13
+}
+
+@inline(always)
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+/// Checks for English contractions (`'s`, `'t`, `'re`, `'ve`, `'m`, `'ll`, `'d`, case-insensitive).
+priv fn match_contraction_len(s: str, pos: u64) -> u64 {
+    let n: u64 = s.len()
+    if pos + 1 >= n || std.text.byte(s, pos) != 39 { // '\''
+        return 0
+    }
+    let c1: u8 = ascii_lower(std.text.byte(s, pos + 1))
+    if pos + 2 < n {
+        let c2: u8 = ascii_lower(std.text.byte(s, pos + 2))
+        if (c1 == 114 && c2 == 101) // re
+            || (c1 == 118 && c2 == 101) // ve
+            || (c1 == 108 && c2 == 108) // ll
+        {
+            return 3
+        }
+    }
+    if c1 == 115 || c1 == 116 || c1 == 109 || c1 == 100 { // s, t, m, d
+        return 2
+    }
+    0
+}
+
+/// Pre-tokenizes a plain text segment (no special tokens) into GPT-4 / `o200k` / Qwen-style chunks.
+priv fn pretokenize_chunks(text: str) -> Vec<str> {
+    let chunks: Vec<str> = []
+    let n: u64 = text.len()
+    let pos: u64 = 0
+    while pos < n {
+        let b0: u8 = std.text.byte(text, pos)
+
+        // 1. Contractions ('s, 't, 're, 've, 'm, 'll, 'd)
+        let clen: u64 = match_contraction_len(text, pos)
+        if clen > 0 {
+            chunks.push(text[pos..(pos + clen)].clone())
+            pos += clen
+            continue
+        }
+
+        // 2. Letters (with optional single leading non-newline space/prefix char)
+        if is_ascii_letter(b0) || b0 >= 128 {
+            let end: u64 = pos
+            while end < n {
+                let b: u8 = std.text.byte(text, end)
+                if is_ascii_letter(b) || b >= 128 {
+                    end += 1
+                } else {
+                    break
+                }
+            }
+            chunks.push(text[pos..end].clone())
+            pos = end
+            continue
+        }
+
+        // 3. Numbers grouped in 1..=3 digits (GPT-4 / o200k / Inkling rule)
+        if is_ascii_digit(b0) {
+            let end: u64 = pos
+            while end < n && end - pos < 3 && is_ascii_digit(std.text.byte(text, end)) {
+                end += 1
+            }
+            chunks.push(text[pos..end].clone())
+            pos = end
+            continue
+        }
+
+        // 4. Single space followed by letters or punctuation (attached leading space `Ġword`)
+        if b0 == 32 && pos + 1 < n {
+            let b1: u8 = std.text.byte(text, pos + 1)
+            if is_ascii_letter(b1) || b1 >= 128 {
+                let end: u64 = pos + 1
+                while end < n {
+                    let b: u8 = std.text.byte(text, end)
+                    if is_ascii_letter(b) || b >= 128 {
+                        end += 1
+                    } else {
+                        break
+                    }
+                }
+                chunks.push(text[pos..end].clone())
+                pos = end
+                continue
+            }
+            if !is_ascii_ws(b1) && !is_ascii_digit(b1) {
+                let end: u64 = pos + 1
+                while end < n {
+                    let b: u8 = std.text.byte(text, end)
+                    if !is_ascii_ws(b) && !is_ascii_letter(b) && !is_ascii_digit(b) && b < 128 {
+                        end += 1
+                    } else {
+                        break
+                    }
+                }
+                while end < n && is_newline(std.text.byte(text, end)) {
+                    end += 1
+                }
+                chunks.push(text[pos..end].clone())
+                pos = end
+                continue
+            }
+        }
+
+        // 5. Whitespace & newline runs
+        if is_ascii_ws(b0) {
+            let end: u64 = pos
+            while end < n && is_ascii_ws(std.text.byte(text, end)) && !is_newline(std.text.byte(text, end)) {
+                end += 1
+            }
+            if end < n && is_newline(std.text.byte(text, end)) {
+                while end < n && is_newline(std.text.byte(text, end)) {
+                    end += 1
+                }
+                chunks.push(text[pos..end].clone())
+                pos = end
+                continue
+            }
+            // Leave last space before a following word/punct so next iteration attaches it!
+            if end - pos > 1 && end < n && std.text.byte(text, end - 1) == 32 && !is_ascii_ws(std.text.byte(text, end)) {
+                end -= 1
+            }
+            chunks.push(text[pos..end].clone())
+            pos = end
+            continue
+        }
+
+        // 6. Punctuation / symbol run (plus any immediately trailing newlines)
+        let end: u64 = pos + 1
+        while end < n {
+            let b: u8 = std.text.byte(text, end)
+            if !is_ascii_ws(b) && !is_ascii_letter(b) && !is_ascii_digit(b) && b < 128 {
+                end += 1
+            } else {
+                break
+            }
+        }
+        while end < n && is_newline(std.text.byte(text, end)) {
+            end += 1
+        }
+        chunks.push(text[pos..end].clone())
+        pos = end
+    }
+    chunks
+}
+
+/// Runs the exact lowest-rank-pair BPE merge loop on one pre-tokenized chunk and appends token IDs to `out`.
+priv fn encode_bpe_chunk(tok: Tokenizer, chunk: str, mut out: Vec<u64>) {
+    let n: u64 = chunk.len()
+    if n == 0 { return }
+
+    // Build initial symbol sequence (ByteLevel Unicode chars if byte-level, else raw UTF-8 chars).
+    let syms: Vec<str> = Vec.with_capacity<str>(n)
+    if tok.is_byte_level {
+        for i in 0u64..n {
+            let b: u8 = std.text.byte(chunk, i)
+            syms.push(tok.byte_to_bpe[b.to_u64()].clone())
+        }
+    } else {
+        let i: u64 = 0
+        while i < n {
+            let end: u64 = i + 1
+            while end < n && !chunk.is_char_boundary(end) { end += 1 }
+            syms.push(chunk[i..end].clone())
+            i = end
+        }
+    }
+
+    // Fast path: if the entire transformed chunk is already a single vocabulary entry with no merges needed
+    if syms.len() > 1 && tok.merge_ranks.len() > 0 {
+        let inf_rank: u64 = 18_000_000_000_000_000_000u64
+        while syms.len() > 1 {
+            let best_rank: u64 = inf_rank
+            let best_a: str = ""
+            let best_b: str = ""
+            for i in 0u64..(syms.len() - 1) {
+                let k: str = merge_pair_key(syms[i], syms[i + 1])
+                if tok.merge_ranks.get_view(k) is .Some(r) {
+                    if r < best_rank {
+                        best_rank = r
+                        best_a = syms[i].clone()
+                        best_b = syms[i + 1].clone()
+                    }
+                }
+            }
+            if best_rank == inf_rank {
+                break
+            }
+            let merged: str = std.text.concat(best_a, best_b)
+            let next_syms: Vec<str> = Vec.with_capacity<str>(syms.len())
+            let i: u64 = 0
+            while i < syms.len() {
+                if i + 1 < syms.len() && syms[i] == best_a && syms[i + 1] == best_b {
+                    next_syms.push(merged.clone())
+                    i += 2
+                } else {
+                    next_syms.push(syms[i].clone())
+                    i += 1
+                }
+            }
+            syms = next_syms
+        }
+    }
+
+    // Look up final merged pieces in `piece_to_id`.
+    for i in 0u64..syms.len() {
+        if tok.piece_to_id.get_view(syms[i]) is .Some(id) {
+            out.push(id)
+        } else {
+            // Fallback for partial/minimal vocabularies: emit byte-level single-char tokens if present
+            let s: str = syms[i]
+            let p: u64 = 0
+            while p < s.len() {
+                let end: u64 = p + 1
+                while end < s.len() && !s.is_char_boundary(end) { end += 1 }
+                let ch: str = s[p..end].clone()
+                if tok.piece_to_id.get_view(ch) is .Some(cid) {
+                    out.push(cid)
+                }
+                p = end
+            }
+        }
+    }
+}
+
+/// Encodes `text` into exact BPE token IDs (matching special tokens verbatim, pre-tokenizing, and running BPE merges).
+pub fn Tokenizer.encode(tok: Tokenizer, text: str) -> Vec<u64> {
+    if tok.merge_ranks.len() == 0 && !tok.is_byte_level {
+        return tok.encode_greedy(text)
+    }
+    let out: Vec<u64> = []
+    let n: u64 = text.len()
+    let seg_start: u64 = 0
+    let pos: u64 = 0
+
+    while pos < n {
+        // Check if any special token starts at `pos` (sorted longest-first!)
+        let matched_sp: Option<u64> = .None
+        for si in 0u64..tok.special_tokens.len() {
+            let sp = tok.special_tokens[si]
+            if std.text.matches_at(text, pos, sp.content) {
+                matched_sp = .Some(si)
+                break
+            }
+        }
+        if matched_sp is .Some(si) {
+            if pos > seg_start {
+                let chunks = pretokenize_chunks(text[seg_start..pos].clone())
+                for ci in 0u64..chunks.len() {
+                    encode_bpe_chunk(tok, chunks[ci], mut out)
+                }
+            }
+            let sp = tok.special_tokens[si]
+            out.push(sp.id)
+            pos += sp.content.len()
+            seg_start = pos
+        } else {
+            pos += 1
+            while pos < n && !text.is_char_boundary(pos) { pos += 1 }
+        }
+    }
+
+    if seg_start < n {
+        let chunks = pretokenize_chunks(text[seg_start..n].clone())
+        for ci in 0u64..chunks.len() {
+            encode_bpe_chunk(tok, chunks[ci], mut out)
+        }
+    }
+    out
+}
+
+/// Legacy greedy longest-match encoder (kept as fallback when a JSON vocab has no merge table).
+pub fn Tokenizer.encode_greedy(tok: Tokenizer, text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n: u64 = text.len()
+    let pos: u64 = 0
+    while pos < n {
+        let max_len: u64 = if n - pos < 32 { n - pos } else { 32 }
+        let matched: bool = false
+        let try_len: u64 = max_len
+        while try_len > 0 {
+            let end: u64 = pos + try_len
+            if text.is_char_boundary(end) {
+                let piece: str = text[pos..end].clone()
+                if tok.piece_to_id.get_view(piece) is .Some(id_v) {
+                    out.push(id_v)
+                    pos = end
+                    matched = true
+                    break
+                }
+            }
+            try_len -= 1
+        }
+        if !matched {
+            pos += 1
+        }
+    }
+    out
+}
+
+/// Appends the decoded raw UTF-8 bytes of token `id` into `dst` (reversing GPT-2 `ByteLevel` Unicode).
+pub fn Tokenizer.decode_token_bytes_into(tok: Tokenizer, id: u64, mut dst: std.bytes.Bytes) {
+    if id >= tok.id_to_piece.len() {
+        return
+    }
+    let piece: str = tok.id_to_piece[id]
+    if !tok.is_byte_level || tok.special_id_set.contains(id) {
+        let raw: [u8] = piece
+        dst.push_bytes(raw)
+        return
+    }
+    let raw: [u8] = piece
+    let i: u64 = 0
+    while i < raw.len() {
+        let dec_opt: Option<std.text.Decoded> = try { .Some(std.bytes.decode_utf8_at(raw, i)?) } catch { _ => .None }
+        match dec_opt {
+            .Some(d) => {
+                let cp: u64 = d.c.to_u64()
+                if cp < tok.cp_to_byte.len() && tok.cp_to_byte[cp] >= 0 {
+                    dst.push_byte(tok.cp_to_byte[cp].to_u8())
+                } else {
+                    dst.push_bytes(raw[i..(i + d.len)])
+                }
+                i += d.len
+            }
+            .None => {
+                dst.push_byte(raw[i])
+                i += 1
+            }
+        }
+    }
+}
+
+/// Decodes a full token ID sequence back to exact UTF-8 text (handling multi-byte sequences split across tokens!).
+pub fn Tokenizer.decode_ids(tok: Tokenizer, ids: [u64]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(ids.len() * 4)
+    for i in 0u64..ids.len() {
+        tok.decode_token_bytes_into(ids[i], mut buf)
+    }
+    std.bytes.Bytes.into_str_lossy(move buf)
+}
+
+/// Decodes a single token ID into display text (reversing `ByteLevel` `Ġ`/`Ċ` into real spaces/newlines!).
+pub fn Tokenizer.decode_token(tok: Tokenizer, id: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(32)
+    tok.decode_token_bytes_into(id, mut buf)
+    std.bytes.Bytes.into_str_lossy(move buf)
+}
+
+test "sampler greedy and top-k/top-p work deterministically" {
+    let logits: [f32; 5] = [0.1, 2.5, -1.0, 5.0, 0.2]
+    let rng = Rng.new(123)
+    assert sample_token(logits, 0.0, 4, 0.9, mut rng) == 3
+    let s: u64 = sample_token(logits, 0.7, 3, 0.95, mut rng)
+    assert s < 5
+}
+
+test "exact Byte-Level BPE merge-rank tokenizer encodes, respects merge order, special tokens, and roundtrips" {
+    // Mini Byte-Level BPE tokenizer testing:
+    // - Both string merges (`"l o"`) and array merges (`["h", "e"]`)
+    // - Merge rank priority: `he` (rank 0) merges before `el` (rank 1)
+    // - Leading space `Ġ` (U+0120) and newline `Ċ` (U+010A)
+    // - Special token `<|im_start|>` matched verbatim before BPE
+    let g_dot: str = std.text.from_scalar(0x0120u32) // 'Ġ'
+    let c_nl: str = std.text.from_scalar(0x010Au32)  // 'Ċ'
+    let json: str = "{\"decoder\":{\"type\":\"ByteLevel\"},\"added_tokens\":[{\"id\":100,\"content\":\"<|im_start|>\",\"special\":true}],\"model\":{\"vocab\":{\"h\":0,\"e\":1,\"l\":2,\"o\":3,\"w\":4,\"r\":5,\"d\":6,\"${g_dot}\":7,\"${c_nl}\":8,\"he\":9,\"el\":10,\"ll\":11,\"lo\":12,\"hel\":13,\"hello\":14,\"${g_dot}w\":15,\"${g_dot}wo\":16,\"${g_dot}wor\":17,\"${g_dot}world\":18,\"ld\":19},\"merges\":[[\"h\",\"e\"],\"e l\",\"l o\",\"h e l\",\"he l\",\"hel lo\",\"${g_dot} w\",\"${g_dot}w o\",\"${g_dot}wo r\",\"l d\",\"${g_dot}wor ld\"]}}"
+
+    let tok = Tokenizer.from_json(json)?
+    assert tok.is_byte_level
+    assert tok.special_tokens.len() == 1
+
+    // Encode `<|im_start|>hello world\n`
+    let input: str = "<|im_start|>hello world\n"
+    let ids = tok.encode(input)
+    // Expected exact BPE merge result:
+    //   `<|im_start|>` -> 100
+    //   `hello`: `h e l l o` -> `he l l o` (rank 0) -> `he l lo` (rank 2) -> `hel lo` (rank 4) -> `hello` (rank 5) = 14
+    //   ` world`: `Ġ w o r l d` -> `Ġw o r l d` -> `Ġwo r l d` -> `Ġwor l d` -> `Ġwor ld` -> `Ġworld` = 18
+    //   `\n`: `Ċ` = 8
+    assert ids.len() == 4
+    assert ids[0] == 100
+    assert ids[1] == 14
+    assert ids[2] == 18
+    assert ids[3] == 8
+
+    // Lossless round-trip decode back to real spaces and newlines!
+    let decoded: str = tok.decode_ids(ids.view_of())
+    assert decoded == input
+    assert tok.decode_token(18) == " world"
+    assert tok.decode_token(8) == "\n"
+}
+

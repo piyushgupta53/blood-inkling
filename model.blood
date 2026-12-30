@@ -1,0 +1,3096 @@
+namespace inkling.model
+
+/// Weights for one Rank-64 Cross-Pass Message Gate (`q`, `k`, `v`, or `mlp`).
+pub struct MessageGateWeights {
+    pub down_proj: inkling.quant.DenseMatrix     // [rank, 2 * hidden]
+    pub forget_proj: inkling.quant.DenseMatrix   // [hidden, rank]
+    pub gain_proj: inkling.quant.DenseMatrix     // [hidden, rank]
+}
+
+/// Complete weights for one physical decoder layer (`0..23`) of Inkling 2 Mini.
+pub struct DecoderLayerWeights {
+    pub layer_idx: u64
+    pub is_sliding: bool
+    pub is_loop: bool
+    pub is_block_boundary: bool
+    pub rel_extent: u64
+
+    // Block Attention Residual queries (empty for layer 0 attention_input)
+    pub attn_res_query: Vec<f32>   // [] if layer 0, [H] if sliding, [3*H] if full
+    pub mlp_res_query: Vec<f32>    // [H]
+
+    // LayerNorm weights
+    pub q_input_norm: Vec<f32>     // [H] (shared input_layernorm for sliding)
+    pub k_input_norm: Vec<f32>     // [H] (empty for sliding -> reuse q_input_norm)
+    pub v_input_norm: Vec<f32>     // [H] (empty for sliding -> reuse q_input_norm)
+    pub post_attn_norm: Vec<f32>   // [H]
+
+    // Cross-pass message gates (only populated for loop layers `core_start..core_end`)
+    pub q_gate: Option<MessageGateWeights>
+    pub k_gate: Option<MessageGateWeights>
+    pub v_gate: Option<MessageGateWeights>
+    pub mlp_gate: Option<MessageGateWeights>
+
+    // Fused attention projections:
+    //   `qgrs_proj` = stacked [q_proj (q_dim); gate_proj (q_dim); r_proj (r_dim); sink_proj (n_heads)]
+    //   `k_proj`    = [kv_dim, H]
+    //   `v_proj`    = [kv_dim, H]
+    //   `o_proj`    = [H, q_dim]
+    pub qgrs_proj: inkling.quant.DenseMatrix
+    pub k_proj: inkling.quant.DenseMatrix
+    pub v_proj: inkling.quant.DenseMatrix
+    pub o_proj: inkling.quant.DenseMatrix
+
+    // L2 clip scales & relative-position bias bank
+    pub q_clip_scale: Vec<f32>     // [n_heads * head_dim]
+    pub rel_clip_scale: Vec<f32>   // [n_heads * d_rel]
+    pub rel_proj_t: Vec<f32>       // [rel_extent, d_rel] transposed for contiguous SIMD dot!
+
+    // Short causal convolutions:
+    //   Sliding K/V: `k_conv_w` [kv_dim, 4], `v_conv_w` [kv_dim, 4]
+    //   Full K/V:    `k_conv_w` [4, kv_dim] (static_w), `k_conv_dyn_proj` [n_kv * 4, H]
+    pub k_conv_w: Vec<f32>
+    pub v_conv_w: Vec<f32>
+    pub k_conv_dyn_proj: Vec<f32>  // [n_kv * 4, H] (empty if sliding)
+    pub v_conv_dyn_proj: Vec<f32>  // [n_kv * 4, H] (empty if sliding)
+    pub post_attn_conv_w: Vec<f32> // [H, 4]
+    pub post_mlp_conv_w: Vec<f32>  // [H, 4]
+
+    // Sparse MoE (128 experts, top-8, NVFP4 for layers 0-19, MXFP8 for layers 20-23)
+    pub router_weight: Vec<f32>    // [n_experts, H] FP32
+    pub router_bias: Vec<f32>      // [n_experts] FP32
+    pub experts_w13: inkling.quant.ExpertWeights
+    pub experts_w2: inkling.quant.ExpertWeights
+}
+
+/// Complete Inkling 2 Mini Looped Transformer Model (`inkling2_loop`).
+pub struct Inkling2Model {
+    pub cfg: inkling.config.InklingConfig
+    pub tables: inkling.quant.QuantTables
+    pub embed_tokens: inkling.quant.DenseMatrix // [vocab_size, H]
+    pub embed_norm: Vec<f32>                    // [H]
+    pub layers: Vec<DecoderLayerWeights>
+    pub message_queries: Vec<f32>               // [n_loop_layers * 4, H] FP32 (stacked q,k,v,mlp per loop layer)
+    pub final_res_query: Vec<f32>               // [H] FP32
+    pub final_norm: Vec<f32>                    // [H] FP32
+    pub lm_head: inkling.quant.DenseMatrix      // [unpadded_vocab_size, H]
+}
+
+/// Per-component microsecond timing breakdown from a forward pass for profiling.
+pub struct StepProfile {
+    pub attn_res_ns: u64
+    pub message_gate_ns: u64
+    pub attn_proj_ns: u64
+    pub attn_core_ns: u64
+    pub conv_ns: u64
+    pub moe_router_ns: u64
+    pub moe_experts_ns: u64
+    pub lm_head_ns: u64
+    pub total_ns: u64
+}
+
+pub fn StepProfile.zero() -> StepProfile {
+    StepProfile {
+        attn_res_ns: 0,
+        message_gate_ns: 0,
+        attn_proj_ns: 0,
+        attn_core_ns: 0,
+        conv_ns: 0,
+        moe_router_ns: 0,
+        moe_experts_ns: 0,
+        lm_head_ns: 0,
+        total_ns: 0,
+    }
+}
+
+pub fn Inkling2Model.total_weight_bytes(m: Inkling2Model) -> u64 {
+    let total: u64 = m.embed_tokens.nbytes() + m.lm_head.nbytes()
+    for i in 0u64..m.layers.len() {
+        let l = m.layers[i]
+        total += l.qgrs_proj.nbytes() + l.k_proj.nbytes() + l.v_proj.nbytes() + l.o_proj.nbytes()
+        total += l.experts_w13.nbytes() + l.experts_w2.nbytes()
+        total += (l.router_weight.len() + l.rel_proj_t.len()) * 4
+        if l.q_gate is .Some(g) { total += g.down_proj.nbytes() + g.forget_proj.nbytes() + g.gain_proj.nbytes() }
+        if l.k_gate is .Some(g) { total += g.down_proj.nbytes() + g.forget_proj.nbytes() + g.gain_proj.nbytes() }
+        if l.v_gate is .Some(g) { total += g.down_proj.nbytes() + g.forget_proj.nbytes() + g.gain_proj.nbytes() }
+        if l.mlp_gate is .Some(g) { total += g.down_proj.nbytes() + g.forget_proj.nbytes() + g.gain_proj.nbytes() }
+    }
+    total
+}
+
+pub fn Inkling2Model.has_streamed_experts(m: Inkling2Model) -> bool {
+    for i in 0u64..m.layers.len() {
+        if m.layers[i].experts_w13.is_streamed() {
+            return true
+        }
+    }
+    false
+}
+
+/// Helper: reads token embedding row `tok_id` and applies `embed_norm` (RMSNorm) into `out[0..H]`.
+@overflow(wrap)
+pub fn Inkling2Model.embed_token_into(m: Inkling2Model, tok_id: u64, mut raw_tmp: [f32], mut out: [f32]) {
+    let h: u64 = m.cfg.hidden_size
+    let row_off: u64 = tok_id * h
+    match m.embed_tokens {
+        .F32 { data, .. } => {
+            for d in 0u64..h { raw_tmp[d] = data[row_off + d] }
+        }
+        .BF16 { data, .. } => {
+            for d in 0u64..h { raw_tmp[d] = inkling.quant.bf16_to_f32(data[row_off + d]) }
+        }
+        .Q8_32 { data, scales, .. } => {
+            let ng: u64 = h / 32
+            let s_off: u64 = tok_id * ng
+            for g in 0u64..ng {
+                let sc: f32 = scales[s_off + g]
+                for j in 0u64..32u64 {
+                    raw_tmp[g * 32 + j] = data[row_off + g * 32 + j].to_f32() * sc
+                }
+            }
+        }
+        .Q4_32 { data, scales, .. } => {
+            let ng: u64 = h / 32
+            let half_h: u64 = h / 2
+            let p_off: u64 = tok_id * half_h
+            let s_off: u64 = tok_id * ng
+            for g in 0u64..ng {
+                let sc: f32 = scales[s_off + g]
+                for p in 0u64..16u64 {
+                    let b: u8 = data[p_off + g * 16 + p]
+                    let q0: i32 = (b & 0x0F).to_i32() - 8
+                    let q1: i32 = (b >> 4).to_i32() - 8
+                    raw_tmp[g * 32 + 2 * p] = q0.to_f32() * sc
+                    raw_tmp[g * 32 + 2 * p + 1] = q1.to_f32() * sc
+                }
+            }
+        }
+    }
+    inkling.kernels.rms_norm_weighted(raw_tmp, m.embed_norm.view_of(), m.cfg.rms_norm_eps, mut out)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn copy_slice_f32(src: [f32], mut dst: [f32]) {
+    let n: u64 = src.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(src, i)
+        std.simd.f32x8.store_slice(v, mut dst, i)
+        i += 8
+    }
+    while i < n {
+        dst[i] = src[i]
+        i += 1
+    }
+}
+
+/// Runs Attention + BlockAttnRes + MessageGates + ShortConvs + Router Top-K for ONE decoder layer visit
+/// (shared with ZERO heap allocations by both in-RAM and SSD-streamed decode!).
+@overflow(wrap)
+priv fn run_layer_token_pre_moe(
+    m: Inkling2Model,
+    layer: DecoderLayerWeights,
+    kv_slot: u64,
+    conv_slot: u64,
+    pos: u64,
+    n_blocks_in: u64,
+    has_messages: bool,
+    msg_base: u64,
+    rt: inkling.config.RuntimeConfig,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+) -> u64 needs { std.tasks.Tasks } {
+    let cfg = m.cfg
+    let h: u64 = cfg.hidden_size
+    let n_q: u64 = cfg.num_attention_heads
+    let n_kv: u64 = cfg.num_key_value_heads
+    let hd: u64 = cfg.head_dim
+    let q_dim: u64 = n_q * hd
+    let kv_dim: u64 = n_kv * hd
+    let r_dim: u64 = n_q * cfg.d_rel
+    let eps: f32 = cfg.rms_norm_eps
+
+    // Save layer input (`block_residual`) before attention.
+    copy_slice_f32(arena.h.view_of(), mut arena.block_residual)
+
+    // ------------------------------------------------------------------
+    // 1. Attention Input: BlockAttentionResidual -> optional MessageGates -> RMSNorm
+    // ------------------------------------------------------------------
+    let same_qkv_in: bool = layer.is_sliding && !has_messages
+
+    if layer.attn_res_query.len() == 0 {
+        // Layer 0 (sliding, no block attention residual)
+        copy_slice_f32(arena.h.view_of(), mut arena.q_in)
+    } else if layer.is_sliding {
+        inkling.kernels.fused_block_attn_res(
+            arena.norm_blocks.view_of(),
+            n_blocks_in,
+            arena.h.view_of(),
+            mut arena.norm_partial,
+            layer.attn_res_query.view_of(),
+            1,
+            h,
+            eps,
+            mut arena.attn_mixed[0..h],
+        )
+        copy_slice_f32(arena.attn_mixed[0..h], mut arena.q_in)
+        if has_messages {
+            copy_slice_f32(arena.attn_mixed[0..h], mut arena.k_in)
+            copy_slice_f32(arena.attn_mixed[0..h], mut arena.v_in)
+        }
+    } else {
+        // Full-attention layer: 3 separate attention-residual queries for Q, K, V
+        inkling.kernels.fused_block_attn_res(
+            arena.norm_blocks.view_of(),
+            n_blocks_in,
+            arena.h.view_of(),
+            mut arena.norm_partial,
+            layer.attn_res_query.view_of(),
+            3,
+            h,
+            eps,
+            mut arena.attn_mixed[0..(3 * h)],
+        )
+        copy_slice_f32(arena.attn_mixed[0..h], mut arena.q_in)
+        copy_slice_f32(arena.attn_mixed[h..(2 * h)], mut arena.k_in)
+        copy_slice_f32(arena.attn_mixed[(2 * h)..(3 * h)], mut arena.v_in)
+    }
+
+    if has_messages {
+        // Apply Rank-64 cross-pass message gates for Q, K, V into q_norm/k_norm/v_norm temporarily, then swap
+        if layer.q_gate is .Some(qg) {
+            inkling.kernels.fused_message_gate(
+                arena.q_in.view_of(),
+                arena.all_messages[msg_base..(msg_base + h)],
+                qg.down_proj, qg.forget_proj, qg.gain_proj,
+                h, cfg.gate_rank, eps, rt.use_fast_math,
+                mut arena.gate_cat, mut arena.gate_z, mut arena.q_norm,
+            )
+            copy_slice_f32(arena.q_norm.view_of(), mut arena.q_in)
+        }
+        if layer.k_gate is .Some(kg) {
+            inkling.kernels.fused_message_gate(
+                arena.k_in.view_of(),
+                arena.all_messages[(msg_base + h)..(msg_base + 2 * h)],
+                kg.down_proj, kg.forget_proj, kg.gain_proj,
+                h, cfg.gate_rank, eps, rt.use_fast_math,
+                mut arena.gate_cat, mut arena.gate_z, mut arena.k_norm,
+            )
+            copy_slice_f32(arena.k_norm.view_of(), mut arena.k_in)
+        }
+        if layer.v_gate is .Some(vg) {
+            inkling.kernels.fused_message_gate(
+                arena.v_in.view_of(),
+                arena.all_messages[(msg_base + 2 * h)..(msg_base + 3 * h)],
+                vg.down_proj, vg.forget_proj, vg.gain_proj,
+                h, cfg.gate_rank, eps, rt.use_fast_math,
+                mut arena.gate_cat, mut arena.gate_z, mut arena.v_norm,
+            )
+            copy_slice_f32(arena.v_norm.view_of(), mut arena.v_in)
+        }
+    }
+
+    // Input LayerNorms
+    inkling.kernels.rms_norm_weighted(arena.q_in.view_of(), layer.q_input_norm.view_of(), eps, mut arena.q_norm)
+    if same_qkv_in {
+        copy_slice_f32(arena.q_norm.view_of(), mut arena.k_norm)
+        copy_slice_f32(arena.q_norm.view_of(), mut arena.v_norm)
+    } else if layer.is_sliding {
+        inkling.kernels.rms_norm_weighted(arena.k_in.view_of(), layer.q_input_norm.view_of(), eps, mut arena.k_norm)
+        inkling.kernels.rms_norm_weighted(arena.v_in.view_of(), layer.q_input_norm.view_of(), eps, mut arena.v_norm)
+    } else {
+        inkling.kernels.rms_norm_weighted(arena.k_in.view_of(), layer.k_input_norm.view_of(), eps, mut arena.k_norm)
+        inkling.kernels.rms_norm_weighted(arena.v_in.view_of(), layer.v_input_norm.view_of(), eps, mut arena.v_norm)
+    }
+
+    // ------------------------------------------------------------------
+    // 2. Fused Q/Gate/R/Sink + K + V Projections
+    // ------------------------------------------------------------------
+    let need_q32: bool = match layer.qgrs_proj { .Q8_32 { .. } => true, .Q4_32 { .. } => true, _ => false }
+    let qgrs_len: u64 = q_dim + q_dim + r_dim + n_q
+    if need_q32 {
+        inkling.quant.quantize_act_q8_full(arena.q_norm.view_of(), mut arena.x_q32)
+    }
+    inkling.kernels.matvec_dense_ex(layer.qgrs_proj, arena.q_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.fused_qgrs_out[0..qgrs_len])
+
+    if same_qkv_in {
+        // Reuse x_q32 already quantized for q_norm!
+        inkling.kernels.matvec_dense_ex(layer.k_proj, arena.q_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.k_buf)
+        inkling.kernels.matvec_dense_ex(layer.v_proj, arena.q_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.v_buf)
+    } else {
+        if need_q32 { inkling.quant.quantize_act_q8_full(arena.k_norm.view_of(), mut arena.x_q32) }
+        inkling.kernels.matvec_dense_ex(layer.k_proj, arena.k_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.k_buf)
+        if need_q32 { inkling.quant.quantize_act_q8_full(arena.v_norm.view_of(), mut arena.x_q32) }
+        inkling.kernels.matvec_dense_ex(layer.v_proj, arena.v_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.v_buf)
+    }
+
+    // Slice Q, Gate, R, Sinks out of fused_qgrs_out
+    let o1: u64 = q_dim
+    let o2: u64 = o1 + q_dim
+    let o3: u64 = o2 + r_dim
+    copy_slice_f32(arena.fused_qgrs_out[0..o1], mut arena.q_buf)
+    copy_slice_f32(arena.fused_qgrs_out[o1..o2], mut arena.gate_buf)
+    copy_slice_f32(arena.fused_qgrs_out[o2..o3], mut arena.r_buf)
+    copy_slice_f32(arena.fused_qgrs_out[o3..qgrs_len], mut arena.sinks_buf)
+
+    // ------------------------------------------------------------------
+    // 3. K & V Short Causal Convolutions (static on SWA, dynamic on Full!)
+    // ------------------------------------------------------------------
+    if layer.is_sliding {
+        inkling.kernels.fused_short_conv_step(
+            arena.k_buf.view_of(),
+            layer.k_conv_w.view_of(),
+            mut cache.conv_states[conv_slot].k_state,
+            mut arena.k_conv_out,
+            kv_dim,
+            cfg.sconv_kernel_size,
+        )
+        inkling.kernels.fused_short_conv_step(
+            arena.v_buf.view_of(),
+            layer.v_conv_w.view_of(),
+            mut cache.conv_states[conv_slot].v_state,
+            mut arena.v_conv_out,
+            kv_dim,
+            cfg.sconv_kernel_size,
+        )
+    } else {
+        let n_taps: u64 = n_kv * cfg.sconv_kernel_size
+        for r in 0u64..n_taps {
+            arena.dyn_k_taps[r] = inkling.kernels.dot_f32(layer.k_conv_dyn_proj.view_of(), r * h, arena.k_norm.view_of(), 0, h)
+            arena.dyn_v_taps[r] = inkling.kernels.dot_f32(layer.v_conv_dyn_proj.view_of(), r * h, arena.v_norm.view_of(), 0, h)
+        }
+        inkling.kernels.fused_dynamic_short_conv_step(
+            arena.k_buf.view_of(),
+            layer.k_conv_w.view_of(),
+            arena.dyn_k_taps.view_of(),
+            mut cache.conv_states[conv_slot].k_state,
+            mut arena.k_conv_out,
+            n_kv,
+            hd,
+        )
+        inkling.kernels.fused_dynamic_short_conv_step(
+            arena.v_buf.view_of(),
+            layer.v_conv_w.view_of(),
+            arena.dyn_v_taps.view_of(),
+            mut cache.conv_states[conv_slot].v_state,
+            mut arena.v_conv_out,
+            n_kv,
+            hd,
+        )
+    }
+
+    // ------------------------------------------------------------------
+    // 4. L2 Clipping, Value RMSNorm, and Log Position Scaling (Full layers only)
+    // ------------------------------------------------------------------
+    let tau: f32 = if layer.is_sliding {
+        1.0
+    } else {
+        inkling.kernels.log_position_tau(pos, cfg.log_scaling_n_floor, cfg.log_scaling_alpha)
+    }
+    inkling.kernels.l2_clip_heads_inplace(mut arena.q_buf, n_q, hd, cfg.qk_l2_clip_threshold, true, layer.q_clip_scale.view_of(), tau)
+    let empty_scale: [f32; 0] = []
+    inkling.kernels.l2_clip_heads_inplace(mut arena.k_conv_out, n_kv, hd, cfg.qk_l2_clip_threshold, false, empty_scale, 1.0)
+    // Value unweighted RMSNorm per KV head
+    for kh in 0u64..n_kv {
+        let off: u64 = kh * hd
+        inkling.kernels.rms_norm_unweighted(arena.v_conv_out[off..(off + hd)], eps, mut arena.v_buf[off..(off + hd)])
+    }
+    inkling.kernels.l2_clip_heads_inplace(mut arena.r_buf, n_q, cfg.d_rel, cfg.rel_l2_clip_threshold, true, layer.rel_clip_scale.view_of(), tau)
+
+    // ------------------------------------------------------------------
+    // 5. Append K/V to Visit Cache & Compute Band Relative Bias + Online-Softmax Sink Attention
+    // ------------------------------------------------------------------
+    cache.kv_caches[kv_slot].append(arena.k_conv_out.view_of(), arena.v_buf.view_of())
+
+    let rel_ext: u64 = layer.rel_extent
+    let kv_len: u64 = cache.kv_caches[kv_slot].len
+    let max_dist: u64 = if kv_len < rel_ext { kv_len } else { rel_ext }
+    // Only compute relative bias for distances `0..max_dist` (saves work on short contexts!).
+    let d_rel: u64 = cfg.d_rel
+    for qh in 0u64..n_q {
+        let r_off: u64 = qh * d_rel
+        let rl_off: u64 = qh * rel_ext
+        for dist in 0u64..max_dist {
+            arena.rel_logits[rl_off + dist] = inkling.kernels.dot_f32(
+                arena.r_buf.view_of(), r_off,
+                layer.rel_proj_t.view_of(), dist * d_rel,
+                d_rel,
+            )
+        }
+    }
+
+    match cache.kv_caches[kv_slot].kv_quant {
+        .Q8 => {
+            inkling.kernels.fused_gqa_decode_attention_q8(
+                arena.q_buf.view_of(),
+                cache.kv_caches[kv_slot].k_q8.view_of(),
+                cache.kv_caches[kv_slot].k_scale.view_of(),
+                cache.kv_caches[kv_slot].v_q8.view_of(),
+                cache.kv_caches[kv_slot].v_scale.view_of(),
+                kv_len,
+                arena.rel_logits.view_of(),
+                rel_ext,
+                arena.sinks_buf.view_of(),
+                n_q, n_kv, hd,
+                mut arena.attn_out,
+            )
+        }
+        .Q4 => {
+            inkling.kernels.fused_gqa_decode_attention_q4(
+                arena.q_buf.view_of(),
+                cache.kv_caches[kv_slot].k_q4.view_of(),
+                cache.kv_caches[kv_slot].k_scale.view_of(),
+                cache.kv_caches[kv_slot].v_q4.view_of(),
+                cache.kv_caches[kv_slot].v_scale.view_of(),
+                kv_len,
+                cache.kv_caches[kv_slot].q4_group_size,
+                arena.rel_logits.view_of(),
+                rel_ext,
+                arena.sinks_buf.view_of(),
+                n_q, n_kv, hd,
+                mut arena.attn_out,
+            )
+        }
+        .F32 => {
+            let oldest: u64 = cache.kv_caches[kv_slot].ring_oldest()
+            inkling.kernels.fused_gqa_decode_attention_f32(
+                arena.q_buf.view_of(),
+                cache.kv_caches[kv_slot].k_f32.view_of(),
+                cache.kv_caches[kv_slot].v_f32.view_of(),
+                kv_len,
+                cache.kv_caches[kv_slot].ring_cap,
+                oldest,
+                layer.is_sliding,
+                arena.rel_logits.view_of(),
+                rel_ext,
+                arena.sinks_buf.view_of(),
+                n_q, n_kv, hd,
+                mut arena.attn_out,
+            )
+        }
+    }
+
+    // Gated output projection: `o_proj(attn_out * sigmoid(gate_buf))`
+    if rt.use_fast_math {
+        for i in 0u64..q_dim {
+            arena.attn_out[i] = arena.attn_out[i] * inkling.kernels.fast_sigmoid(arena.gate_buf[i])
+        }
+    } else {
+        for i in 0u64..q_dim {
+            arena.attn_out[i] = arena.attn_out[i] * inkling.kernels.sigmoid_f32(arena.gate_buf[i])
+        }
+    }
+    let need_o_q32: bool = match layer.o_proj { .Q8_32 { .. } => true, .Q4_32 { .. } => true, _ => false }
+    if need_o_q32 {
+        inkling.quant.quantize_act_q8_full(arena.attn_out.view_of(), mut arena.o_q32)
+    }
+    inkling.kernels.matvec_dense_ex(layer.o_proj, arena.attn_out.view_of(), arena.o_q32, rt.use_arm_sdot, mut arena.o_proj_out)
+
+    // Post-attention short causal convolution
+    inkling.kernels.fused_short_conv_step(
+        arena.o_proj_out.view_of(),
+        layer.post_attn_conv_w.view_of(),
+        mut cache.conv_states[conv_slot].attn_state,
+        mut arena.attn_conv_out,
+        h,
+        cfg.sconv_kernel_size,
+    )
+
+    // ------------------------------------------------------------------
+    // 6. Block Boundary Update & Residual
+    // ------------------------------------------------------------------
+    let n_blocks: u64 = n_blocks_in
+    if layer.is_block_boundary {
+        // Commit `block_residual` (RMS-normalized once!) into `norm_blocks[n_blocks]`, start fresh partial stream!
+        let b_off: u64 = n_blocks * h
+        inkling.kernels.rms_norm_unweighted(arena.block_residual.view_of(), eps, mut arena.norm_blocks[b_off..(b_off + h)])
+        n_blocks += 1
+        copy_slice_f32(arena.attn_conv_out.view_of(), mut arena.residual)
+    } else {
+        let i: u64 = 0
+        while i + 8 <= h {
+            let r0 = std.simd.f32x8.load_slice(arena.block_residual.view_of(), i)
+            let a0 = std.simd.f32x8.load_slice(arena.attn_conv_out.view_of(), i)
+            std.simd.f32x8.store_slice(std.simd.f32x8.add(r0, a0), mut arena.residual, i)
+            i += 8
+        }
+        while i < h {
+            arena.residual[i] = arena.block_residual[i] + arena.attn_conv_out[i]
+            i += 1
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 7. MoE Input: BlockAttnRes -> optional MLP MessageGate -> RMSNorm -> Router -> Experts
+    // ------------------------------------------------------------------
+    inkling.kernels.fused_block_attn_res(
+        arena.norm_blocks.view_of(),
+        n_blocks,
+        arena.residual.view_of(),
+        mut arena.norm_partial,
+        layer.mlp_res_query.view_of(),
+        1,
+        h,
+        eps,
+        mut arena.mlp_mixed,
+    )
+    if has_messages {
+        if layer.mlp_gate is .Some(mg) {
+            inkling.kernels.fused_message_gate(
+                arena.mlp_mixed.view_of(),
+                arena.all_messages[(msg_base + 3 * h)..(msg_base + 4 * h)],
+                mg.down_proj, mg.forget_proj, mg.gain_proj,
+                h, cfg.gate_rank, eps, rt.use_fast_math,
+                mut arena.gate_cat, mut arena.gate_z, mut arena.mlp_gated,
+            )
+            inkling.kernels.rms_norm_weighted(arena.mlp_gated.view_of(), layer.post_attn_norm.view_of(), eps, mut arena.mlp_in)
+        } else {
+            inkling.kernels.rms_norm_weighted(arena.mlp_mixed.view_of(), layer.post_attn_norm.view_of(), eps, mut arena.mlp_in)
+        }
+    } else {
+        inkling.kernels.rms_norm_weighted(arena.mlp_mixed.view_of(), layer.post_attn_norm.view_of(), eps, mut arena.mlp_in)
+    }
+
+    // Router Top-K
+    inkling.kernels.moe_route_topk(
+        arena.mlp_in.view_of(),
+        layer.router_weight.view_of(),
+        layer.router_bias.view_of(),
+        cfg.n_routed_experts,
+        h,
+        cfg.num_experts_per_tok,
+        cfg.route_scale,
+        mut arena.router_indices,
+        mut arena.router_weights,
+        mut arena.router_scores,
+        mut arena.router_keys,
+    )
+
+    // Quantize MoE input ONCE to Q8_16 if using fast NVFP4 swizzle+usdot (in-RAM OR DiskStreamed)!
+    if rt.fast_sdot && layer.experts_w13.is_nvfp4_kind() {
+        inkling.quant.quantize_act_q8_full(arena.mlp_in.view_of(), mut arena.x_q16)
+    }
+    n_blocks
+}
+
+/// Runs Post-MLP short causal convolution + residual add into `arena.h` (ZERO heap allocations!).
+@overflow(wrap)
+priv fn run_layer_token_post_moe(
+    m: Inkling2Model,
+    layer: DecoderLayerWeights,
+    conv_slot: u64,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+) {
+    let h: u64 = m.cfg.hidden_size
+    inkling.kernels.fused_short_conv_step(
+        arena.moe_out.view_of(),
+        layer.post_mlp_conv_w.view_of(),
+        mut cache.conv_states[conv_slot].mlp_state,
+        mut arena.mlp_conv_out,
+        h,
+        m.cfg.sconv_kernel_size,
+    )
+    let j: u64 = 0
+    while j + 8 <= h {
+        let r0 = std.simd.f32x8.load_slice(arena.residual.view_of(), j)
+        let m0 = std.simd.f32x8.load_slice(arena.mlp_conv_out.view_of(), j)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(r0, m0), mut arena.h, j)
+        j += 8
+    }
+    while j < h {
+        arena.h[j] = arena.residual[j] + arena.mlp_conv_out[j]
+        j += 1
+    }
+}
+
+/// Runs ONE physical decoder layer visit on a single token (in-RAM experts, ZERO heap allocations!).
+@overflow(wrap)
+priv fn run_layer_token(
+    m: Inkling2Model,
+    layer: DecoderLayerWeights,
+    kv_slot: u64,
+    conv_slot: u64,
+    pos: u64,
+    n_blocks_in: u64,
+    has_messages: bool,
+    msg_base: u64,
+    rt: inkling.config.RuntimeConfig,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+) -> u64 needs { std.tasks.Tasks } {
+    let n_blocks: u64 = run_layer_token_pre_moe(
+        m, layer, kv_slot, conv_slot, pos, n_blocks_in, has_messages, msg_base, rt, mut cache, mut arena,
+    )
+    let cfg = m.cfg
+    inkling.kernels.moe_experts_token(
+        arena.mlp_in.view_of(),
+        arena.x_q16,
+        layer.experts_w13,
+        layer.experts_w2,
+        m.tables,
+        arena.router_indices.view_of(),
+        arena.router_weights.view_of(),
+        cfg.num_experts_per_tok,
+        cfg.hidden_size,
+        cfg.intermediate_size,
+        cfg.mlp_gate_softcap,
+        cfg.mlp_up_softcap,
+        rt.fast_sdot,
+        rt.use_arm_sdot,
+        rt.use_fast_math,
+        mut arena.moe_act,
+        mut arena.act_q16,
+        mut arena.moe_exp_outs,
+        mut arena.moe_out,
+    )
+    run_layer_token_post_moe(m, layer, conv_slot, mut cache, mut arena)
+    n_blocks
+}
+
+/// Runs ONE physical decoder layer visit with bounded-LRU SSD expert streaming (`ExpertLruCache`).
+@overflow(wrap)
+priv fn run_layer_token_streaming(
+    m: Inkling2Model,
+    layer: DecoderLayerWeights,
+    kv_slot: u64,
+    conv_slot: u64,
+    pos: u64,
+    n_blocks_in: u64,
+    has_messages: bool,
+    msg_base: u64,
+    rt: inkling.config.RuntimeConfig,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+) -> u64 needs { std.tasks.Tasks, std.sys.Fs } fails { inkling.safetensors.StError } {
+    let n_blocks: u64 = run_layer_token_pre_moe(
+        m, layer, kv_slot, conv_slot, pos, n_blocks_in, has_messages, msg_base, rt, mut cache, mut arena,
+    )
+    let cfg = m.cfg
+    inkling.kernels.moe_experts_token_streamed(
+        layer.layer_idx,
+        arena.mlp_in.view_of(),
+        arena.x_q16,
+        layer.experts_w13,
+        layer.experts_w2,
+        m.tables,
+        arena.router_indices.view_of(),
+        arena.router_weights.view_of(),
+        cfg.num_experts_per_tok,
+        cfg.hidden_size,
+        cfg.intermediate_size,
+        cfg.mlp_gate_softcap,
+        cfg.mlp_up_softcap,
+        rt.fast_sdot,
+        rt.use_arm_sdot,
+        rt.use_fast_math,
+        mut arena.moe_act,
+        mut arena.act_q16,
+        mut arena.moe_exp_outs,
+        mut arena.moe_out,
+        mut cache.expert_lru,
+    )?
+    run_layer_token_post_moe(m, layer, conv_slot, mut cache, mut arena)
+    n_blocks
+}
+
+/// Complete single-token forward pass of Inkling 2 Mini (ZERO heap allocations!).
+/// Runs prelude (`0..core_start`), `passes` loops of the core (`core_start..core_end`)
+/// with batched cross-pass message attention residuals, coda (`core_end..num_layers`),
+/// final BlockAttnRes + RMSNorm, `lm_head`, and `final_logit_softcapping`.
+/// Also captures DSpark target features (`visits [5, 23, 41, 48]`) when `capture_dspark == true`.
+@overflow(wrap)
+pub fn Inkling2Model.forward_token(
+    m: Inkling2Model,
+    tok_id: u64,
+    rt: inkling.config.RuntimeConfig,
+    compute_logits: bool,
+    capture_dspark: bool,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+) needs { std.tasks.Tasks } {
+    let cfg = m.cfg
+    let h: u64 = cfg.hidden_size
+    let eps: f32 = cfg.rms_norm_eps
+    let pos: u64 = cache.seq_len
+    let passes: u64 = cache.passes
+    let start: u64 = cfg.core_start
+    let end: u64 = cfg.core_end
+    let n_loop: u64 = end - start
+
+    // Target DSpark capture visit indices mapped for current pass count
+    let cap0: u64 = cfg.map_dspark_visit(5, passes)
+    let cap1: u64 = cfg.map_dspark_visit(23, passes)
+    let cap2: u64 = cfg.map_dspark_visit(41, passes)
+
+    // 1. Token embedding + embed_norm -> arena.h
+    m.embed_token_into(tok_id, mut arena.norm_partial, mut arena.h)
+
+    let n_blocks: u64 = 0
+    let visit: u64 = 0
+
+    // 2. Prelude layers (0..core_start)
+    for l_idx in 0u64..start {
+        if capture_dspark && visit == cap0 { copy_slice_f32(arena.h.view_of(), mut arena.captured[0..h]) }
+        n_blocks = run_layer_token(
+            m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mut cache, mut arena,
+        )
+        visit += 1
+    }
+
+    // Save pre-loop hidden state and normalized blocks (every loop pass restarts from here!)
+    copy_slice_f32(arena.h.view_of(), mut arena.pre_loop_h)
+    let num_pre_blocks: u64 = n_blocks
+    if num_pre_blocks > 0 {
+        copy_slice_f32(arena.norm_blocks[0..(num_pre_blocks * h)], mut arena.pre_loop_norm_blocks[0..(num_pre_blocks * h)])
+    }
+
+    // 3. First pass over loop core (core_start..core_end, no cross-pass messages)
+    for l_idx in start..end {
+        if capture_dspark {
+            if visit == cap0 { copy_slice_f32(arena.h.view_of(), mut arena.captured[0..h]) }
+            if visit == cap1 { copy_slice_f32(arena.h.view_of(), mut arena.captured[h..(2 * h)]) }
+            if visit == cap2 { copy_slice_f32(arena.h.view_of(), mut arena.captured[(2 * h)..(3 * h)]) }
+        }
+        n_blocks = run_layer_token(
+            m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mut cache, mut arena,
+        )
+        visit += 1
+    }
+
+    // 4. Subsequent passes (pass 1..passes-1): restart from pre-loop state + batched cross-pass messages!
+    for p in 1u64..passes {
+        // Previous pass blocks = `norm_blocks[num_pre_blocks + 1 .. n_blocks]` + `prev_pass_h`
+        // (+1 skips the block committed at core_start, which is `pre_loop_h` on every pass).
+        let prev_start_b: u64 = num_pre_blocks + 1
+        let n_prev_blocks: u64 = if n_blocks > prev_start_b { n_blocks - prev_start_b } else { 0 }
+        if n_prev_blocks > 0 {
+            copy_slice_f32(
+                arena.norm_blocks[(prev_start_b * h)..(n_blocks * h)],
+                mut arena.prev_pass_norm_blocks[0..(n_prev_blocks * h)],
+            )
+        }
+        copy_slice_f32(arena.h.view_of(), mut arena.prev_pass_h)
+
+        // Compute ALL (n_loop * 4) cross-pass messages in ONE batched attention-residual call!
+        inkling.kernels.fused_block_attn_res(
+            arena.prev_pass_norm_blocks.view_of(),
+            n_prev_blocks,
+            arena.prev_pass_h.view_of(),
+            mut arena.norm_partial,
+            m.message_queries.view_of(),
+            n_loop * 4,
+            h,
+            eps,
+            mut arena.all_messages,
+        )
+
+        // Restart hidden state & blocks from pre-loop snapshot!
+        copy_slice_f32(arena.pre_loop_h.view_of(), mut arena.h)
+        n_blocks = num_pre_blocks
+        if num_pre_blocks > 0 {
+            copy_slice_f32(arena.pre_loop_norm_blocks[0..(num_pre_blocks * h)], mut arena.norm_blocks[0..(num_pre_blocks * h)])
+        }
+
+        for j in 0u64..n_loop {
+            let l_idx: u64 = start + j
+            if capture_dspark {
+                if visit == cap1 { copy_slice_f32(arena.h.view_of(), mut arena.captured[h..(2 * h)]) }
+                if visit == cap2 { copy_slice_f32(arena.h.view_of(), mut arena.captured[(2 * h)..(3 * h)]) }
+            }
+            let kv_slot: u64 = cfg.visit_to_cache_slot(p, l_idx, cache.share_loop_kv)
+            let conv_slot: u64 = cfg.visit_to_cache_slot(p, l_idx, false)
+            n_blocks = run_layer_token(
+                m, m.layers[l_idx], kv_slot, conv_slot, pos, n_blocks, true, j * 4 * h, rt, mut cache, mut arena,
+            )
+            visit += 1
+        }
+    }
+
+    // 5. Coda layers (core_end..num_hidden_layers)
+    for l_idx in end..cfg.num_hidden_layers {
+        n_blocks = run_layer_token(
+            m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mut cache, mut arena,
+        )
+        visit += 1
+    }
+
+    // 6. Final Block Attention Residual -> Final RMSNorm
+    inkling.kernels.fused_block_attn_res(
+        arena.norm_blocks.view_of(),
+        n_blocks,
+        arena.h.view_of(),
+        mut arena.norm_partial,
+        m.final_res_query.view_of(),
+        1,
+        h,
+        eps,
+        mut arena.final_mixed,
+    )
+    inkling.kernels.rms_norm_weighted(arena.final_mixed.view_of(), m.final_norm.view_of(), eps, mut arena.final_norm)
+    if capture_dspark {
+        copy_slice_f32(arena.final_norm.view_of(), mut arena.captured[(3 * h)..(4 * h)])
+    }
+
+    cache.seq_len = pos + 1
+
+    // 7. LM Head + Final Logit Softcapping (`30.0 * tanh(logits / 30.0)`)
+    if compute_logits {
+        let need_q32: bool = match m.lm_head { .Q8_32 { .. } => true, .Q4_32 { .. } => true, _ => false }
+        if need_q32 {
+            inkling.quant.quantize_act_q8_full(arena.final_norm.view_of(), mut arena.x_q32)
+        }
+        inkling.kernels.matvec_dense_ex(m.lm_head, arena.final_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.logits)
+        let cap: f32 = cfg.final_logit_softcapping
+        if cap > 0.0 {
+            let inv_cap: f32 = 1.0 / cap
+            for i in 0u64..cfg.unpadded_vocab_size {
+                let x: f32 = arena.logits[i] * inv_cap
+                arena.logits[i] = cap * (if rt.use_fast_math { inkling.kernels.fast_tanh(x) } else { std.f32.tanh(x) })
+            }
+        }
+    }
+}
+
+/// Complete single-token forward pass supporting bounded-LRU SSD expert streaming (`--expert-cache-mb`).
+/// Identical math to `forward_token`, streaming any `.DiskStreamed` layer experts through `cache.expert_lru`!
+@overflow(wrap)
+pub fn Inkling2Model.forward_token_streaming(
+    m: Inkling2Model,
+    tok_id: u64,
+    rt: inkling.config.RuntimeConfig,
+    compute_logits: bool,
+    capture_dspark: bool,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { inkling.safetensors.StError } {
+    let cfg = m.cfg
+    let h: u64 = cfg.hidden_size
+    let eps: f32 = cfg.rms_norm_eps
+    let pos: u64 = cache.seq_len
+    let passes: u64 = cache.passes
+    let start: u64 = cfg.core_start
+    let end: u64 = cfg.core_end
+    let n_loop: u64 = end - start
+
+    let cap0: u64 = cfg.map_dspark_visit(5, passes)
+    let cap1: u64 = cfg.map_dspark_visit(23, passes)
+    let cap2: u64 = cfg.map_dspark_visit(41, passes)
+
+    m.embed_token_into(tok_id, mut arena.norm_partial, mut arena.h)
+
+    let n_blocks: u64 = 0
+    let visit: u64 = 0
+
+    for l_idx in 0u64..start {
+        if capture_dspark && visit == cap0 { copy_slice_f32(arena.h.view_of(), mut arena.captured[0..h]) }
+        n_blocks = run_layer_token_streaming(
+            m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mut cache, mut arena,
+        )?
+        visit += 1
+    }
+
+    copy_slice_f32(arena.h.view_of(), mut arena.pre_loop_h)
+    let num_pre_blocks: u64 = n_blocks
+    if num_pre_blocks > 0 {
+        copy_slice_f32(arena.norm_blocks[0..(num_pre_blocks * h)], mut arena.pre_loop_norm_blocks[0..(num_pre_blocks * h)])
+    }
+
+    for l_idx in start..end {
+        if capture_dspark {
+            if visit == cap0 { copy_slice_f32(arena.h.view_of(), mut arena.captured[0..h]) }
+            if visit == cap1 { copy_slice_f32(arena.h.view_of(), mut arena.captured[h..(2 * h)]) }
+            if visit == cap2 { copy_slice_f32(arena.h.view_of(), mut arena.captured[(2 * h)..(3 * h)]) }
+        }
+        n_blocks = run_layer_token_streaming(
+            m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mut cache, mut arena,
+        )?
+        visit += 1
+    }
+
+    for p in 1u64..passes {
+        let prev_start_b: u64 = num_pre_blocks + 1
+        let n_prev_blocks: u64 = if n_blocks > prev_start_b { n_blocks - prev_start_b } else { 0 }
+        if n_prev_blocks > 0 {
+            copy_slice_f32(
+                arena.norm_blocks[(prev_start_b * h)..(n_blocks * h)],
+                mut arena.prev_pass_norm_blocks[0..(n_prev_blocks * h)],
+            )
+        }
+        copy_slice_f32(arena.h.view_of(), mut arena.prev_pass_h)
+
+        inkling.kernels.fused_block_attn_res(
+            arena.prev_pass_norm_blocks.view_of(), n_prev_blocks, arena.prev_pass_h.view_of(),
+            mut arena.norm_partial, m.message_queries.view_of(), n_loop * 4, h, eps,
+            mut arena.all_messages,
+        )
+
+        copy_slice_f32(arena.pre_loop_h.view_of(), mut arena.h)
+        n_blocks = num_pre_blocks
+        if num_pre_blocks > 0 {
+            copy_slice_f32(arena.pre_loop_norm_blocks[0..(num_pre_blocks * h)], mut arena.norm_blocks[0..(num_pre_blocks * h)])
+        }
+
+        for j in 0u64..n_loop {
+            let l_idx: u64 = start + j
+            if capture_dspark {
+                if visit == cap1 { copy_slice_f32(arena.h.view_of(), mut arena.captured[h..(2 * h)]) }
+                if visit == cap2 { copy_slice_f32(arena.h.view_of(), mut arena.captured[(2 * h)..(3 * h)]) }
+            }
+            let kv_slot: u64 = cfg.visit_to_cache_slot(p, l_idx, cache.share_loop_kv)
+            let conv_slot: u64 = cfg.visit_to_cache_slot(p, l_idx, false)
+            n_blocks = run_layer_token_streaming(
+                m, m.layers[l_idx], kv_slot, conv_slot, pos, n_blocks, true, j * 4 * h, rt, mut cache, mut arena,
+            )?
+            visit += 1
+        }
+    }
+
+    for l_idx in end..cfg.num_hidden_layers {
+        n_blocks = run_layer_token_streaming(
+            m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mut cache, mut arena,
+        )?
+        visit += 1
+    }
+
+    inkling.kernels.fused_block_attn_res(
+        arena.norm_blocks.view_of(), n_blocks, arena.h.view_of(), mut arena.norm_partial,
+        m.final_res_query.view_of(), 1, h, eps, mut arena.final_mixed,
+    )
+    inkling.kernels.rms_norm_weighted(arena.final_mixed.view_of(), m.final_norm.view_of(), eps, mut arena.final_norm)
+    if capture_dspark {
+        copy_slice_f32(arena.final_norm.view_of(), mut arena.captured[(3 * h)..(4 * h)])
+    }
+
+    cache.seq_len = pos + 1
+
+    if compute_logits {
+        let need_q32: bool = match m.lm_head { .Q8_32 { .. } => true, .Q4_32 { .. } => true, _ => false }
+        if need_q32 {
+            inkling.quant.quantize_act_q8_full(arena.final_norm.view_of(), mut arena.x_q32)
+        }
+        inkling.kernels.matvec_dense_ex(m.lm_head, arena.final_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.logits)
+        let cap: f32 = cfg.final_logit_softcapping
+        if cap > 0.0 {
+            let inv_cap: f32 = 1.0 / cap
+            for i in 0u64..cfg.unpadded_vocab_size {
+                let x: f32 = arena.logits[i] * inv_cap
+                arena.logits[i] = cap * (if rt.use_fast_math { inkling.kernels.fast_tanh(x) } else { std.f32.tanh(x) })
+            }
+        }
+    }
+}
+
+/// Profiled version of `run_layer_token` accumulating nanosecond component timings into `prof`.
+@overflow(wrap)
+priv fn run_layer_token_profiled(
+    m: Inkling2Model,
+    layer: DecoderLayerWeights,
+    kv_slot: u64,
+    conv_slot: u64,
+    pos: u64,
+    n_blocks_in: u64,
+    has_messages: bool,
+    msg_base: u64,
+    rt: inkling.config.RuntimeConfig,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+    mut prof: StepProfile,
+) -> u64 needs { std.tasks.Tasks, std.sys.Clock } {
+    let cfg = m.cfg
+    let h: u64 = cfg.hidden_size
+    let n_q: u64 = cfg.num_attention_heads
+    let n_kv: u64 = cfg.num_key_value_heads
+    let hd: u64 = cfg.head_dim
+    let q_dim: u64 = n_q * hd
+    let kv_dim: u64 = n_kv * hd
+    let r_dim: u64 = n_q * cfg.d_rel
+    let eps: f32 = cfg.rms_norm_eps
+
+    copy_slice_f32(arena.h.view_of(), mut arena.block_residual)
+    let same_qkv_in: bool = layer.is_sliding && !has_messages
+
+    let t0: u64 = std.sys.Clock.now()
+    if layer.attn_res_query.len() == 0 {
+        copy_slice_f32(arena.h.view_of(), mut arena.q_in)
+    } else if layer.is_sliding {
+        inkling.kernels.fused_block_attn_res(
+            arena.norm_blocks.view_of(), n_blocks_in, arena.h.view_of(), mut arena.norm_partial,
+            layer.attn_res_query.view_of(), 1, h, eps, mut arena.attn_mixed[0..h],
+        )
+        copy_slice_f32(arena.attn_mixed[0..h], mut arena.q_in)
+        if has_messages {
+            copy_slice_f32(arena.attn_mixed[0..h], mut arena.k_in)
+            copy_slice_f32(arena.attn_mixed[0..h], mut arena.v_in)
+        }
+    } else {
+        inkling.kernels.fused_block_attn_res(
+            arena.norm_blocks.view_of(), n_blocks_in, arena.h.view_of(), mut arena.norm_partial,
+            layer.attn_res_query.view_of(), 3, h, eps, mut arena.attn_mixed[0..(3 * h)],
+        )
+        copy_slice_f32(arena.attn_mixed[0..h], mut arena.q_in)
+        copy_slice_f32(arena.attn_mixed[h..(2 * h)], mut arena.k_in)
+        copy_slice_f32(arena.attn_mixed[(2 * h)..(3 * h)], mut arena.v_in)
+    }
+    let t1: u64 = std.sys.Clock.now()
+    prof.attn_res_ns += t1 - t0
+
+    if has_messages {
+        if layer.q_gate is .Some(qg) {
+            inkling.kernels.fused_message_gate(
+                arena.q_in.view_of(), arena.all_messages[msg_base..(msg_base + h)],
+                qg.down_proj, qg.forget_proj, qg.gain_proj,
+                h, cfg.gate_rank, eps, rt.use_fast_math,
+                mut arena.gate_cat, mut arena.gate_z, mut arena.q_norm,
+            )
+            copy_slice_f32(arena.q_norm.view_of(), mut arena.q_in)
+        }
+        if layer.k_gate is .Some(kg) {
+            inkling.kernels.fused_message_gate(
+                arena.k_in.view_of(), arena.all_messages[(msg_base + h)..(msg_base + 2 * h)],
+                kg.down_proj, kg.forget_proj, kg.gain_proj,
+                h, cfg.gate_rank, eps, rt.use_fast_math,
+                mut arena.gate_cat, mut arena.gate_z, mut arena.k_norm,
+            )
+            copy_slice_f32(arena.k_norm.view_of(), mut arena.k_in)
+        }
+        if layer.v_gate is .Some(vg) {
+            inkling.kernels.fused_message_gate(
+                arena.v_in.view_of(), arena.all_messages[(msg_base + 2 * h)..(msg_base + 3 * h)],
+                vg.down_proj, vg.forget_proj, vg.gain_proj,
+                h, cfg.gate_rank, eps, rt.use_fast_math,
+                mut arena.gate_cat, mut arena.gate_z, mut arena.v_norm,
+            )
+            copy_slice_f32(arena.v_norm.view_of(), mut arena.v_in)
+        }
+    }
+    let t2: u64 = std.sys.Clock.now()
+    prof.message_gate_ns += t2 - t1
+
+    inkling.kernels.rms_norm_weighted(arena.q_in.view_of(), layer.q_input_norm.view_of(), eps, mut arena.q_norm)
+    if same_qkv_in {
+        copy_slice_f32(arena.q_norm.view_of(), mut arena.k_norm)
+        copy_slice_f32(arena.q_norm.view_of(), mut arena.v_norm)
+    } else if layer.is_sliding {
+        inkling.kernels.rms_norm_weighted(arena.k_in.view_of(), layer.q_input_norm.view_of(), eps, mut arena.k_norm)
+        inkling.kernels.rms_norm_weighted(arena.v_in.view_of(), layer.q_input_norm.view_of(), eps, mut arena.v_norm)
+    } else {
+        inkling.kernels.rms_norm_weighted(arena.k_in.view_of(), layer.k_input_norm.view_of(), eps, mut arena.k_norm)
+        inkling.kernels.rms_norm_weighted(arena.v_in.view_of(), layer.v_input_norm.view_of(), eps, mut arena.v_norm)
+    }
+
+    let need_q32: bool = match layer.qgrs_proj { .Q8_32 { .. } => true, .Q4_32 { .. } => true, _ => false }
+    let qgrs_len: u64 = q_dim + q_dim + r_dim + n_q
+    if need_q32 { inkling.quant.quantize_act_q8_full(arena.q_norm.view_of(), mut arena.x_q32) }
+    inkling.kernels.matvec_dense_ex(layer.qgrs_proj, arena.q_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.fused_qgrs_out[0..qgrs_len])
+    if same_qkv_in {
+        inkling.kernels.matvec_dense_ex(layer.k_proj, arena.q_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.k_buf)
+        inkling.kernels.matvec_dense_ex(layer.v_proj, arena.q_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.v_buf)
+    } else {
+        if need_q32 { inkling.quant.quantize_act_q8_full(arena.k_norm.view_of(), mut arena.x_q32) }
+        inkling.kernels.matvec_dense_ex(layer.k_proj, arena.k_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.k_buf)
+        if need_q32 { inkling.quant.quantize_act_q8_full(arena.v_norm.view_of(), mut arena.x_q32) }
+        inkling.kernels.matvec_dense_ex(layer.v_proj, arena.v_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.v_buf)
+    }
+    let o1: u64 = q_dim
+    let o2: u64 = o1 + q_dim
+    let o3: u64 = o2 + r_dim
+    copy_slice_f32(arena.fused_qgrs_out[0..o1], mut arena.q_buf)
+    copy_slice_f32(arena.fused_qgrs_out[o1..o2], mut arena.gate_buf)
+    copy_slice_f32(arena.fused_qgrs_out[o2..o3], mut arena.r_buf)
+    copy_slice_f32(arena.fused_qgrs_out[o3..qgrs_len], mut arena.sinks_buf)
+    let t3: u64 = std.sys.Clock.now()
+    prof.attn_proj_ns += t3 - t2
+
+    if layer.is_sliding {
+        inkling.kernels.fused_short_conv_step(arena.k_buf.view_of(), layer.k_conv_w.view_of(), mut cache.conv_states[conv_slot].k_state, mut arena.k_conv_out, kv_dim, cfg.sconv_kernel_size)
+        inkling.kernels.fused_short_conv_step(arena.v_buf.view_of(), layer.v_conv_w.view_of(), mut cache.conv_states[conv_slot].v_state, mut arena.v_conv_out, kv_dim, cfg.sconv_kernel_size)
+    } else {
+        let n_taps: u64 = n_kv * cfg.sconv_kernel_size
+        for r in 0u64..n_taps {
+            arena.dyn_k_taps[r] = inkling.kernels.dot_f32(layer.k_conv_dyn_proj.view_of(), r * h, arena.k_norm.view_of(), 0, h)
+            arena.dyn_v_taps[r] = inkling.kernels.dot_f32(layer.v_conv_dyn_proj.view_of(), r * h, arena.v_norm.view_of(), 0, h)
+        }
+        inkling.kernels.fused_dynamic_short_conv_step(arena.k_buf.view_of(), layer.k_conv_w.view_of(), arena.dyn_k_taps.view_of(), mut cache.conv_states[conv_slot].k_state, mut arena.k_conv_out, n_kv, hd)
+        inkling.kernels.fused_dynamic_short_conv_step(arena.v_buf.view_of(), layer.v_conv_w.view_of(), arena.dyn_v_taps.view_of(), mut cache.conv_states[conv_slot].v_state, mut arena.v_conv_out, n_kv, hd)
+    }
+    let t4: u64 = std.sys.Clock.now()
+    prof.conv_ns += t4 - t3
+
+    let tau: f32 = if layer.is_sliding { 1.0 } else { inkling.kernels.log_position_tau(pos, cfg.log_scaling_n_floor, cfg.log_scaling_alpha) }
+    inkling.kernels.l2_clip_heads_inplace(mut arena.q_buf, n_q, hd, cfg.qk_l2_clip_threshold, true, layer.q_clip_scale.view_of(), tau)
+    let empty_scale: [f32; 0] = []
+    inkling.kernels.l2_clip_heads_inplace(mut arena.k_conv_out, n_kv, hd, cfg.qk_l2_clip_threshold, false, empty_scale, 1.0)
+    for kh in 0u64..n_kv {
+        let off: u64 = kh * hd
+        inkling.kernels.rms_norm_unweighted(arena.v_conv_out[off..(off + hd)], eps, mut arena.v_buf[off..(off + hd)])
+    }
+    inkling.kernels.l2_clip_heads_inplace(mut arena.r_buf, n_q, cfg.d_rel, cfg.rel_l2_clip_threshold, true, layer.rel_clip_scale.view_of(), tau)
+
+    cache.kv_caches[kv_slot].append(arena.k_conv_out.view_of(), arena.v_buf.view_of())
+    let rel_ext: u64 = layer.rel_extent
+    let kv_len: u64 = cache.kv_caches[kv_slot].len
+    let max_dist: u64 = if kv_len < rel_ext { kv_len } else { rel_ext }
+    let d_rel: u64 = cfg.d_rel
+    for qh in 0u64..n_q {
+        let r_off: u64 = qh * d_rel
+        let rl_off: u64 = qh * rel_ext
+        for dist in 0u64..max_dist {
+            arena.rel_logits[rl_off + dist] = inkling.kernels.dot_f32(arena.r_buf.view_of(), r_off, layer.rel_proj_t.view_of(), dist * d_rel, d_rel)
+        }
+    }
+    match cache.kv_caches[kv_slot].kv_quant {
+        .Q8 => {
+            inkling.kernels.fused_gqa_decode_attention_q8(
+                arena.q_buf.view_of(), cache.kv_caches[kv_slot].k_q8.view_of(), cache.kv_caches[kv_slot].k_scale.view_of(),
+                cache.kv_caches[kv_slot].v_q8.view_of(), cache.kv_caches[kv_slot].v_scale.view_of(),
+                kv_len, arena.rel_logits.view_of(), rel_ext, arena.sinks_buf.view_of(), n_q, n_kv, hd, mut arena.attn_out,
+            )
+        }
+        .Q4 => {
+            inkling.kernels.fused_gqa_decode_attention_q4(
+                arena.q_buf.view_of(), cache.kv_caches[kv_slot].k_q4.view_of(), cache.kv_caches[kv_slot].k_scale.view_of(),
+                cache.kv_caches[kv_slot].v_q4.view_of(), cache.kv_caches[kv_slot].v_scale.view_of(),
+                kv_len, cache.kv_caches[kv_slot].q4_group_size,
+                arena.rel_logits.view_of(), rel_ext, arena.sinks_buf.view_of(), n_q, n_kv, hd, mut arena.attn_out,
+            )
+        }
+        .F32 => {
+            let oldest: u64 = cache.kv_caches[kv_slot].ring_oldest()
+            inkling.kernels.fused_gqa_decode_attention_f32(
+                arena.q_buf.view_of(), cache.kv_caches[kv_slot].k_f32.view_of(), cache.kv_caches[kv_slot].v_f32.view_of(),
+                kv_len, cache.kv_caches[kv_slot].ring_cap, oldest, layer.is_sliding,
+                arena.rel_logits.view_of(), rel_ext, arena.sinks_buf.view_of(), n_q, n_kv, hd, mut arena.attn_out,
+            )
+        }
+    }
+    if rt.use_fast_math {
+        for i in 0u64..q_dim { arena.attn_out[i] = arena.attn_out[i] * inkling.kernels.fast_sigmoid(arena.gate_buf[i]) }
+    } else {
+        for i in 0u64..q_dim { arena.attn_out[i] = arena.attn_out[i] * inkling.kernels.sigmoid_f32(arena.gate_buf[i]) }
+    }
+    let t5: u64 = std.sys.Clock.now()
+    prof.attn_core_ns += t5 - t4
+
+    let need_o_q32: bool = match layer.o_proj { .Q8_32 { .. } => true, .Q4_32 { .. } => true, _ => false }
+    if need_o_q32 { inkling.quant.quantize_act_q8_full(arena.attn_out.view_of(), mut arena.o_q32) }
+    inkling.kernels.matvec_dense_ex(layer.o_proj, arena.attn_out.view_of(), arena.o_q32, rt.use_arm_sdot, mut arena.o_proj_out)
+    let t6: u64 = std.sys.Clock.now()
+    prof.attn_proj_ns += t6 - t5
+
+    inkling.kernels.fused_short_conv_step(arena.o_proj_out.view_of(), layer.post_attn_conv_w.view_of(), mut cache.conv_states[conv_slot].attn_state, mut arena.attn_conv_out, h, cfg.sconv_kernel_size)
+    let t7: u64 = std.sys.Clock.now()
+    prof.conv_ns += t7 - t6
+
+    let n_blocks: u64 = n_blocks_in
+    if layer.is_block_boundary {
+        let b_off: u64 = n_blocks * h
+        inkling.kernels.rms_norm_unweighted(arena.block_residual.view_of(), eps, mut arena.norm_blocks[b_off..(b_off + h)])
+        n_blocks += 1
+        copy_slice_f32(arena.attn_conv_out.view_of(), mut arena.residual)
+    } else {
+        for i in 0u64..h { arena.residual[i] = arena.block_residual[i] + arena.attn_conv_out[i] }
+    }
+
+    inkling.kernels.fused_block_attn_res(arena.norm_blocks.view_of(), n_blocks, arena.residual.view_of(), mut arena.norm_partial, layer.mlp_res_query.view_of(), 1, h, eps, mut arena.mlp_mixed)
+    let t8: u64 = std.sys.Clock.now()
+    prof.attn_res_ns += t8 - t7
+
+    if has_messages {
+        if layer.mlp_gate is .Some(mg) {
+            inkling.kernels.fused_message_gate(
+                arena.mlp_mixed.view_of(), arena.all_messages[(msg_base + 3 * h)..(msg_base + 4 * h)],
+                mg.down_proj, mg.forget_proj, mg.gain_proj,
+                h, cfg.gate_rank, eps, rt.use_fast_math,
+                mut arena.gate_cat, mut arena.gate_z, mut arena.mlp_gated,
+            )
+            inkling.kernels.rms_norm_weighted(arena.mlp_gated.view_of(), layer.post_attn_norm.view_of(), eps, mut arena.mlp_in)
+        } else {
+            inkling.kernels.rms_norm_weighted(arena.mlp_mixed.view_of(), layer.post_attn_norm.view_of(), eps, mut arena.mlp_in)
+        }
+    } else {
+        inkling.kernels.rms_norm_weighted(arena.mlp_mixed.view_of(), layer.post_attn_norm.view_of(), eps, mut arena.mlp_in)
+    }
+    let t9: u64 = std.sys.Clock.now()
+    prof.message_gate_ns += t9 - t8
+
+    inkling.kernels.moe_route_topk(
+        arena.mlp_in.view_of(), layer.router_weight.view_of(), layer.router_bias.view_of(),
+        cfg.n_routed_experts, h, cfg.num_experts_per_tok, cfg.route_scale,
+        mut arena.router_indices, mut arena.router_weights, mut arena.router_scores, mut arena.router_keys,
+    )
+    let t10: u64 = std.sys.Clock.now()
+    prof.moe_router_ns += t10 - t9
+
+    if rt.fast_sdot {
+        if layer.experts_w13 is .NVFP4 { .. } {
+            inkling.quant.quantize_act_q8_full(arena.mlp_in.view_of(), mut arena.x_q16)
+        }
+    }
+    inkling.kernels.moe_experts_token(
+        arena.mlp_in.view_of(), arena.x_q16, layer.experts_w13, layer.experts_w2, m.tables,
+        arena.router_indices.view_of(), arena.router_weights.view_of(),
+        cfg.num_experts_per_tok, h, cfg.intermediate_size,
+        cfg.mlp_gate_softcap, cfg.mlp_up_softcap, rt.fast_sdot, rt.use_arm_sdot, rt.use_fast_math,
+        mut arena.moe_act, mut arena.act_q16, mut arena.moe_exp_outs, mut arena.moe_out,
+    )
+    let t11: u64 = std.sys.Clock.now()
+    prof.moe_experts_ns += t11 - t10
+
+    inkling.kernels.fused_short_conv_step(arena.moe_out.view_of(), layer.post_mlp_conv_w.view_of(), mut cache.conv_states[conv_slot].mlp_state, mut arena.mlp_conv_out, h, cfg.sconv_kernel_size)
+    for j in 0u64..h { arena.h[j] = arena.residual[j] + arena.mlp_conv_out[j] }
+    let t12: u64 = std.sys.Clock.now()
+    prof.conv_ns += t12 - t11
+    n_blocks
+}
+
+/// Runs a profiled single-token forward pass returning exact per-component nanosecond timings.
+@overflow(wrap)
+pub fn Inkling2Model.forward_token_profiled(
+    m: Inkling2Model,
+    tok_id: u64,
+    rt: inkling.config.RuntimeConfig,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+) -> StepProfile needs { std.tasks.Tasks, std.sys.Clock } {
+    let prof = StepProfile.zero()
+    let t_start: u64 = std.sys.Clock.now()
+    let cfg = m.cfg
+    let h: u64 = cfg.hidden_size
+    let eps: f32 = cfg.rms_norm_eps
+    let pos: u64 = cache.seq_len
+    let passes: u64 = cache.passes
+    let start: u64 = cfg.core_start
+    let end: u64 = cfg.core_end
+    let n_loop: u64 = end - start
+
+    m.embed_token_into(tok_id, mut arena.norm_partial, mut arena.h)
+    let n_blocks: u64 = 0
+
+    for l_idx in 0u64..start {
+        n_blocks = run_layer_token_profiled(m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mut cache, mut arena, mut prof)
+    }
+    copy_slice_f32(arena.h.view_of(), mut arena.pre_loop_h)
+    let num_pre_blocks: u64 = n_blocks
+    if num_pre_blocks > 0 {
+        copy_slice_f32(arena.norm_blocks[0..(num_pre_blocks * h)], mut arena.pre_loop_norm_blocks[0..(num_pre_blocks * h)])
+    }
+    for l_idx in start..end {
+        n_blocks = run_layer_token_profiled(m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mut cache, mut arena, mut prof)
+    }
+    for p in 1u64..passes {
+        let tm0: u64 = std.sys.Clock.now()
+        let prev_start_b: u64 = num_pre_blocks + 1
+        let n_prev_blocks: u64 = if n_blocks > prev_start_b { n_blocks - prev_start_b } else { 0 }
+        if n_prev_blocks > 0 {
+            copy_slice_f32(arena.norm_blocks[(prev_start_b * h)..(n_blocks * h)], mut arena.prev_pass_norm_blocks[0..(n_prev_blocks * h)])
+        }
+        copy_slice_f32(arena.h.view_of(), mut arena.prev_pass_h)
+        inkling.kernels.fused_block_attn_res(
+            arena.prev_pass_norm_blocks.view_of(), n_prev_blocks, arena.prev_pass_h.view_of(), mut arena.norm_partial,
+            m.message_queries.view_of(), n_loop * 4, h, eps, mut arena.all_messages,
+        )
+        copy_slice_f32(arena.pre_loop_h.view_of(), mut arena.h)
+        n_blocks = num_pre_blocks
+        if num_pre_blocks > 0 {
+            copy_slice_f32(arena.pre_loop_norm_blocks[0..(num_pre_blocks * h)], mut arena.norm_blocks[0..(num_pre_blocks * h)])
+        }
+        prof.attn_res_ns += std.sys.Clock.now() - tm0
+
+        for j in 0u64..n_loop {
+            let l_idx: u64 = start + j
+            let kv_slot: u64 = cfg.visit_to_cache_slot(p, l_idx, cache.share_loop_kv)
+            let conv_slot: u64 = cfg.visit_to_cache_slot(p, l_idx, false)
+            n_blocks = run_layer_token_profiled(m, m.layers[l_idx], kv_slot, conv_slot, pos, n_blocks, true, j * 4 * h, rt, mut cache, mut arena, mut prof)
+        }
+    }
+    for l_idx in end..cfg.num_hidden_layers {
+        n_blocks = run_layer_token_profiled(m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mut cache, mut arena, mut prof)
+    }
+
+    let tf0: u64 = std.sys.Clock.now()
+    inkling.kernels.fused_block_attn_res(arena.norm_blocks.view_of(), n_blocks, arena.h.view_of(), mut arena.norm_partial, m.final_res_query.view_of(), 1, h, eps, mut arena.final_mixed)
+    inkling.kernels.rms_norm_weighted(arena.final_mixed.view_of(), m.final_norm.view_of(), eps, mut arena.final_norm)
+    cache.seq_len = pos + 1
+    let tf1: u64 = std.sys.Clock.now()
+    prof.attn_res_ns += tf1 - tf0
+
+    let need_q32: bool = match m.lm_head { .Q8_32 { .. } => true, .Q4_32 { .. } => true, _ => false }
+    if need_q32 { inkling.quant.quantize_act_q8_full(arena.final_norm.view_of(), mut arena.x_q32) }
+    inkling.kernels.matvec_dense_ex(m.lm_head, arena.final_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.logits)
+    let cap: f32 = cfg.final_logit_softcapping
+    if cap > 0.0 {
+        let inv_cap: f32 = 1.0 / cap
+        for i in 0u64..cfg.unpadded_vocab_size {
+            let x: f32 = arena.logits[i] * inv_cap
+            arena.logits[i] = cap * (if rt.use_fast_math { inkling.kernels.fast_tanh(x) } else { std.f32.tanh(x) })
+        }
+    }
+    let tf2: u64 = std.sys.Clock.now()
+    prof.lm_head_ns = tf2 - tf1
+    prof.total_ns = tf2 - t_start
+    prof
+}
+
+/// Runs ONE physical decoder layer visit on a batch of `K` tokens (`K <= 16`) for DSpark speculative
+/// verification & chunked prefill!
+/// Attention & causal short convolutions advance sequentially across `t = 0..K-1`, while the Sparse MoE
+/// FFN (~85% of active weights!) runs ONCE via `moe_experts_coalesced_batch` across all `K` tokens so
+/// each active NVFP4/MXFP8 expert is read once from memory instead of `K` times!
+@overflow(wrap)
+priv fn run_layer_batch_pre_moe(
+    m: Inkling2Model,
+    layer: DecoderLayerWeights,
+    kv_slot: u64,
+    conv_slot: u64,
+    pos_base: u64,
+    k_toks: u64,
+    max_blocks: u64,
+    n_blocks_in: u64,
+    has_messages: bool,
+    msg_layer_off: u64,
+    all_messages_batch: [f32],
+    msg_stride: u64,
+    rt: inkling.config.RuntimeConfig,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+    mut h_batch: [f32],
+    mut norm_blocks_batch: [f32],
+    mut residual_batch: [f32],
+    mut mlp_in_batch: [f32],
+    mut router_ids_batch: [u64],
+    mut router_wts_batch: [f32],
+    record_convs: bool,
+    n_conv_slots: u64,
+    mut step_convs: [inkling.cache.VisitConvState],
+) -> u64 needs { std.tasks.Tasks } {
+    let cfg = m.cfg
+    let h: u64 = cfg.hidden_size
+    let n_q: u64 = cfg.num_attention_heads
+    let n_kv: u64 = cfg.num_key_value_heads
+    let hd: u64 = cfg.head_dim
+    let q_dim: u64 = n_q * hd
+    let kv_dim: u64 = n_kv * hd
+    let r_dim: u64 = n_q * cfg.d_rel
+    let eps: f32 = cfg.rms_norm_eps
+    let top_k: u64 = cfg.num_experts_per_tok
+    let same_qkv_in: bool = layer.is_sliding && !has_messages
+    let nb_stride: u64 = max_blocks * h
+    let n_blocks_out: u64 = if layer.is_block_boundary { n_blocks_in + 1 } else { n_blocks_in }
+
+    let qgrs_len: u64 = q_dim + q_dim + r_dim + n_q
+    let q_in_batch: Vec<f32> = Vec.filled(k_toks * h, 0.0f32)
+    let k_in_batch: Vec<f32> = Vec.filled(if same_qkv_in { 1 } else { k_toks * h }, 0.0f32)
+    let v_in_batch: Vec<f32> = Vec.filled(if same_qkv_in { 1 } else { k_toks * h }, 0.0f32)
+
+    // Phase A0: BlockAttnRes + weight-coalesced Q/K/V MessageGates + Input RMSNorms
+    for t in 0u64..k_toks {
+        let th_off: u64 = t * h
+        let nb_off: u64 = t * nb_stride
+        if layer.attn_res_query.len() == 0 {
+            copy_slice_f32(h_batch[th_off..(th_off + h)], mut q_in_batch[th_off..(th_off + h)])
+        } else if layer.is_sliding {
+            inkling.kernels.fused_block_attn_res(
+                norm_blocks_batch[nb_off..(nb_off + nb_stride)], n_blocks_in, h_batch[th_off..(th_off + h)],
+                mut arena.norm_partial, layer.attn_res_query.view_of(), 1, h, eps, mut arena.attn_mixed[0..h],
+            )
+            copy_slice_f32(arena.attn_mixed[0..h], mut q_in_batch[th_off..(th_off + h)])
+            if has_messages {
+                copy_slice_f32(arena.attn_mixed[0..h], mut k_in_batch[th_off..(th_off + h)])
+                copy_slice_f32(arena.attn_mixed[0..h], mut v_in_batch[th_off..(th_off + h)])
+            }
+        } else {
+            inkling.kernels.fused_block_attn_res(
+                norm_blocks_batch[nb_off..(nb_off + nb_stride)], n_blocks_in, h_batch[th_off..(th_off + h)],
+                mut arena.norm_partial, layer.attn_res_query.view_of(), 3, h, eps, mut arena.attn_mixed[0..(3 * h)],
+            )
+            copy_slice_f32(arena.attn_mixed[0..h], mut q_in_batch[th_off..(th_off + h)])
+            copy_slice_f32(arena.attn_mixed[h..(2 * h)], mut k_in_batch[th_off..(th_off + h)])
+            copy_slice_f32(arena.attn_mixed[(2 * h)..(3 * h)], mut v_in_batch[th_off..(th_off + h)])
+        }
+    }
+
+    if has_messages {
+        let msg_tmp: Vec<f32> = Vec.filled(k_toks * h, 0.0f32)
+        let gated_tmp: Vec<f32> = Vec.filled(k_toks * h, 0.0f32)
+        if layer.q_gate is .Some(qg) {
+            for t in 0u64..k_toks {
+                let mb_off: u64 = t * msg_stride + msg_layer_off
+                copy_slice_f32(all_messages_batch[mb_off..(mb_off + h)], mut msg_tmp[(t * h)..((t + 1) * h)])
+            }
+            inkling.kernels.fused_message_gate_batch(
+                q_in_batch.view_of(), msg_tmp.view_of(), qg.down_proj, qg.forget_proj, qg.gain_proj,
+                k_toks, h, cfg.gate_rank, eps, rt.use_fast_math, mut gated_tmp,
+            )
+            copy_slice_f32(gated_tmp.view_of(), mut q_in_batch)
+        }
+        if layer.k_gate is .Some(kg) {
+            for t in 0u64..k_toks {
+                let mb_off: u64 = t * msg_stride + msg_layer_off
+                copy_slice_f32(all_messages_batch[(mb_off + h)..(mb_off + 2 * h)], mut msg_tmp[(t * h)..((t + 1) * h)])
+            }
+            inkling.kernels.fused_message_gate_batch(
+                k_in_batch.view_of(), msg_tmp.view_of(), kg.down_proj, kg.forget_proj, kg.gain_proj,
+                k_toks, h, cfg.gate_rank, eps, rt.use_fast_math, mut gated_tmp,
+            )
+            copy_slice_f32(gated_tmp.view_of(), mut k_in_batch)
+        }
+        if layer.v_gate is .Some(vg) {
+            for t in 0u64..k_toks {
+                let mb_off: u64 = t * msg_stride + msg_layer_off
+                copy_slice_f32(all_messages_batch[(mb_off + 2 * h)..(mb_off + 3 * h)], mut msg_tmp[(t * h)..((t + 1) * h)])
+            }
+            inkling.kernels.fused_message_gate_batch(
+                v_in_batch.view_of(), msg_tmp.view_of(), vg.down_proj, vg.forget_proj, vg.gain_proj,
+                k_toks, h, cfg.gate_rank, eps, rt.use_fast_math, mut gated_tmp,
+            )
+            copy_slice_f32(gated_tmp.view_of(), mut v_in_batch)
+        }
+    }
+
+    let q_norm_batch: Vec<f32> = Vec.filled(k_toks * h, 0.0f32)
+    let k_norm_batch: Vec<f32> = Vec.filled(if same_qkv_in { 1 } else { k_toks * h }, 0.0f32)
+    let v_norm_batch: Vec<f32> = Vec.filled(if same_qkv_in { 1 } else { k_toks * h }, 0.0f32)
+    for t in 0u64..k_toks {
+        let th_off: u64 = t * h
+        inkling.kernels.rms_norm_weighted(q_in_batch[th_off..(th_off + h)], layer.q_input_norm.view_of(), eps, mut q_norm_batch[th_off..(th_off + h)])
+        if !same_qkv_in {
+            if layer.is_sliding {
+                inkling.kernels.rms_norm_weighted(k_in_batch[th_off..(th_off + h)], layer.q_input_norm.view_of(), eps, mut k_norm_batch[th_off..(th_off + h)])
+                inkling.kernels.rms_norm_weighted(v_in_batch[th_off..(th_off + h)], layer.q_input_norm.view_of(), eps, mut v_norm_batch[th_off..(th_off + h)])
+            } else {
+                inkling.kernels.rms_norm_weighted(k_in_batch[th_off..(th_off + h)], layer.k_input_norm.view_of(), eps, mut k_norm_batch[th_off..(th_off + h)])
+                inkling.kernels.rms_norm_weighted(v_in_batch[th_off..(th_off + h)], layer.v_input_norm.view_of(), eps, mut v_norm_batch[th_off..(th_off + h)])
+            }
+        }
+    }
+
+    // Phase A1: WEIGHT-COALESCED Attention QGRS / K / V projections (weights streamed from DRAM ONCE!)
+    let qgrs_batch: Vec<f32> = Vec.filled(k_toks * qgrs_len, 0.0f32)
+    let k_batch: Vec<f32> = Vec.filled(k_toks * kv_dim, 0.0f32)
+    let v_batch: Vec<f32> = Vec.filled(k_toks * kv_dim, 0.0f32)
+    inkling.kernels.matmul_dense_batch(layer.qgrs_proj, q_norm_batch.view_of(), k_toks, mut qgrs_batch)
+    if same_qkv_in {
+        inkling.kernels.matmul_dense_batch(layer.k_proj, q_norm_batch.view_of(), k_toks, mut k_batch)
+        inkling.kernels.matmul_dense_batch(layer.v_proj, q_norm_batch.view_of(), k_toks, mut v_batch)
+    } else {
+        inkling.kernels.matmul_dense_batch(layer.k_proj, k_norm_batch.view_of(), k_toks, mut k_batch)
+        inkling.kernels.matmul_dense_batch(layer.v_proj, v_norm_batch.view_of(), k_toks, mut v_batch)
+    }
+
+    // Phase A2: Causal K/V short-convs + L2-clip + KV append + GQA attention + sigmoid gate
+    let attn_out_batch: Vec<f32> = Vec.filled(k_toks * q_dim, 0.0f32)
+    let o1: u64 = q_dim
+    let o2: u64 = o1 + q_dim
+    let o3: u64 = o2 + r_dim
+    for t in 0u64..k_toks {
+        let th_off: u64 = t * h
+        let qb_off: u64 = t * qgrs_len
+        let kb_off: u64 = t * kv_dim
+        copy_slice_f32(qgrs_batch[qb_off..(qb_off + o1)], mut arena.q_buf)
+        copy_slice_f32(qgrs_batch[(qb_off + o1)..(qb_off + o2)], mut arena.gate_buf)
+        copy_slice_f32(qgrs_batch[(qb_off + o2)..(qb_off + o3)], mut arena.r_buf)
+        copy_slice_f32(qgrs_batch[(qb_off + o3)..(qb_off + qgrs_len)], mut arena.sinks_buf)
+
+        if layer.is_sliding {
+            inkling.kernels.fused_short_conv_step(k_batch[kb_off..(kb_off + kv_dim)], layer.k_conv_w.view_of(), mut cache.conv_states[conv_slot].k_state, mut arena.k_conv_out, kv_dim, cfg.sconv_kernel_size)
+            inkling.kernels.fused_short_conv_step(v_batch[kb_off..(kb_off + kv_dim)], layer.v_conv_w.view_of(), mut cache.conv_states[conv_slot].v_state, mut arena.v_conv_out, kv_dim, cfg.sconv_kernel_size)
+        } else {
+            let n_taps: u64 = n_kv * cfg.sconv_kernel_size
+            for r in 0u64..n_taps {
+                arena.dyn_k_taps[r] = inkling.kernels.dot_f32(layer.k_conv_dyn_proj.view_of(), r * h, k_norm_batch.view_of(), th_off, h)
+                arena.dyn_v_taps[r] = inkling.kernels.dot_f32(layer.v_conv_dyn_proj.view_of(), r * h, v_norm_batch.view_of(), th_off, h)
+            }
+            inkling.kernels.fused_dynamic_short_conv_step(k_batch[kb_off..(kb_off + kv_dim)], layer.k_conv_w.view_of(), arena.dyn_k_taps.view_of(), mut cache.conv_states[conv_slot].k_state, mut arena.k_conv_out, n_kv, hd)
+            inkling.kernels.fused_dynamic_short_conv_step(v_batch[kb_off..(kb_off + kv_dim)], layer.v_conv_w.view_of(), arena.dyn_v_taps.view_of(), mut cache.conv_states[conv_slot].v_state, mut arena.v_conv_out, n_kv, hd)
+        }
+        if record_convs {
+            let cs_idx: u64 = t * n_conv_slots + conv_slot
+            step_convs[cs_idx].k_state = cache.conv_states[conv_slot].k_state.clone()
+            step_convs[cs_idx].v_state = cache.conv_states[conv_slot].v_state.clone()
+        }
+
+        let pos: u64 = pos_base + t
+        let tau: f32 = if layer.is_sliding { 1.0 } else { inkling.kernels.log_position_tau(pos, cfg.log_scaling_n_floor, cfg.log_scaling_alpha) }
+        inkling.kernels.l2_clip_heads_inplace(mut arena.q_buf, n_q, hd, cfg.qk_l2_clip_threshold, true, layer.q_clip_scale.view_of(), tau)
+        let empty_scale: [f32; 0] = []
+        inkling.kernels.l2_clip_heads_inplace(mut arena.k_conv_out, n_kv, hd, cfg.qk_l2_clip_threshold, false, empty_scale, 1.0)
+        for kh in 0u64..n_kv {
+            let off: u64 = kh * hd
+            inkling.kernels.rms_norm_unweighted(arena.v_conv_out[off..(off + hd)], eps, mut arena.v_buf[off..(off + hd)])
+        }
+        inkling.kernels.l2_clip_heads_inplace(mut arena.r_buf, n_q, cfg.d_rel, cfg.rel_l2_clip_threshold, true, layer.rel_clip_scale.view_of(), tau)
+
+        cache.kv_caches[kv_slot].append(arena.k_conv_out.view_of(), arena.v_buf.view_of())
+        let rel_ext: u64 = layer.rel_extent
+        let kv_len: u64 = cache.kv_caches[kv_slot].len
+        let max_dist: u64 = if kv_len < rel_ext { kv_len } else { rel_ext }
+        let d_rel: u64 = cfg.d_rel
+        for qh in 0u64..n_q {
+            let r_off: u64 = qh * d_rel
+            let rl_off: u64 = qh * rel_ext
+            for dist in 0u64..max_dist {
+                arena.rel_logits[rl_off + dist] = inkling.kernels.dot_f32(arena.r_buf.view_of(), r_off, layer.rel_proj_t.view_of(), dist * d_rel, d_rel)
+            }
+        }
+        let ao_off: u64 = t * q_dim
+        match cache.kv_caches[kv_slot].kv_quant {
+            .Q8 => {
+                inkling.kernels.fused_gqa_decode_attention_q8(
+                    arena.q_buf.view_of(), cache.kv_caches[kv_slot].k_q8.view_of(), cache.kv_caches[kv_slot].k_scale.view_of(),
+                    cache.kv_caches[kv_slot].v_q8.view_of(), cache.kv_caches[kv_slot].v_scale.view_of(),
+                    kv_len, arena.rel_logits.view_of(), rel_ext, arena.sinks_buf.view_of(), n_q, n_kv, hd, mut attn_out_batch[ao_off..(ao_off + q_dim)],
+                )
+            }
+            .Q4 => {
+                inkling.kernels.fused_gqa_decode_attention_q4(
+                    arena.q_buf.view_of(), cache.kv_caches[kv_slot].k_q4.view_of(), cache.kv_caches[kv_slot].k_scale.view_of(),
+                    cache.kv_caches[kv_slot].v_q4.view_of(), cache.kv_caches[kv_slot].v_scale.view_of(),
+                    kv_len, cache.kv_caches[kv_slot].q4_group_size,
+                    arena.rel_logits.view_of(), rel_ext, arena.sinks_buf.view_of(), n_q, n_kv, hd, mut attn_out_batch[ao_off..(ao_off + q_dim)],
+                )
+            }
+            .F32 => {
+                let oldest: u64 = cache.kv_caches[kv_slot].ring_oldest()
+                inkling.kernels.fused_gqa_decode_attention_f32(
+                    arena.q_buf.view_of(), cache.kv_caches[kv_slot].k_f32.view_of(), cache.kv_caches[kv_slot].v_f32.view_of(),
+                    kv_len, cache.kv_caches[kv_slot].ring_cap, oldest, layer.is_sliding,
+                    arena.rel_logits.view_of(), rel_ext, arena.sinks_buf.view_of(), n_q, n_kv, hd, mut attn_out_batch[ao_off..(ao_off + q_dim)],
+                )
+            }
+        }
+        for i in 0u64..q_dim {
+            attn_out_batch[ao_off + i] = attn_out_batch[ao_off + i] * inkling.kernels.sigmoid_f32(arena.gate_buf[i])
+        }
+    }
+
+    // Phase A3: WEIGHT-COALESCED O-projection (weights streamed from DRAM ONCE!)
+    let o_proj_batch: Vec<f32> = Vec.filled(k_toks * h, 0.0f32)
+    inkling.kernels.matmul_dense_batch(layer.o_proj, attn_out_batch.view_of(), k_toks, mut o_proj_batch)
+
+    // Phase A4: Post-attn causal conv + residual + BlockAttnRes + COALESCED MLP MessageGate + Router
+    let mlp_mixed_batch: Vec<f32> = Vec.filled(k_toks * h, 0.0f32)
+    for t in 0u64..k_toks {
+        let th_off: u64 = t * h
+        let nb_off: u64 = t * nb_stride
+        inkling.kernels.fused_short_conv_step(
+            o_proj_batch[th_off..(th_off + h)], layer.post_attn_conv_w.view_of(),
+            mut cache.conv_states[conv_slot].attn_state, mut arena.attn_conv_out, h, cfg.sconv_kernel_size,
+        )
+        if record_convs {
+            let cs_idx: u64 = t * n_conv_slots + conv_slot
+            step_convs[cs_idx].attn_state = cache.conv_states[conv_slot].attn_state.clone()
+        }
+        if layer.is_block_boundary {
+            let b_off: u64 = nb_off + n_blocks_in * h
+            inkling.kernels.rms_norm_unweighted(h_batch[th_off..(th_off + h)], eps, mut norm_blocks_batch[b_off..(b_off + h)])
+            copy_slice_f32(arena.attn_conv_out.view_of(), mut residual_batch[th_off..(th_off + h)])
+        } else {
+            for i in 0u64..h { residual_batch[th_off + i] = h_batch[th_off + i] + arena.attn_conv_out[i] }
+        }
+        inkling.kernels.fused_block_attn_res(
+            norm_blocks_batch[nb_off..(nb_off + nb_stride)], n_blocks_out, residual_batch[th_off..(th_off + h)],
+            mut arena.norm_partial, layer.mlp_res_query.view_of(), 1, h, eps, mut mlp_mixed_batch[th_off..(th_off + h)],
+        )
+    }
+
+    if has_messages {
+        if layer.mlp_gate is .Some(mg) {
+            let msg_tmp: Vec<f32> = Vec.filled(k_toks * h, 0.0f32)
+            let mlp_gated_batch: Vec<f32> = Vec.filled(k_toks * h, 0.0f32)
+            for t in 0u64..k_toks {
+                let mb_off: u64 = t * msg_stride + msg_layer_off
+                copy_slice_f32(all_messages_batch[(mb_off + 3 * h)..(mb_off + 4 * h)], mut msg_tmp[(t * h)..((t + 1) * h)])
+            }
+            inkling.kernels.fused_message_gate_batch(
+                mlp_mixed_batch.view_of(), msg_tmp.view_of(), mg.down_proj, mg.forget_proj, mg.gain_proj,
+                k_toks, h, cfg.gate_rank, eps, rt.use_fast_math, mut mlp_gated_batch,
+            )
+            for t in 0u64..k_toks {
+                let th_off: u64 = t * h
+                inkling.kernels.rms_norm_weighted(mlp_gated_batch[th_off..(th_off + h)], layer.post_attn_norm.view_of(), eps, mut mlp_in_batch[th_off..(th_off + h)])
+            }
+        } else {
+            for t in 0u64..k_toks {
+                let th_off: u64 = t * h
+                inkling.kernels.rms_norm_weighted(mlp_mixed_batch[th_off..(th_off + h)], layer.post_attn_norm.view_of(), eps, mut mlp_in_batch[th_off..(th_off + h)])
+            }
+        }
+    } else {
+        for t in 0u64..k_toks {
+            let th_off: u64 = t * h
+            inkling.kernels.rms_norm_weighted(mlp_mixed_batch[th_off..(th_off + h)], layer.post_attn_norm.view_of(), eps, mut mlp_in_batch[th_off..(th_off + h)])
+        }
+    }
+
+    for t in 0u64..k_toks {
+        let th_off: u64 = t * h
+        inkling.kernels.moe_route_topk(
+            mlp_in_batch[th_off..(th_off + h)], layer.router_weight.view_of(), layer.router_bias.view_of(),
+            cfg.n_routed_experts, h, top_k, cfg.route_scale,
+            mut router_ids_batch[(t * top_k)..((t + 1) * top_k)],
+            mut router_wts_batch[(t * top_k)..((t + 1) * top_k)],
+            mut arena.router_scores, mut arena.router_keys,
+        )
+    }
+    n_blocks_out
+}
+
+@overflow(wrap)
+priv fn run_layer_batch_post_moe(
+    m: Inkling2Model,
+    layer: DecoderLayerWeights,
+    conv_slot: u64,
+    k_toks: u64,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+    moe_out_batch: [f32],
+    residual_batch: [f32],
+    mut h_batch: [f32],
+    record_convs: bool,
+    n_conv_slots: u64,
+    mut step_convs: [inkling.cache.VisitConvState],
+) {
+    let h: u64 = m.cfg.hidden_size
+    for t in 0u64..k_toks {
+        let th_off: u64 = t * h
+        inkling.kernels.fused_short_conv_step(
+            moe_out_batch[th_off..(th_off + h)], layer.post_mlp_conv_w.view_of(),
+            mut cache.conv_states[conv_slot].mlp_state, mut arena.mlp_conv_out, h, m.cfg.sconv_kernel_size,
+        )
+        if record_convs {
+            let cs_idx: u64 = t * n_conv_slots + conv_slot
+            step_convs[cs_idx].mlp_state = cache.conv_states[conv_slot].mlp_state.clone()
+        }
+        for j in 0u64..h {
+            h_batch[th_off + j] = residual_batch[th_off + j] + arena.mlp_conv_out[j]
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn run_layer_batch_verify(
+    m: Inkling2Model,
+    layer: DecoderLayerWeights,
+    kv_slot: u64,
+    conv_slot: u64,
+    pos_base: u64,
+    k_toks: u64,
+    max_blocks: u64,
+    n_blocks_in: u64,
+    has_messages: bool,
+    msg_layer_off: u64,
+    all_messages_batch: [f32],
+    msg_stride: u64,
+    rt: inkling.config.RuntimeConfig,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+    mut h_batch: [f32],
+    mut norm_blocks_batch: [f32],
+    mut residual_batch: [f32],
+    mut mlp_in_batch: [f32],
+    mut router_ids_batch: [u64],
+    mut router_wts_batch: [f32],
+    mut moe_out_batch: [f32],
+    record_convs: bool,
+    n_conv_slots: u64,
+    mut step_convs: [inkling.cache.VisitConvState],
+) -> u64 needs { std.tasks.Tasks } {
+    let n_blocks_out: u64 = run_layer_batch_pre_moe(
+        m, layer, kv_slot, conv_slot, pos_base, k_toks, max_blocks, n_blocks_in,
+        has_messages, msg_layer_off, all_messages_batch, msg_stride, rt, mut cache, mut arena,
+        mut h_batch, mut norm_blocks_batch, mut residual_batch, mut mlp_in_batch,
+        mut router_ids_batch, mut router_wts_batch, record_convs, n_conv_slots, mut step_convs,
+    )
+    let cfg = m.cfg
+    inkling.kernels.moe_experts_coalesced_batch(
+        mlp_in_batch, k_toks, cfg.n_routed_experts, cfg.num_experts_per_tok,
+        router_ids_batch, router_wts_batch,
+        layer.experts_w13, layer.experts_w2, m.tables,
+        cfg.hidden_size, cfg.intermediate_size, cfg.mlp_gate_softcap, cfg.mlp_up_softcap,
+        rt.fast_sdot, rt.use_fast_math, mut moe_out_batch,
+    )
+    run_layer_batch_post_moe(
+        m, layer, conv_slot, k_toks, mut cache, mut arena,
+        moe_out_batch, residual_batch, mut h_batch, record_convs, n_conv_slots, mut step_convs,
+    )
+    n_blocks_out
+}
+
+@overflow(wrap)
+priv fn run_layer_batch_verify_streaming(
+    m: Inkling2Model,
+    layer: DecoderLayerWeights,
+    kv_slot: u64,
+    conv_slot: u64,
+    pos_base: u64,
+    k_toks: u64,
+    max_blocks: u64,
+    n_blocks_in: u64,
+    has_messages: bool,
+    msg_layer_off: u64,
+    all_messages_batch: [f32],
+    msg_stride: u64,
+    rt: inkling.config.RuntimeConfig,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+    mut h_batch: [f32],
+    mut norm_blocks_batch: [f32],
+    mut residual_batch: [f32],
+    mut mlp_in_batch: [f32],
+    mut router_ids_batch: [u64],
+    mut router_wts_batch: [f32],
+    mut moe_out_batch: [f32],
+    record_convs: bool,
+    n_conv_slots: u64,
+    mut step_convs: [inkling.cache.VisitConvState],
+) -> u64 needs { std.tasks.Tasks, std.sys.Fs } fails { inkling.safetensors.StError } {
+    let n_blocks_out: u64 = run_layer_batch_pre_moe(
+        m, layer, kv_slot, conv_slot, pos_base, k_toks, max_blocks, n_blocks_in,
+        has_messages, msg_layer_off, all_messages_batch, msg_stride, rt, mut cache, mut arena,
+        mut h_batch, mut norm_blocks_batch, mut residual_batch, mut mlp_in_batch,
+        mut router_ids_batch, mut router_wts_batch, record_convs, n_conv_slots, mut step_convs,
+    )
+    let cfg = m.cfg
+    inkling.kernels.moe_experts_coalesced_batch_streamed(
+        layer.layer_idx,
+        mlp_in_batch, k_toks, cfg.n_routed_experts, cfg.num_experts_per_tok,
+        router_ids_batch, router_wts_batch,
+        layer.experts_w13, layer.experts_w2, m.tables,
+        cfg.hidden_size, cfg.intermediate_size, cfg.mlp_gate_softcap, cfg.mlp_up_softcap,
+        rt.fast_sdot, rt.use_fast_math, mut moe_out_batch, mut cache.expert_lru,
+    )?
+    run_layer_batch_post_moe(
+        m, layer, conv_slot, k_toks, mut cache, mut arena,
+        moe_out_batch, residual_batch, mut h_batch, record_convs, n_conv_slots, mut step_convs,
+    )
+    n_blocks_out
+}
+
+/// Multi-token expert-coalesced forward pass (`1 <= tok_ids.len() <= 16`) with per-step conv state
+/// recording for O(1) exact DSpark rollback on partial draft acceptance.
+@overflow(wrap)
+pub fn Inkling2Model.forward_batch_verify_tracked(
+    m: Inkling2Model,
+    tok_ids: [u64],
+    rt: inkling.config.RuntimeConfig,
+    compute_logits: bool,
+    capture_last_dspark: bool,
+    record_convs: bool,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+) -> (Vec<f32>, Vec<inkling.cache.VisitConvState>) needs { std.tasks.Tasks } {
+    let k_toks: u64 = tok_ids.len()
+    let cfg = m.cfg
+    let h: u64 = cfg.hidden_size
+    let eps: f32 = cfg.rms_norm_eps
+    let pos_base: u64 = cache.seq_len
+    let passes: u64 = cache.passes
+    let start: u64 = cfg.core_start
+    let end: u64 = cfg.core_end
+    let n_loop: u64 = end - start
+    let max_blocks: u64 = cfg.num_hidden_layers / cfg.n_layers_per_attn_res_block + 4
+    let nb_stride: u64 = max_blocks * h
+    let msg_stride: u64 = n_loop * 4 * h
+    let top_k: u64 = cfg.num_experts_per_tok
+    let n_conv_slots: u64 = cache.conv_states.len()
+
+    let cap0: u64 = cfg.map_dspark_visit(5, passes)
+    let cap1: u64 = cfg.map_dspark_visit(23, passes)
+    let cap2: u64 = cfg.map_dspark_visit(41, passes)
+    let last_off: u64 = (k_toks - 1) * h
+
+    let step_convs: Vec<inkling.cache.VisitConvState> = if record_convs {
+        let v: Vec<inkling.cache.VisitConvState> = Vec.with_capacity<inkling.cache.VisitConvState>(k_toks * n_conv_slots)
+        for _ in 0u64..k_toks {
+            for s in 0u64..n_conv_slots {
+                v.push(cache.conv_states[s].clone())
+            }
+        }
+        v
+    } else {
+        []
+    }
+
+    let h_batch: Vec<f32> = Vec.filled(k_toks * h, 0.0f32)
+    let pre_loop_h_batch: Vec<f32> = Vec.filled(k_toks * h, 0.0f32)
+    let norm_blocks_batch: Vec<f32> = Vec.filled(k_toks * nb_stride, 0.0f32)
+    let pre_loop_nb_batch: Vec<f32> = Vec.filled(k_toks * nb_stride, 0.0f32)
+    let all_messages_batch: Vec<f32> = Vec.filled(k_toks * msg_stride, 0.0f32)
+    let residual_batch: Vec<f32> = Vec.filled(k_toks * h, 0.0f32)
+    let mlp_in_batch: Vec<f32> = Vec.filled(k_toks * h, 0.0f32)
+    let router_ids_batch: Vec<u64> = Vec.filled(k_toks * top_k, 0u64)
+    let router_wts_batch: Vec<f32> = Vec.filled(k_toks * top_k, 0.0f32)
+    let moe_out_batch: Vec<f32> = Vec.filled(k_toks * h, 0.0f32)
+
+    for t in 0u64..k_toks {
+        m.embed_token_into(tok_ids[t], mut arena.norm_partial, mut h_batch[(t * h)..((t + 1) * h)])
+    }
+
+    let n_blocks: u64 = 0
+    let visit: u64 = 0
+
+    // Prelude
+    for l_idx in 0u64..start {
+        if capture_last_dspark && visit == cap0 { copy_slice_f32(h_batch[last_off..(last_off + h)], mut arena.captured[0..h]) }
+        n_blocks = run_layer_batch_verify(
+            m, m.layers[l_idx], l_idx, l_idx, pos_base, k_toks, max_blocks, n_blocks,
+            false, 0, all_messages_batch.view_of(), msg_stride, rt, mut cache, mut arena,
+            mut h_batch, mut norm_blocks_batch, mut residual_batch, mut mlp_in_batch,
+            mut router_ids_batch, mut router_wts_batch, mut moe_out_batch,
+            record_convs, n_conv_slots, mut step_convs,
+        )
+        visit += 1
+    }
+
+    copy_slice_f32(h_batch.view_of(), mut pre_loop_h_batch)
+    let num_pre_blocks: u64 = n_blocks
+    if num_pre_blocks > 0 {
+        copy_slice_f32(norm_blocks_batch.view_of(), mut pre_loop_nb_batch)
+    }
+
+    // Pass 0 over loop core
+    for l_idx in start..end {
+        if capture_last_dspark {
+            if visit == cap0 { copy_slice_f32(h_batch[last_off..(last_off + h)], mut arena.captured[0..h]) }
+            if visit == cap1 { copy_slice_f32(h_batch[last_off..(last_off + h)], mut arena.captured[h..(2 * h)]) }
+            if visit == cap2 { copy_slice_f32(h_batch[last_off..(last_off + h)], mut arena.captured[(2 * h)..(3 * h)]) }
+        }
+        n_blocks = run_layer_batch_verify(
+            m, m.layers[l_idx], l_idx, l_idx, pos_base, k_toks, max_blocks, n_blocks,
+            false, 0, all_messages_batch.view_of(), msg_stride, rt, mut cache, mut arena,
+            mut h_batch, mut norm_blocks_batch, mut residual_batch, mut mlp_in_batch,
+            mut router_ids_batch, mut router_wts_batch, mut moe_out_batch,
+            record_convs, n_conv_slots, mut step_convs,
+        )
+        visit += 1
+    }
+
+    // Subsequent loop passes
+    for p in 1u64..passes {
+        let prev_start_b: u64 = num_pre_blocks + 1
+        let n_prev_blocks: u64 = if n_blocks > prev_start_b { n_blocks - prev_start_b } else { 0 }
+        for t in 0u64..k_toks {
+            let nb_off: u64 = t * nb_stride
+            if n_prev_blocks > 0 {
+                copy_slice_f32(
+                    norm_blocks_batch[(nb_off + prev_start_b * h)..(nb_off + n_blocks * h)],
+                    mut arena.prev_pass_norm_blocks[0..(n_prev_blocks * h)],
+                )
+            }
+            copy_slice_f32(h_batch[(t * h)..((t + 1) * h)], mut arena.prev_pass_h)
+            inkling.kernels.fused_block_attn_res(
+                arena.prev_pass_norm_blocks.view_of(), n_prev_blocks, arena.prev_pass_h.view_of(),
+                mut arena.norm_partial, m.message_queries.view_of(), n_loop * 4, h, eps,
+                mut all_messages_batch[(t * msg_stride)..((t + 1) * msg_stride)],
+            )
+        }
+        copy_slice_f32(pre_loop_h_batch.view_of(), mut h_batch)
+        n_blocks = num_pre_blocks
+        if num_pre_blocks > 0 {
+            copy_slice_f32(pre_loop_nb_batch.view_of(), mut norm_blocks_batch)
+        }
+        for j in 0u64..n_loop {
+            let l_idx: u64 = start + j
+            if capture_last_dspark {
+                if visit == cap1 { copy_slice_f32(h_batch[last_off..(last_off + h)], mut arena.captured[h..(2 * h)]) }
+                if visit == cap2 { copy_slice_f32(h_batch[last_off..(last_off + h)], mut arena.captured[(2 * h)..(3 * h)]) }
+            }
+            let kv_slot: u64 = cfg.visit_to_cache_slot(p, l_idx, cache.share_loop_kv)
+            let conv_slot: u64 = cfg.visit_to_cache_slot(p, l_idx, false)
+            n_blocks = run_layer_batch_verify(
+                m, m.layers[l_idx], kv_slot, conv_slot, pos_base, k_toks, max_blocks, n_blocks,
+                true, j * 4 * h, all_messages_batch.view_of(), msg_stride, rt, mut cache, mut arena,
+                mut h_batch, mut norm_blocks_batch, mut residual_batch, mut mlp_in_batch,
+                mut router_ids_batch, mut router_wts_batch, mut moe_out_batch,
+                record_convs, n_conv_slots, mut step_convs,
+            )
+            visit += 1
+        }
+    }
+
+    // Coda
+    for l_idx in end..cfg.num_hidden_layers {
+        n_blocks = run_layer_batch_verify(
+            m, m.layers[l_idx], l_idx, l_idx, pos_base, k_toks, max_blocks, n_blocks,
+            false, 0, all_messages_batch.view_of(), msg_stride, rt, mut cache, mut arena,
+            mut h_batch, mut norm_blocks_batch, mut residual_batch, mut mlp_in_batch,
+            mut router_ids_batch, mut router_wts_batch, mut moe_out_batch,
+            record_convs, n_conv_slots, mut step_convs,
+        )
+        visit += 1
+    }
+
+    cache.seq_len = pos_base + k_toks
+
+    let v_len: u64 = cfg.unpadded_vocab_size
+    let logits_all: Vec<f32> = if compute_logits { Vec.filled(k_toks * v_len, 0.0f32) } else { [] }
+    let cap: f32 = cfg.final_logit_softcapping
+    let final_norm_batch: Vec<f32> = Vec.filled(k_toks * h, 0.0f32)
+
+    for t in 0u64..k_toks {
+        let nb_off: u64 = t * nb_stride
+        inkling.kernels.fused_block_attn_res(
+            norm_blocks_batch[nb_off..(nb_off + nb_stride)], n_blocks, h_batch[(t * h)..((t + 1) * h)],
+            mut arena.norm_partial, m.final_res_query.view_of(), 1, h, eps, mut arena.final_mixed,
+        )
+        inkling.kernels.rms_norm_weighted(arena.final_mixed.view_of(), m.final_norm.view_of(), eps, mut final_norm_batch[(t * h)..((t + 1) * h)])
+        if capture_last_dspark && t == k_toks - 1 {
+            copy_slice_f32(final_norm_batch[(t * h)..((t + 1) * h)], mut arena.captured[(3 * h)..(4 * h)])
+        }
+    }
+    if compute_logits {
+        // Weight-coalesced LM Head: streams vocab weights ONCE across all `k_toks` tokens!
+        inkling.kernels.matmul_dense_batch(m.lm_head, final_norm_batch.view_of(), k_toks, mut logits_all)
+        if cap > 0.0 {
+            let inv_cap: f32 = 1.0 / cap
+            let total_l: u64 = k_toks * v_len
+            for i in 0u64..total_l {
+                let x: f32 = logits_all[i] * inv_cap
+                logits_all[i] = cap * (if rt.use_fast_math { inkling.kernels.fast_tanh(x) } else { std.f32.tanh(x) })
+            }
+        }
+    }
+    (logits_all, step_convs)
+}
+
+/// Multi-token expert-coalesced forward pass (`1 <= tok_ids.len() <= 16`) for fast prefill & verification.
+pub fn Inkling2Model.forward_batch_verify(
+    m: Inkling2Model,
+    tok_ids: [u64],
+    rt: inkling.config.RuntimeConfig,
+    compute_logits: bool,
+    capture_last_dspark: bool,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+) -> Vec<f32> needs { std.tasks.Tasks } {
+    let (logits, _) = m.forward_batch_verify_tracked(tok_ids, rt, compute_logits, capture_last_dspark, false, mut cache, mut arena)
+    logits
+}
+
+/// Multi-token expert-coalesced forward pass supporting bounded-LRU SSD expert streaming (`--expert-cache-mb`),
+/// with optional conv-state tracking for O(1) exact DSpark speculative rollback!
+@overflow(wrap)
+pub fn Inkling2Model.forward_batch_verify_tracked_streaming(
+    m: Inkling2Model,
+    tok_ids: [u64],
+    rt: inkling.config.RuntimeConfig,
+    compute_logits: bool,
+    capture_last_dspark: bool,
+    record_convs: bool,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+) -> (Vec<f32>, Vec<inkling.cache.VisitConvState>) needs { std.tasks.Tasks, std.sys.Fs } fails { inkling.safetensors.StError } {
+    let k_toks: u64 = tok_ids.len()
+    let cfg = m.cfg
+    let h: u64 = cfg.hidden_size
+    let eps: f32 = cfg.rms_norm_eps
+    let pos_base: u64 = cache.seq_len
+    let passes: u64 = cache.passes
+    let start: u64 = cfg.core_start
+    let end: u64 = cfg.core_end
+    let n_loop: u64 = end - start
+    let max_blocks: u64 = cfg.num_hidden_layers / cfg.n_layers_per_attn_res_block + 4
+    let nb_stride: u64 = max_blocks * h
+    let msg_stride: u64 = n_loop * 4 * h
+    let top_k: u64 = cfg.num_experts_per_tok
+    let n_conv_slots: u64 = cache.conv_states.len()
+
+    let cap0: u64 = cfg.map_dspark_visit(5, passes)
+    let cap1: u64 = cfg.map_dspark_visit(23, passes)
+    let cap2: u64 = cfg.map_dspark_visit(41, passes)
+    let last_off: u64 = (k_toks - 1) * h
+
+    let step_convs: Vec<inkling.cache.VisitConvState> = if record_convs {
+        let v: Vec<inkling.cache.VisitConvState> = Vec.with_capacity<inkling.cache.VisitConvState>(k_toks * n_conv_slots)
+        for _ in 0u64..k_toks {
+            for s in 0u64..n_conv_slots {
+                v.push(cache.conv_states[s].clone())
+            }
+        }
+        v
+    } else {
+        []
+    }
+
+    let h_batch: Vec<f32> = Vec.filled(k_toks * h, 0.0f32)
+    let pre_loop_h_batch: Vec<f32> = Vec.filled(k_toks * h, 0.0f32)
+    let norm_blocks_batch: Vec<f32> = Vec.filled(k_toks * nb_stride, 0.0f32)
+    let pre_loop_nb_batch: Vec<f32> = Vec.filled(k_toks * nb_stride, 0.0f32)
+    let all_messages_batch: Vec<f32> = Vec.filled(k_toks * msg_stride, 0.0f32)
+    let residual_batch: Vec<f32> = Vec.filled(k_toks * h, 0.0f32)
+    let mlp_in_batch: Vec<f32> = Vec.filled(k_toks * h, 0.0f32)
+    let router_ids_batch: Vec<u64> = Vec.filled(k_toks * top_k, 0u64)
+    let router_wts_batch: Vec<f32> = Vec.filled(k_toks * top_k, 0.0f32)
+    let moe_out_batch: Vec<f32> = Vec.filled(k_toks * h, 0.0f32)
+
+    for t in 0u64..k_toks {
+        m.embed_token_into(tok_ids[t], mut arena.norm_partial, mut h_batch[(t * h)..((t + 1) * h)])
+    }
+
+    let n_blocks: u64 = 0
+    let visit: u64 = 0
+
+    for l_idx in 0u64..start {
+        if capture_last_dspark && visit == cap0 { copy_slice_f32(h_batch[last_off..(last_off + h)], mut arena.captured[0..h]) }
+        n_blocks = run_layer_batch_verify_streaming(
+            m, m.layers[l_idx], l_idx, l_idx, pos_base, k_toks, max_blocks, n_blocks,
+            false, 0, all_messages_batch.view_of(), msg_stride, rt, mut cache, mut arena,
+            mut h_batch, mut norm_blocks_batch, mut residual_batch, mut mlp_in_batch,
+            mut router_ids_batch, mut router_wts_batch, mut moe_out_batch,
+            record_convs, n_conv_slots, mut step_convs,
+        )?
+        visit += 1
+    }
+
+    copy_slice_f32(h_batch.view_of(), mut pre_loop_h_batch)
+    let num_pre_blocks: u64 = n_blocks
+    if num_pre_blocks > 0 { copy_slice_f32(norm_blocks_batch.view_of(), mut pre_loop_nb_batch) }
+
+    for l_idx in start..end {
+        if capture_last_dspark {
+            if visit == cap0 { copy_slice_f32(h_batch[last_off..(last_off + h)], mut arena.captured[0..h]) }
+            if visit == cap1 { copy_slice_f32(h_batch[last_off..(last_off + h)], mut arena.captured[h..(2 * h)]) }
+            if visit == cap2 { copy_slice_f32(h_batch[last_off..(last_off + h)], mut arena.captured[(2 * h)..(3 * h)]) }
+        }
+        n_blocks = run_layer_batch_verify_streaming(
+            m, m.layers[l_idx], l_idx, l_idx, pos_base, k_toks, max_blocks, n_blocks,
+            false, 0, all_messages_batch.view_of(), msg_stride, rt, mut cache, mut arena,
+            mut h_batch, mut norm_blocks_batch, mut residual_batch, mut mlp_in_batch,
+            mut router_ids_batch, mut router_wts_batch, mut moe_out_batch,
+            record_convs, n_conv_slots, mut step_convs,
+        )?
+        visit += 1
+    }
+
+    for p in 1u64..passes {
+        let prev_start_b: u64 = num_pre_blocks + 1
+        let n_prev_blocks: u64 = if n_blocks > prev_start_b { n_blocks - prev_start_b } else { 0 }
+        for t in 0u64..k_toks {
+            let nb_off: u64 = t * nb_stride
+            if n_prev_blocks > 0 {
+                copy_slice_f32(
+                    norm_blocks_batch[(nb_off + prev_start_b * h)..(nb_off + n_blocks * h)],
+                    mut arena.prev_pass_norm_blocks[0..(n_prev_blocks * h)],
+                )
+            }
+            copy_slice_f32(h_batch[(t * h)..((t + 1) * h)], mut arena.prev_pass_h)
+            inkling.kernels.fused_block_attn_res(
+                arena.prev_pass_norm_blocks.view_of(), n_prev_blocks, arena.prev_pass_h.view_of(),
+                mut arena.norm_partial, m.message_queries.view_of(), n_loop * 4, h, eps,
+                mut all_messages_batch[(t * msg_stride)..((t + 1) * msg_stride)],
+            )
+        }
+        copy_slice_f32(pre_loop_h_batch.view_of(), mut h_batch)
+        n_blocks = num_pre_blocks
+        if num_pre_blocks > 0 { copy_slice_f32(pre_loop_nb_batch.view_of(), mut norm_blocks_batch) }
+        for j in 0u64..n_loop {
+            let l_idx: u64 = start + j
+            if capture_last_dspark {
+                if visit == cap1 { copy_slice_f32(h_batch[last_off..(last_off + h)], mut arena.captured[h..(2 * h)]) }
+                if visit == cap2 { copy_slice_f32(h_batch[last_off..(last_off + h)], mut arena.captured[(2 * h)..(3 * h)]) }
+            }
+            let kv_slot: u64 = cfg.visit_to_cache_slot(p, l_idx, cache.share_loop_kv)
+            let conv_slot: u64 = cfg.visit_to_cache_slot(p, l_idx, false)
+            n_blocks = run_layer_batch_verify_streaming(
+                m, m.layers[l_idx], kv_slot, conv_slot, pos_base, k_toks, max_blocks, n_blocks,
+                true, j * 4 * h, all_messages_batch.view_of(), msg_stride, rt, mut cache, mut arena,
+                mut h_batch, mut norm_blocks_batch, mut residual_batch, mut mlp_in_batch,
+                mut router_ids_batch, mut router_wts_batch, mut moe_out_batch,
+                record_convs, n_conv_slots, mut step_convs,
+            )?
+            visit += 1
+        }
+    }
+
+    for l_idx in end..cfg.num_hidden_layers {
+        n_blocks = run_layer_batch_verify_streaming(
+            m, m.layers[l_idx], l_idx, l_idx, pos_base, k_toks, max_blocks, n_blocks,
+            false, 0, all_messages_batch.view_of(), msg_stride, rt, mut cache, mut arena,
+            mut h_batch, mut norm_blocks_batch, mut residual_batch, mut mlp_in_batch,
+            mut router_ids_batch, mut router_wts_batch, mut moe_out_batch,
+            record_convs, n_conv_slots, mut step_convs,
+        )?
+        visit += 1
+    }
+
+    cache.seq_len = pos_base + k_toks
+
+    let v_len: u64 = cfg.unpadded_vocab_size
+    let logits_all: Vec<f32> = if compute_logits { Vec.filled(k_toks * v_len, 0.0f32) } else { [] }
+    let cap: f32 = cfg.final_logit_softcapping
+    let final_norm_batch: Vec<f32> = Vec.filled(k_toks * h, 0.0f32)
+
+    for t in 0u64..k_toks {
+        let nb_off: u64 = t * nb_stride
+        inkling.kernels.fused_block_attn_res(
+            norm_blocks_batch[nb_off..(nb_off + nb_stride)], n_blocks, h_batch[(t * h)..((t + 1) * h)],
+            mut arena.norm_partial, m.final_res_query.view_of(), 1, h, eps, mut arena.final_mixed,
+        )
+        inkling.kernels.rms_norm_weighted(arena.final_mixed.view_of(), m.final_norm.view_of(), eps, mut final_norm_batch[(t * h)..((t + 1) * h)])
+        if capture_last_dspark && t == k_toks - 1 {
+            copy_slice_f32(final_norm_batch[(t * h)..((t + 1) * h)], mut arena.captured[(3 * h)..(4 * h)])
+        }
+    }
+    if compute_logits {
+        inkling.kernels.matmul_dense_batch(m.lm_head, final_norm_batch.view_of(), k_toks, mut logits_all)
+        if cap > 0.0 {
+            let inv_cap: f32 = 1.0 / cap
+            let total_l: u64 = k_toks * v_len
+            for i in 0u64..total_l {
+                let x: f32 = logits_all[i] * inv_cap
+                logits_all[i] = cap * (if rt.use_fast_math { inkling.kernels.fast_tanh(x) } else { std.f32.tanh(x) })
+            }
+        }
+    }
+    (logits_all, step_convs)
+}
+
+pub fn Inkling2Model.forward_batch_verify_streaming(
+    m: Inkling2Model,
+    tok_ids: [u64],
+    rt: inkling.config.RuntimeConfig,
+    compute_logits: bool,
+    capture_last_dspark: bool,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Fs } fails { inkling.safetensors.StError } {
+    let (logits, _) = m.forward_batch_verify_tracked_streaming(tok_ids, rt, compute_logits, capture_last_dspark, false, mut cache, mut arena)?
+    logits
+}
+
+// ============================================================================
+// Safetensors Dual-Schema Checkpoint Loader (Official HF + Transformers Parity)
+// ============================================================================
+
+/// Transposes `[d_rel, rel_extent]` into `[rel_extent, d_rel]` for contiguous SIMD dot products.
+@overflow(wrap)
+priv fn transpose_rel_proj(src: [f32], d_rel: u64, rel_extent: u64) -> Vec<f32> {
+    let dst: Vec<f32> = Vec.filled(rel_extent * d_rel, 0.0f32)
+    for d in 0u64..d_rel {
+        for dist in 0u64..rel_extent {
+            dst[dist * d_rel + d] = src[d * rel_extent + dist]
+        }
+    }
+    dst
+}
+
+/// Loads an Inkling 2 Mini model from a Safetensors byte slice (`ReadMap.view_of()` or `Vec<u8>`).
+/// Automatically detects BOTH:
+/// - **Official Thinking Machines HF checkpoint** (`model.llm.layers.*`, native NVFP4/MXFP8 experts)
+/// - **HuggingFace Transformers checkpoint** (`model.layers.*`, FP32/BF16 experts — e.g. `tiny_ref`)
+pub fn load_from_safetensors(
+    bytes: [u8],
+    cfg: inkling.config.InklingConfig,
+    rt: inkling.config.RuntimeConfig,
+) -> Inkling2Model fails { inkling.safetensors.StError } {
+    let hdr = inkling.safetensors.parse_header(bytes)?
+    let is_official: bool = hdr.contains("model.llm.embed.weight")
+    let h: u64 = cfg.hidden_size
+    let n_layers: u64 = cfg.num_hidden_layers
+    let n_loop: u64 = cfg.num_loop_layers()
+
+    let embed_name: str = if is_official { "model.llm.embed.weight" } else { "model.embed_tokens.weight" }
+    let embed_norm_name: str = if is_official { "model.llm.embed_norm.weight" } else { "model.embed_tokens.embed_norm.weight" }
+    let final_q_name: str = if is_official { "model.llm.attn_res.output_query" } else { "model.final_input.query" }
+    let final_norm_name: str = if is_official { "model.llm.norm.weight" } else { "model.norm.weight" }
+    let lm_head_name: str = if is_official { "model.llm.unembed.weight" } else { "lm_head.weight" }
+
+    let embed_quant: inkling.config.QuantKind = if is_official { inkling.config.QuantKind.BF16 } else { inkling.config.QuantKind.F32 }
+    let embed_tokens = inkling.safetensors.read_dense_matrix(bytes, hdr, embed_name, embed_quant)?
+    let embed_norm = inkling.safetensors.read_tensor_f32(bytes, hdr, embed_norm_name)?
+    let final_res_query = inkling.safetensors.read_tensor_f32(bytes, hdr, final_q_name)?
+    let final_norm = inkling.safetensors.read_tensor_f32(bytes, hdr, final_norm_name)?
+
+    // LM head: slice to `unpadded_vocab_size` rows and quantize to `rt.lm_head_quant`.
+    let lm_raw = inkling.safetensors.read_tensor_f32(bytes, hdr, lm_head_name)?
+    let unpadded: u64 = cfg.unpadded_vocab_size
+    let lm_slice: [f32] = lm_raw[0..(unpadded * h)]
+    let lm_head = match rt.lm_head_quant {
+        .Q8_32 => if h % 32 == 0 { inkling.quant.quantize_dense_q8_32(lm_slice, unpadded, h) } else { inkling.quant.DenseMatrix.F32 { rows: unpadded, cols: h, data: lm_slice.to_vec() } },
+        .Q4_32 => if h % 32 == 0 { inkling.quant.quantize_dense_q4_32(lm_slice, unpadded, h) } else { inkling.quant.DenseMatrix.F32 { rows: unpadded, cols: h, data: lm_slice.to_vec() } },
+        .BF16 => {
+            let b: Vec<u16> = Vec.with_capacity<u16>(lm_slice.len())
+            for i in 0u64..lm_slice.len() { b.push(inkling.quant.f32_to_bf16(lm_slice[i])) }
+            inkling.quant.DenseMatrix.BF16 { rows: unpadded, cols: h, data: b }
+        }
+        _ => inkling.quant.DenseMatrix.F32 { rows: unpadded, cols: h, data: lm_slice.to_vec() },
+    }
+
+    // Message queries: [n_loop, 4, H]
+    let message_queries: Vec<f32> = if is_official {
+        // Official packs [q, mlp] pairs in `middle_cycle_cross_pass_queries` [2*n_loop, H]
+        // and [k, v] pairs in `middle_cycle_cross_pass_kv_queries` [2*n_loop, H]!
+        let qm = inkling.safetensors.read_tensor_f32(bytes, hdr, "model.llm.middle_cycle_cross_pass_queries")?
+        let kv = inkling.safetensors.read_tensor_f32(bytes, hdr, "model.llm.middle_cycle_cross_pass_kv_queries")?
+        let out: Vec<f32> = Vec.filled(n_loop * 4 * h, 0.0f32)
+        for j in 0u64..n_loop {
+            copy_slice_f32(qm[(2 * j * h)..((2 * j + 1) * h)], mut out[(j * 4 * h)..((j * 4 + 1) * h)])
+            copy_slice_f32(kv[(2 * j * h)..((2 * j + 1) * h)], mut out[((j * 4 + 1) * h)..((j * 4 + 2) * h)])
+            copy_slice_f32(kv[((2 * j + 1) * h)..((2 * j + 2) * h)], mut out[((j * 4 + 2) * h)..((j * 4 + 3) * h)])
+            copy_slice_f32(qm[((2 * j + 1) * h)..((2 * j + 2) * h)], mut out[((j * 4 + 3) * h)..((j * 4 + 4) * h)])
+        }
+        out
+    } else {
+        inkling.safetensors.read_tensor_f32(bytes, hdr, "model.message_input.query")?
+    }
+
+    let layers: Vec<DecoderLayerWeights> = Vec.with_capacity<DecoderLayerWeights>(n_layers)
+    for l_idx in 0u64..n_layers {
+        let is_sliding: bool = cfg.is_sliding_layer(l_idx)
+        let is_loop: bool = cfg.is_loop_layer(l_idx)
+        let is_block_boundary: bool = (l_idx % cfg.n_layers_per_attn_res_block) == 0
+        let rel_extent: u64 = if is_sliding { cfg.sliding_window_size } else { cfg.rel_extent }
+        let pfx: str = if is_official { "model.llm.layers.$l_idx" } else { "model.layers.$l_idx" }
+
+        let attn_res_query: Vec<f32> = if l_idx == 0 {
+            []
+        } else if is_official {
+            let qi: u64 = l_idx - 1
+            inkling.safetensors.read_tensor_f32(bytes, hdr, "model.llm.attn_res.attn_queries.$qi")?
+        } else {
+            inkling.safetensors.read_tensor_f32(bytes, hdr, "$pfx.attention_input.query")?
+        }
+
+        let mlp_res_query: Vec<f32> = if is_official {
+            inkling.safetensors.read_tensor_f32(bytes, hdr, "model.llm.attn_res.mlp_queries.$l_idx")?
+        } else {
+            inkling.safetensors.read_tensor_f32(bytes, hdr, "$pfx.mlp_input.query")?
+        }
+
+        let q_input_norm: Vec<f32> = if is_sliding {
+            let nm: str = if is_official { "$pfx.attn_norm.weight" } else { "$pfx.input_layernorm.weight" }
+            inkling.safetensors.read_tensor_f32(bytes, hdr, nm)?
+        } else {
+            let nm: str = if is_official { "$pfx.q_input_norm.weight" } else { "$pfx.q_input_layernorm.weight" }
+            inkling.safetensors.read_tensor_f32(bytes, hdr, nm)?
+        }
+        let k_input_norm: Vec<f32> = if is_sliding {
+            []
+        } else {
+            let nm: str = if is_official { "$pfx.k_input_norm.weight" } else { "$pfx.k_input_layernorm.weight" }
+            inkling.safetensors.read_tensor_f32(bytes, hdr, nm)?
+        }
+        let v_input_norm: Vec<f32> = if is_sliding {
+            []
+        } else {
+            let nm: str = if is_official { "$pfx.v_input_norm.weight" } else { "$pfx.v_input_layernorm.weight" }
+            inkling.safetensors.read_tensor_f32(bytes, hdr, nm)?
+        }
+        let post_attn_norm: Vec<f32> = inkling.safetensors.read_tensor_f32(
+            bytes, hdr, if is_official { "$pfx.mlp_norm.weight" } else { "$pfx.post_attention_layernorm.weight" },
+        )?
+
+        let gate_q: inkling.config.QuantKind = match rt.dense_quant {
+            .F32 => inkling.config.QuantKind.F32
+            .BF16 => inkling.config.QuantKind.F32
+            _ => if cfg.gate_rank >= 32 && (cfg.gate_rank % 32) == 0 { inkling.config.QuantKind.Q8_32 } else { inkling.config.QuantKind.F32 }
+        }
+        let q_gate: Option<MessageGateWeights> = if is_loop {
+            .Some(load_msg_gate(bytes, hdr, pfx, is_official, "attn", "q_message_gate", gate_q)?)
+        } else { .None }
+        let k_gate: Option<MessageGateWeights> = if is_loop {
+            .Some(load_msg_gate(bytes, hdr, pfx, is_official, "k", "k_message_gate", gate_q)?)
+        } else { .None }
+        let v_gate: Option<MessageGateWeights> = if is_loop {
+            .Some(load_msg_gate(bytes, hdr, pfx, is_official, "v", "v_message_gate", gate_q)?)
+        } else { .None }
+        let mlp_gate: Option<MessageGateWeights> = if is_loop {
+            .Some(load_msg_gate(bytes, hdr, pfx, is_official, "mlp", "mlp_message_gate", gate_q)?)
+        } else { .None }
+
+        // Fused [q_proj; gate_proj; r_proj; sink_proj]
+        let qgrs_names: Vec<str> = if is_official {
+            [
+                "$pfx.attn.wq_du.weight",
+                "$pfx.attn.gate_attn.weight",
+                "$pfx.attn.wr_du.weight",
+                "$pfx.attn.attn_sink_proj.weight",
+            ]
+        } else {
+            [
+                "$pfx.self_attn.q_proj.linear.weight",
+                "$pfx.self_attn.o_proj.gate_proj.weight",
+                "$pfx.self_attn.relative_position_bias.linear.weight",
+                "$pfx.self_attn.sink_proj.weight",
+            ]
+        }
+        let qgrs_proj = inkling.safetensors.fuse_dense_matrices(bytes, hdr, qgrs_names, h, rt.dense_quant)?
+        let k_proj = inkling.safetensors.read_dense_matrix(
+            bytes, hdr, if is_official { "$pfx.attn.wk_dv.weight" } else { "$pfx.self_attn.k_proj.linear.weight" }, rt.dense_quant,
+        )?
+        let v_proj = inkling.safetensors.read_dense_matrix(
+            bytes, hdr, if is_official { "$pfx.attn.wv_dv.weight" } else { "$pfx.self_attn.v_proj.linear.weight" }, rt.dense_quant,
+        )?
+        let o_proj = inkling.safetensors.read_dense_matrix(
+            bytes, hdr, if is_official { "$pfx.attn.wo_ud.weight" } else { "$pfx.self_attn.o_proj.linear.weight" }, rt.dense_quant,
+        )?
+
+        let q_clip_scale = inkling.safetensors.read_tensor_f32(
+            bytes, hdr, if is_official { "$pfx.attn.q_l2_clip.scale" } else { "$pfx.self_attn.q_proj.norm.scale" },
+        )?
+        let rel_clip_scale = inkling.safetensors.read_tensor_f32(
+            bytes, hdr, if is_official { "$pfx.attn.rel_l2_clip.scale" } else { "$pfx.self_attn.relative_position_bias.norm.scale" },
+        )?
+        let rel_proj_raw = inkling.safetensors.read_tensor_f32(
+            bytes, hdr, if is_official { "$pfx.attn.rel_logits_proj.proj" } else { "$pfx.self_attn.relative_position_bias.proj" },
+        )?
+        let rel_proj_t = transpose_rel_proj(rel_proj_raw.view_of(), cfg.d_rel, rel_extent)
+
+        let k_conv_w: Vec<f32> = if is_sliding {
+            inkling.safetensors.read_tensor_f32(bytes, hdr, if is_official { "$pfx.attn.k_sconv.weight" } else { "$pfx.self_attn.k_proj.sconv.conv1d.weight" })?
+        } else {
+            inkling.safetensors.read_tensor_f32(bytes, hdr, if is_official { "$pfx.attn.k_sconv.static_w" } else { "$pfx.self_attn.k_proj.sconv.static_weight" })?
+        }
+        let v_conv_w: Vec<f32> = if is_sliding {
+            inkling.safetensors.read_tensor_f32(bytes, hdr, if is_official { "$pfx.attn.v_sconv.weight" } else { "$pfx.self_attn.v_proj.sconv.conv1d.weight" })?
+        } else {
+            inkling.safetensors.read_tensor_f32(bytes, hdr, if is_official { "$pfx.attn.v_sconv.static_w" } else { "$pfx.self_attn.v_proj.sconv.static_weight" })?
+        }
+        let k_conv_dyn_proj: Vec<f32> = if is_sliding {
+            []
+        } else {
+            inkling.safetensors.read_tensor_f32(bytes, hdr, if is_official { "$pfx.attn.k_sconv.weight_proj" } else { "$pfx.self_attn.k_proj.sconv.weight_proj.weight" })?
+        }
+        let v_conv_dyn_proj: Vec<f32> = if is_sliding {
+            []
+        } else {
+            inkling.safetensors.read_tensor_f32(bytes, hdr, if is_official { "$pfx.attn.v_sconv.weight_proj" } else { "$pfx.self_attn.v_proj.sconv.weight_proj.weight" })?
+        }
+        let post_attn_conv_w = inkling.safetensors.read_tensor_f32(
+            bytes, hdr, if is_official { "$pfx.attn_sconv.weight" } else { "$pfx.post_attention_convolution.conv1d.weight" },
+        )?
+        let post_mlp_conv_w = inkling.safetensors.read_tensor_f32(
+            bytes, hdr, if is_official { "$pfx.mlp_sconv.weight" } else { "$pfx.post_mlp_convolution.conv1d.weight" },
+        )?
+
+        let router_weight = inkling.safetensors.read_tensor_f32(bytes, hdr, "$pfx.mlp.gate.weight")?
+        let router_bias = inkling.safetensors.read_tensor_f32(
+            bytes, hdr, if is_official { "$pfx.mlp.gate.bias" } else { "$pfx.mlp.gate.e_score_correction_bias" },
+        )?
+
+        let (experts_w13, experts_w2) = load_layer_experts(bytes, hdr, pfx, is_official, cfg)?
+
+        layers.push(DecoderLayerWeights {
+            layer_idx: l_idx,
+            is_sliding,
+            is_loop,
+            is_block_boundary,
+            rel_extent,
+            attn_res_query,
+            mlp_res_query,
+            q_input_norm,
+            k_input_norm,
+            v_input_norm,
+            post_attn_norm,
+            q_gate,
+            k_gate,
+            v_gate,
+            mlp_gate,
+            qgrs_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            q_clip_scale,
+            rel_clip_scale,
+            rel_proj_t,
+            k_conv_w,
+            v_conv_w,
+            k_conv_dyn_proj,
+            v_conv_dyn_proj,
+            post_attn_conv_w,
+            post_mlp_conv_w,
+            router_weight,
+            router_bias,
+            experts_w13,
+            experts_w2,
+        })
+    }
+
+    Inkling2Model {
+        cfg: cfg.clone(),
+        tables: inkling.quant.QuantTables.build(),
+        embed_tokens,
+        embed_norm,
+        layers,
+        message_queries,
+        final_res_query,
+        final_norm,
+        lm_head,
+    }
+}
+
+priv fn load_msg_gate(
+    bytes: [u8],
+    hdr: inkling.safetensors.SafetensorsHeader,
+    pfx: str,
+    is_official: bool,
+    off_name: str,
+    trf_name: str,
+    gate_quant: inkling.config.QuantKind,
+) -> MessageGateWeights fails { inkling.safetensors.StError } {
+    if is_official {
+        MessageGateWeights {
+            down_proj: inkling.safetensors.read_dense_matrix(bytes, hdr, "$pfx.controllers.$off_name.down_weight", gate_quant)?,
+            forget_proj: inkling.safetensors.read_dense_matrix(bytes, hdr, "$pfx.controllers.$off_name.forget_weight", gate_quant)?,
+            gain_proj: inkling.safetensors.read_dense_matrix(bytes, hdr, "$pfx.controllers.$off_name.gain_weight", gate_quant)?,
+        }
+    } else {
+        MessageGateWeights {
+            down_proj: inkling.safetensors.read_dense_matrix(bytes, hdr, "$pfx.$trf_name.down_proj.weight", gate_quant)?,
+            forget_proj: inkling.safetensors.read_dense_matrix(bytes, hdr, "$pfx.$trf_name.forget_gate_proj.weight", gate_quant)?,
+            gain_proj: inkling.safetensors.read_dense_matrix(bytes, hdr, "$pfx.$trf_name.message_gate_proj.weight", gate_quant)?,
+        }
+    }
+}
+
+priv fn load_layer_experts(
+    bytes: [u8],
+    hdr: inkling.safetensors.SafetensorsHeader,
+    pfx: str,
+    is_official: bool,
+    cfg: inkling.config.InklingConfig,
+) -> (inkling.quant.ExpertWeights, inkling.quant.ExpertWeights) fails { inkling.safetensors.StError } {
+    let n_exp: u64 = cfg.n_routed_experts
+    let h: u64 = cfg.hidden_size
+    let inter: u64 = cfg.intermediate_size
+
+    if is_official {
+        let w13_key: str = "$pfx.mlp.experts.w13_weight"
+        let w2_key: str = "$pfx.mlp.experts.w2_weight"
+        if hdr.contains("${w13_key}_amax") {
+            // Native NVFP4 (layers 0-19)!
+            let p13 = inkling.safetensors.read_tensor_u8(bytes, hdr, w13_key)?
+            let s13 = inkling.safetensors.read_tensor_u8(bytes, hdr, "${w13_key}_scale")?
+            let a13 = inkling.safetensors.read_tensor_f32(bytes, hdr, "${w13_key}_amax")?
+            let d13 = inkling.safetensors.read_tensor_f32(bytes, hdr, "${w13_key}_outer_scale_denominator")?
+            let g13: Vec<f32> = Vec.with_capacity<f32>(n_exp)
+            for e in 0u64..n_exp { g13.push(a13[e] / d13[0]) }
+
+            let p2 = inkling.safetensors.read_tensor_u8(bytes, hdr, w2_key)?
+            let s2 = inkling.safetensors.read_tensor_u8(bytes, hdr, "${w2_key}_scale")?
+            let a2 = inkling.safetensors.read_tensor_f32(bytes, hdr, "${w2_key}_amax")?
+            let d2 = inkling.safetensors.read_tensor_f32(bytes, hdr, "${w2_key}_outer_scale_denominator")?
+            let g2: Vec<f32> = Vec.with_capacity<f32>(n_exp)
+            for e in 0u64..n_exp { g2.push(a2[e] / d2[0]) }
+
+            (
+                inkling.quant.ExpertWeights.NVFP4 {
+                    num_experts: n_exp, rows: 2 * inter, cols: h, interleaved: true,
+                    packed: p13, scales: s13, global_scale: g13,
+                },
+                inkling.quant.ExpertWeights.NVFP4 {
+                    num_experts: n_exp, rows: h, cols: inter, interleaved: false,
+                    packed: p2, scales: s2, global_scale: g2,
+                },
+            )
+        } else {
+            // Native MXFP8 (layers 20-23)!
+            let d13 = inkling.safetensors.read_tensor_u8(bytes, hdr, w13_key)?
+            let s13 = inkling.safetensors.read_tensor_u8(bytes, hdr, "${w13_key}_scale")?
+            let d2 = inkling.safetensors.read_tensor_u8(bytes, hdr, w2_key)?
+            let s2 = inkling.safetensors.read_tensor_u8(bytes, hdr, "${w2_key}_scale")?
+            (
+                inkling.quant.ExpertWeights.MXFP8 {
+                    num_experts: n_exp, rows: 2 * inter, cols: h, interleaved: true,
+                    data: d13, scales: s13,
+                },
+                inkling.quant.ExpertWeights.MXFP8 {
+                    num_experts: n_exp, rows: h, cols: inter, interleaved: false,
+                    data: d2, scales: s2,
+                },
+            )
+        }
+    } else {
+        // Transformers checkpoint (`gate_up_proj` [E, 2*inter, H], `down_proj` [E, H, inter])
+        let d13 = inkling.safetensors.read_tensor_f32(bytes, hdr, "$pfx.mlp.experts.gate_up_proj")?
+        let d2 = inkling.safetensors.read_tensor_f32(bytes, hdr, "$pfx.mlp.experts.down_proj")?
+        (
+            inkling.quant.ExpertWeights.F32 {
+                num_experts: n_exp, rows: 2 * inter, cols: h, interleaved: false, data: d13,
+            },
+            inkling.quant.ExpertWeights.F32 {
+                num_experts: n_exp, rows: h, cols: inter, interleaved: false, data: d2,
+            },
+        )
+    }
+}
+
+/// Loads an Inkling 2 Mini model directly from a Hugging Face checkpoint directory
+/// supporting BOTH multi-shard `model.safetensors.index.json` and single-file `model.safetensors`!
+pub fn load_from_model_dir(
+    model_dir: str,
+    cfg: inkling.config.InklingConfig,
+    rt: inkling.config.RuntimeConfig,
+) -> Inkling2Model needs { std.sys.Fs } fails { inkling.safetensors.StError } {
+    let idx = inkling.safetensors.CheckpointIndex.open_dir(model_dir)?
+    let is_official: bool = idx.contains("model.llm.embed.weight")
+    let h: u64 = cfg.hidden_size
+    let n_layers: u64 = cfg.num_hidden_layers
+    let n_loop: u64 = cfg.num_loop_layers()
+
+    let embed_name: str = if is_official { "model.llm.embed.weight" } else { "model.embed_tokens.weight" }
+    let embed_norm_name: str = if is_official { "model.llm.embed_norm.weight" } else { "model.embed_tokens.embed_norm.weight" }
+    let final_q_name: str = if is_official { "model.llm.attn_res.output_query" } else { "model.final_input.query" }
+    let final_norm_name: str = if is_official { "model.llm.norm.weight" } else { "model.norm.weight" }
+    let lm_head_name: str = if is_official { "model.llm.unembed.weight" } else { "lm_head.weight" }
+
+    let embed_quant: inkling.config.QuantKind = if is_official { inkling.config.QuantKind.BF16 } else { inkling.config.QuantKind.F32 }
+    let embed_tokens = idx.read_dense_matrix(embed_name, embed_quant)?
+    let embed_norm = idx.read_tensor_f32(embed_norm_name)?
+    let final_res_query = idx.read_tensor_f32(final_q_name)?
+    let final_norm = idx.read_tensor_f32(final_norm_name)?
+
+    let lm_raw = idx.read_tensor_f32(lm_head_name)?
+    let unpadded: u64 = cfg.unpadded_vocab_size
+    let lm_slice: [f32] = lm_raw[0..(unpadded * h)]
+    let lm_head = match rt.lm_head_quant {
+        .Q8_32 => if h % 32 == 0 { inkling.quant.quantize_dense_q8_32(lm_slice, unpadded, h) } else { inkling.quant.DenseMatrix.F32 { rows: unpadded, cols: h, data: lm_slice.to_vec() } },
+        .Q4_32 => if h % 32 == 0 { inkling.quant.quantize_dense_q4_32(lm_slice, unpadded, h) } else { inkling.quant.DenseMatrix.F32 { rows: unpadded, cols: h, data: lm_slice.to_vec() } },
+        .BF16 => {
+            let b: Vec<u16> = Vec.with_capacity<u16>(lm_slice.len())
+            for i in 0u64..lm_slice.len() { b.push(inkling.quant.f32_to_bf16(lm_slice[i])) }
+            inkling.quant.DenseMatrix.BF16 { rows: unpadded, cols: h, data: b }
+        }
+        _ => inkling.quant.DenseMatrix.F32 { rows: unpadded, cols: h, data: lm_slice.to_vec() },
+    }
+
+    let message_queries: Vec<f32> = if is_official {
+        let qm = idx.read_tensor_f32("model.llm.middle_cycle_cross_pass_queries")?
+        let kv = idx.read_tensor_f32("model.llm.middle_cycle_cross_pass_kv_queries")?
+        let out: Vec<f32> = Vec.filled(n_loop * 4 * h, 0.0f32)
+        for j in 0u64..n_loop {
+            copy_slice_f32(qm[(2 * j * h)..((2 * j + 1) * h)], mut out[(j * 4 * h)..((j * 4 + 1) * h)])
+            copy_slice_f32(kv[(2 * j * h)..((2 * j + 1) * h)], mut out[((j * 4 + 1) * h)..((j * 4 + 2) * h)])
+            copy_slice_f32(kv[((2 * j + 1) * h)..((2 * j + 2) * h)], mut out[((j * 4 + 2) * h)..((j * 4 + 3) * h)])
+            copy_slice_f32(qm[((2 * j + 1) * h)..((2 * j + 2) * h)], mut out[((j * 4 + 3) * h)..((j * 4 + 4) * h)])
+        }
+        out
+    } else {
+        idx.read_tensor_f32("model.message_input.query")?
+    }
+
+    let layers: Vec<DecoderLayerWeights> = Vec.with_capacity<DecoderLayerWeights>(n_layers)
+    for l_idx in 0u64..n_layers {
+        let is_sliding: bool = cfg.is_sliding_layer(l_idx)
+        let is_loop: bool = cfg.is_loop_layer(l_idx)
+        let is_block_boundary: bool = (l_idx % cfg.n_layers_per_attn_res_block) == 0
+        let rel_extent: u64 = if is_sliding { cfg.sliding_window_size } else { cfg.rel_extent }
+        let pfx: str = if is_official { "model.llm.layers.$l_idx" } else { "model.layers.$l_idx" }
+
+        let attn_res_query: Vec<f32> = if l_idx == 0 {
+            []
+        } else if is_official {
+            let qi: u64 = l_idx - 1
+            idx.read_tensor_f32("model.llm.attn_res.attn_queries.$qi")?
+        } else {
+            idx.read_tensor_f32("$pfx.attention_input.query")?
+        }
+        let mlp_res_query: Vec<f32> = if is_official {
+            idx.read_tensor_f32("model.llm.attn_res.mlp_queries.$l_idx")?
+        } else {
+            idx.read_tensor_f32("$pfx.mlp_input.query")?
+        }
+
+        let q_input_norm: Vec<f32> = if is_sliding {
+            idx.read_tensor_f32(if is_official { "$pfx.attn_norm.weight" } else { "$pfx.input_layernorm.weight" })?
+        } else {
+            idx.read_tensor_f32(if is_official { "$pfx.q_input_norm.weight" } else { "$pfx.q_input_layernorm.weight" })?
+        }
+        let k_input_norm: Vec<f32> = if is_sliding {
+            []
+        } else {
+            idx.read_tensor_f32(if is_official { "$pfx.k_input_norm.weight" } else { "$pfx.k_input_layernorm.weight" })?
+        }
+        let v_input_norm: Vec<f32> = if is_sliding {
+            []
+        } else {
+            idx.read_tensor_f32(if is_official { "$pfx.v_input_norm.weight" } else { "$pfx.v_input_layernorm.weight" })?
+        }
+        let post_attn_norm: Vec<f32> = idx.read_tensor_f32(
+            if is_official { "$pfx.mlp_norm.weight" } else { "$pfx.post_attention_layernorm.weight" },
+        )?
+
+        let gate_q: inkling.config.QuantKind = match rt.dense_quant {
+            .F32 => inkling.config.QuantKind.F32
+            .BF16 => inkling.config.QuantKind.F32
+            _ => if cfg.gate_rank >= 32 && (cfg.gate_rank % 32) == 0 { inkling.config.QuantKind.Q8_32 } else { inkling.config.QuantKind.F32 }
+        }
+        let q_gate: Option<MessageGateWeights> = if is_loop {
+            .Some(load_msg_gate_idx(idx, pfx, is_official, "attn", "q_message_gate", gate_q)?)
+        } else { .None }
+        let k_gate: Option<MessageGateWeights> = if is_loop {
+            .Some(load_msg_gate_idx(idx, pfx, is_official, "k", "k_message_gate", gate_q)?)
+        } else { .None }
+        let v_gate: Option<MessageGateWeights> = if is_loop {
+            .Some(load_msg_gate_idx(idx, pfx, is_official, "v", "v_message_gate", gate_q)?)
+        } else { .None }
+        let mlp_gate: Option<MessageGateWeights> = if is_loop {
+            .Some(load_msg_gate_idx(idx, pfx, is_official, "mlp", "mlp_message_gate", gate_q)?)
+        } else { .None }
+
+        let qgrs_names: Vec<str> = if is_official {
+            [
+                "$pfx.attn.wq_du.weight",
+                "$pfx.attn.gate_attn.weight",
+                "$pfx.attn.wr_du.weight",
+                "$pfx.attn.attn_sink_proj.weight",
+            ]
+        } else {
+            [
+                "$pfx.self_attn.q_proj.linear.weight",
+                "$pfx.self_attn.o_proj.gate_proj.weight",
+                "$pfx.self_attn.relative_position_bias.linear.weight",
+                "$pfx.self_attn.sink_proj.weight",
+            ]
+        }
+        let qgrs_proj = idx.fuse_dense_matrices(qgrs_names, h, rt.dense_quant)?
+        let k_proj = idx.read_dense_matrix(
+            if is_official { "$pfx.attn.wk_dv.weight" } else { "$pfx.self_attn.k_proj.linear.weight" }, rt.dense_quant,
+        )?
+        let v_proj = idx.read_dense_matrix(
+            if is_official { "$pfx.attn.wv_dv.weight" } else { "$pfx.self_attn.v_proj.linear.weight" }, rt.dense_quant,
+        )?
+        let o_proj = idx.read_dense_matrix(
+            if is_official { "$pfx.attn.wo_ud.weight" } else { "$pfx.self_attn.o_proj.linear.weight" }, rt.dense_quant,
+        )?
+
+        let q_clip_scale = idx.read_tensor_f32(
+            if is_official { "$pfx.attn.q_l2_clip.scale" } else { "$pfx.self_attn.q_proj.norm.scale" },
+        )?
+        let rel_clip_scale = idx.read_tensor_f32(
+            if is_official { "$pfx.attn.rel_l2_clip.scale" } else { "$pfx.self_attn.relative_position_bias.norm.scale" },
+        )?
+        let rel_proj_raw = idx.read_tensor_f32(
+            if is_official { "$pfx.attn.rel_logits_proj.proj" } else { "$pfx.self_attn.relative_position_bias.proj" },
+        )?
+        let rel_proj_t = transpose_rel_proj(rel_proj_raw.view_of(), cfg.d_rel, rel_extent)
+
+        let k_conv_w: Vec<f32> = if is_sliding {
+            idx.read_tensor_f32(if is_official { "$pfx.attn.k_sconv.weight" } else { "$pfx.self_attn.k_proj.sconv.conv1d.weight" })?
+        } else {
+            idx.read_tensor_f32(if is_official { "$pfx.attn.k_sconv.static_w" } else { "$pfx.self_attn.k_proj.sconv.static_weight" })?
+        }
+        let v_conv_w: Vec<f32> = if is_sliding {
+            idx.read_tensor_f32(if is_official { "$pfx.attn.v_sconv.weight" } else { "$pfx.self_attn.v_proj.sconv.conv1d.weight" })?
+        } else {
+            idx.read_tensor_f32(if is_official { "$pfx.attn.v_sconv.static_w" } else { "$pfx.self_attn.v_proj.sconv.static_weight" })?
+        }
+        let k_conv_dyn_proj: Vec<f32> = if is_sliding {
+            []
+        } else {
+            idx.read_tensor_f32(if is_official { "$pfx.attn.k_sconv.weight_proj" } else { "$pfx.self_attn.k_proj.sconv.weight_proj.weight" })?
+        }
+        let v_conv_dyn_proj: Vec<f32> = if is_sliding {
+            []
+        } else {
+            idx.read_tensor_f32(if is_official { "$pfx.attn.v_sconv.weight_proj" } else { "$pfx.self_attn.v_proj.sconv.weight_proj.weight" })?
+        }
+        let post_attn_conv_w = idx.read_tensor_f32(
+            if is_official { "$pfx.attn_sconv.weight" } else { "$pfx.post_attention_convolution.conv1d.weight" },
+        )?
+        let post_mlp_conv_w = idx.read_tensor_f32(
+            if is_official { "$pfx.mlp_sconv.weight" } else { "$pfx.post_mlp_convolution.conv1d.weight" },
+        )?
+
+        let router_weight = idx.read_tensor_f32("$pfx.mlp.gate.weight")?
+        let router_bias = idx.read_tensor_f32(
+            if is_official { "$pfx.mlp.gate.bias" } else { "$pfx.mlp.gate.e_score_correction_bias" },
+        )?
+
+        let (experts_w13, experts_w2) = load_layer_experts_idx(idx, pfx, is_official, cfg, rt.expert_cache_mb > 0)?
+
+        layers.push(DecoderLayerWeights {
+            layer_idx: l_idx,
+            is_sliding,
+            is_loop,
+            is_block_boundary,
+            rel_extent,
+            attn_res_query,
+            mlp_res_query,
+            q_input_norm,
+            k_input_norm,
+            v_input_norm,
+            post_attn_norm,
+            q_gate,
+            k_gate,
+            v_gate,
+            mlp_gate,
+            qgrs_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            q_clip_scale,
+            rel_clip_scale,
+            rel_proj_t,
+            k_conv_w,
+            v_conv_w,
+            k_conv_dyn_proj,
+            v_conv_dyn_proj,
+            post_attn_conv_w,
+            post_mlp_conv_w,
+            router_weight,
+            router_bias,
+            experts_w13,
+            experts_w2,
+        })
+    }
+
+    Inkling2Model {
+        cfg: cfg.clone(),
+        tables: inkling.quant.QuantTables.build(),
+        embed_tokens,
+        embed_norm,
+        layers,
+        message_queries,
+        final_res_query,
+        final_norm,
+        lm_head,
+    }
+}
+
+priv fn load_msg_gate_idx(
+    idx: inkling.safetensors.CheckpointIndex,
+    pfx: str,
+    is_official: bool,
+    off_name: str,
+    trf_name: str,
+    gate_quant: inkling.config.QuantKind,
+) -> MessageGateWeights needs { std.sys.Fs } fails { inkling.safetensors.StError } {
+    if is_official {
+        MessageGateWeights {
+            down_proj: idx.read_dense_matrix("$pfx.controllers.$off_name.down_weight", gate_quant)?,
+            forget_proj: idx.read_dense_matrix("$pfx.controllers.$off_name.forget_weight", gate_quant)?,
+            gain_proj: idx.read_dense_matrix("$pfx.controllers.$off_name.gain_weight", gate_quant)?,
+        }
+    } else {
+        MessageGateWeights {
+            down_proj: idx.read_dense_matrix("$pfx.$trf_name.down_proj.weight", gate_quant)?,
+            forget_proj: idx.read_dense_matrix("$pfx.$trf_name.forget_gate_proj.weight", gate_quant)?,
+            gain_proj: idx.read_dense_matrix("$pfx.$trf_name.message_gate_proj.weight", gate_quant)?,
+        }
+    }
+}
+
+priv fn load_layer_experts_idx(
+    idx: inkling.safetensors.CheckpointIndex,
+    pfx: str,
+    is_official: bool,
+    cfg: inkling.config.InklingConfig,
+    stream_experts: bool,
+) -> (inkling.quant.ExpertWeights, inkling.quant.ExpertWeights) needs { std.sys.Fs } fails { inkling.safetensors.StError } {
+    let n_exp: u64 = cfg.n_routed_experts
+    let h: u64 = cfg.hidden_size
+    let inter: u64 = cfg.intermediate_size
+
+    if is_official {
+        let w13_key: str = "$pfx.mlp.experts.w13_weight"
+        let w2_key: str = "$pfx.mlp.experts.w2_weight"
+        let is_nvfp4: bool = idx.contains("${w13_key}_amax")
+        if stream_experts {
+            let loc_w13 = idx.tensor_loc(w13_key)?
+            let loc_s13 = idx.tensor_loc("${w13_key}_scale")?
+            let loc_w2 = idx.tensor_loc(w2_key)?
+            let loc_s2 = idx.tensor_loc("${w2_key}_scale")?
+            let g13: Vec<f32> = if is_nvfp4 {
+                let a13 = idx.read_tensor_f32("${w13_key}_amax")?
+                let d13 = idx.read_tensor_f32("${w13_key}_outer_scale_denominator")?
+                let g: Vec<f32> = Vec.with_capacity<f32>(n_exp)
+                for e in 0u64..n_exp { g.push(a13[e] / d13[0]) }
+                g
+            } else { [] }
+            let g2: Vec<f32> = if is_nvfp4 {
+                let a2 = idx.read_tensor_f32("${w2_key}_amax")?
+                let d2 = idx.read_tensor_f32("${w2_key}_outer_scale_denominator")?
+                let g: Vec<f32> = Vec.with_capacity<f32>(n_exp)
+                for e in 0u64..n_exp { g.push(a2[e] / d2[0]) }
+                g
+            } else { [] }
+            (
+                inkling.quant.ExpertWeights.DiskStreamed {
+                    num_experts: n_exp, rows: 2 * inter, cols: h, interleaved: true, is_mxfp8: !is_nvfp4,
+                    shard_path_w: loc_w13.shard_path, w_base_off: loc_w13.file_offset, w_expert_bytes: loc_w13.nbytes / n_exp,
+                    shard_path_s: loc_s13.shard_path, s_base_off: loc_s13.file_offset, s_expert_bytes: loc_s13.nbytes / n_exp,
+                    global_scale: g13,
+                },
+                inkling.quant.ExpertWeights.DiskStreamed {
+                    num_experts: n_exp, rows: h, cols: inter, interleaved: false, is_mxfp8: !is_nvfp4,
+                    shard_path_w: loc_w2.shard_path, w_base_off: loc_w2.file_offset, w_expert_bytes: loc_w2.nbytes / n_exp,
+                    shard_path_s: loc_s2.shard_path, s_base_off: loc_s2.file_offset, s_expert_bytes: loc_s2.nbytes / n_exp,
+                    global_scale: g2,
+                },
+            )
+        } else if is_nvfp4 {
+            let p13 = idx.read_tensor_u8(w13_key)?
+            let s13 = idx.read_tensor_u8("${w13_key}_scale")?
+            let a13 = idx.read_tensor_f32("${w13_key}_amax")?
+            let d13 = idx.read_tensor_f32("${w13_key}_outer_scale_denominator")?
+            let g13: Vec<f32> = Vec.with_capacity<f32>(n_exp)
+            for e in 0u64..n_exp { g13.push(a13[e] / d13[0]) }
+
+            let p2 = idx.read_tensor_u8(w2_key)?
+            let s2 = idx.read_tensor_u8("${w2_key}_scale")?
+            let a2 = idx.read_tensor_f32("${w2_key}_amax")?
+            let d2 = idx.read_tensor_f32("${w2_key}_outer_scale_denominator")?
+            let g2: Vec<f32> = Vec.with_capacity<f32>(n_exp)
+            for e in 0u64..n_exp { g2.push(a2[e] / d2[0]) }
+
+            (
+                inkling.quant.ExpertWeights.NVFP4 {
+                    num_experts: n_exp, rows: 2 * inter, cols: h, interleaved: true,
+                    packed: p13, scales: s13, global_scale: g13,
+                },
+                inkling.quant.ExpertWeights.NVFP4 {
+                    num_experts: n_exp, rows: h, cols: inter, interleaved: false,
+                    packed: p2, scales: s2, global_scale: g2,
+                },
+            )
+        } else {
+            let d13 = idx.read_tensor_u8(w13_key)?
+            let s13 = idx.read_tensor_u8("${w13_key}_scale")?
+            let d2 = idx.read_tensor_u8(w2_key)?
+            let s2 = idx.read_tensor_u8("${w2_key}_scale")?
+            (
+                inkling.quant.ExpertWeights.MXFP8 {
+                    num_experts: n_exp, rows: 2 * inter, cols: h, interleaved: true,
+                    data: d13, scales: s13,
+                },
+                inkling.quant.ExpertWeights.MXFP8 {
+                    num_experts: n_exp, rows: h, cols: inter, interleaved: false,
+                    data: d2, scales: s2,
+                },
+            )
+        }
+    } else {
+        let d13 = idx.read_tensor_f32("$pfx.mlp.experts.gate_up_proj")?
+        let d2 = idx.read_tensor_f32("$pfx.mlp.experts.down_proj")?
+        (
+            inkling.quant.ExpertWeights.F32 {
+                num_experts: n_exp, rows: 2 * inter, cols: h, interleaved: false, data: d13,
+            },
+            inkling.quant.ExpertWeights.F32 {
+                num_experts: n_exp, rows: h, cols: inter, interleaved: false, data: d2,
+            },
+        )
+    }
+}
+
+// ============================================================================
+// Synthetic Full-Width Inkling 2 Mini Builder for Benchmarking
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn xorshift_f32(mut state: u64, scale: f32) -> (u64, f32) {
+    state ^= state << 13
+    state ^= state >> 7
+    state ^= state << 17
+    let u: f32 = ((state & 0xFFFF).to_f32() / 32768.0) - 1.0
+    (state, u * scale)
+}
+
+@overflow(wrap)
+priv fn synth_dense(rows: u64, cols: u64, quant: inkling.config.QuantKind, mut seed: u64) -> (u64, inkling.quant.DenseMatrix) {
+    let sc: f32 = 1.0 / std.f32.sqrt(cols.to_f32())
+    match quant {
+        .Q8_32 => {
+            let ng: u64 = cols / 32
+            let data: Vec<i8> = Vec.filled(rows * cols, 0i8)
+            let scales: Vec<f32> = Vec.filled(rows * ng, sc / 127.0)
+            for i in 0u64..(rows * cols) {
+                seed ^= seed << 13
+                seed ^= seed >> 7
+                seed ^= seed << 17
+                data[i] = ((seed & 0xFF).to_i32() - 128).to_i8()
+            }
+            (seed, inkling.quant.DenseMatrix.Q8_32 { rows, cols, data, scales })
+        }
+        .Q4_32 => {
+            let ng: u64 = cols / 32
+            let half: u64 = cols / 2
+            let data: Vec<u8> = Vec.filled(rows * half, 0u8)
+            let scales: Vec<f32> = Vec.filled(rows * ng, sc / 7.0)
+            for i in 0u64..(rows * half) {
+                seed ^= seed << 13
+                seed ^= seed >> 7
+                seed ^= seed << 17
+                data[i] = (seed & 0xFF).to_u8()
+            }
+            (seed, inkling.quant.DenseMatrix.Q4_32 { rows, cols, data, scales })
+        }
+        .BF16 => {
+            let data: Vec<u16> = Vec.filled(rows * cols, 0u16)
+            for i in 0u64..(rows * cols) {
+                let (ns, v) = xorshift_f32(mut seed, sc)
+                seed = ns
+                data[i] = inkling.quant.f32_to_bf16(v)
+            }
+            (seed, inkling.quant.DenseMatrix.BF16 { rows, cols, data })
+        }
+        _ => {
+            let data: Vec<f32> = Vec.filled(rows * cols, 0.0f32)
+            for i in 0u64..(rows * cols) {
+                let (ns, v) = xorshift_f32(mut seed, sc)
+                seed = ns
+                data[i] = v
+            }
+            (seed, inkling.quant.DenseMatrix.F32 { rows, cols, data })
+        }
+    }
+}
+
+/// Builds a synthetic Inkling 2 Mini model with realistic weights in native NVFP4 / MXFP8 / Q8 / Q4 / F32
+/// directly in memory (fast, deterministic, fits inside VM RAM for full-width 2304/128-expert benchmarks!).
+@overflow(wrap)
+pub fn build_synthetic_model(
+    cfg: inkling.config.InklingConfig,
+    rt: inkling.config.RuntimeConfig,
+    use_native_nvfp4: bool,
+) -> Inkling2Model {
+    let seed: u64 = 0x123456789ABCDEF1
+    let h: u64 = cfg.hidden_size
+    let n_q: u64 = cfg.num_attention_heads
+    let n_kv: u64 = cfg.num_key_value_heads
+    let hd: u64 = cfg.head_dim
+    let q_dim: u64 = n_q * hd
+    let kv_dim: u64 = n_kv * hd
+    let r_dim: u64 = n_q * cfg.d_rel
+    let n_loop: u64 = cfg.num_loop_layers()
+
+    let (s1, embed_tokens) = synth_dense(cfg.vocab_size, h, inkling.config.QuantKind.BF16, mut seed)
+    seed = s1
+    let (s2, lm_head) = synth_dense(cfg.unpadded_vocab_size, h, rt.lm_head_quant, mut seed)
+    seed = s2
+
+    let embed_norm: Vec<f32> = Vec.filled(h, 1.0f32)
+    let final_res_query: Vec<f32> = Vec.filled(h, 0.05f32)
+    let final_norm: Vec<f32> = Vec.filled(h, 1.0f32)
+    let message_queries: Vec<f32> = Vec.filled(n_loop * 4 * h, 0.02f32)
+
+    let layers: Vec<DecoderLayerWeights> = Vec.with_capacity<DecoderLayerWeights>(cfg.num_hidden_layers)
+    for l_idx in 0u64..cfg.num_hidden_layers {
+        let is_sliding: bool = cfg.is_sliding_layer(l_idx)
+        let is_loop: bool = cfg.is_loop_layer(l_idx)
+        let is_block_boundary: bool = (l_idx % cfg.n_layers_per_attn_res_block) == 0
+        let rel_extent: u64 = if is_sliding { cfg.sliding_window_size } else { cfg.rel_extent }
+
+        let (sq, qgrs_proj) = synth_dense(q_dim + q_dim + r_dim + n_q, h, rt.dense_quant, mut seed)
+        seed = sq
+        let (sk, k_proj) = synth_dense(kv_dim, h, rt.dense_quant, mut seed)
+        seed = sk
+        let (sv, v_proj) = synth_dense(kv_dim, h, rt.dense_quant, mut seed)
+        seed = sv
+        let (so, o_proj) = synth_dense(h, q_dim, rt.dense_quant, mut seed)
+        seed = so
+
+        let is_mxfp8_layer: bool = l_idx + 4 >= cfg.num_hidden_layers && cfg.num_hidden_layers >= 8
+        let n_exp: u64 = cfg.n_routed_experts
+        let inter: u64 = cfg.intermediate_size
+
+        let (w13, w2) = if use_native_nvfp4 && !is_mxfp8_layer {
+            let p13: Vec<u8> = Vec.filled(n_exp * 2 * inter * (h / 2), 0x21u8)
+            let s13: Vec<u8> = Vec.filled(n_exp * 2 * inter * (h / 16), 0x38u8)
+            let g13: Vec<f32> = Vec.filled(n_exp, 0.01f32)
+            let p2: Vec<u8> = Vec.filled(n_exp * h * (inter / 2), 0x91u8)
+            let s2e: Vec<u8> = Vec.filled(n_exp * h * (inter / 16), 0x38u8)
+            let g2: Vec<f32> = Vec.filled(n_exp, 0.01f32)
+            (
+                inkling.quant.ExpertWeights.NVFP4 { num_experts: n_exp, rows: 2 * inter, cols: h, interleaved: true, packed: p13, scales: s13, global_scale: g13 },
+                inkling.quant.ExpertWeights.NVFP4 { num_experts: n_exp, rows: h, cols: inter, interleaved: false, packed: p2, scales: s2e, global_scale: g2 },
+            )
+        } else if use_native_nvfp4 && is_mxfp8_layer {
+            let d13: Vec<u8> = Vec.filled(n_exp * 2 * inter * h, 0x30u8)
+            let s13: Vec<u8> = Vec.filled(n_exp * 2 * inter * (h / 32), 124u8)
+            let d2: Vec<u8> = Vec.filled(n_exp * h * inter, 0xB0u8)
+            let s2e: Vec<u8> = Vec.filled(n_exp * h * (inter / 32), 124u8)
+            (
+                inkling.quant.ExpertWeights.MXFP8 { num_experts: n_exp, rows: 2 * inter, cols: h, interleaved: true, data: d13, scales: s13 },
+                inkling.quant.ExpertWeights.MXFP8 { num_experts: n_exp, rows: h, cols: inter, interleaved: false, data: d2, scales: s2e },
+            )
+        } else {
+            let d13: Vec<f32> = Vec.filled(n_exp * 2 * inter * h, 0.02f32)
+            let d2: Vec<f32> = Vec.filled(n_exp * h * inter, -0.02f32)
+            (
+                inkling.quant.ExpertWeights.F32 { num_experts: n_exp, rows: 2 * inter, cols: h, interleaved: false, data: d13 },
+                inkling.quant.ExpertWeights.F32 { num_experts: n_exp, rows: h, cols: inter, interleaved: false, data: d2 },
+            )
+        }
+
+        let gate_q: inkling.config.QuantKind = match rt.dense_quant {
+            .F32 => inkling.config.QuantKind.F32
+            .BF16 => inkling.config.QuantKind.F32
+            _ => if cfg.gate_rank >= 32 && (cfg.gate_rank % 32) == 0 { inkling.config.QuantKind.Q8_32 } else { inkling.config.QuantKind.F32 }
+        }
+        let q_gate: Option<MessageGateWeights> = if is_loop { .Some(make_synth_gate(h, cfg.gate_rank, gate_q)) } else { .None }
+        let k_gate: Option<MessageGateWeights> = if is_loop { .Some(make_synth_gate(h, cfg.gate_rank, gate_q)) } else { .None }
+        let v_gate: Option<MessageGateWeights> = if is_loop { .Some(make_synth_gate(h, cfg.gate_rank, gate_q)) } else { .None }
+        let mlp_gate: Option<MessageGateWeights> = if is_loop { .Some(make_synth_gate(h, cfg.gate_rank, gate_q)) } else { .None }
+
+        let router_w: Vec<f32> = Vec.filled(n_exp * h, 0.0f32)
+        for e in 0u64..n_exp {
+            router_w[e * h + (e % h)] = 0.25 + (e.to_f32() * 0.001)
+        }
+
+        layers.push(DecoderLayerWeights {
+            layer_idx: l_idx,
+            is_sliding,
+            is_loop,
+            is_block_boundary,
+            rel_extent,
+            attn_res_query: if l_idx == 0 { [] } else if is_sliding { Vec.filled(h, 0.05f32) } else { Vec.filled(3 * h, 0.05f32) },
+            mlp_res_query: Vec.filled(h, 0.05f32),
+            q_input_norm: Vec.filled(h, 1.0f32),
+            k_input_norm: if is_sliding { [] } else { Vec.filled(h, 1.0f32) },
+            v_input_norm: if is_sliding { [] } else { Vec.filled(h, 1.0f32) },
+            post_attn_norm: Vec.filled(h, 1.0f32),
+            q_gate,
+            k_gate,
+            v_gate,
+            mlp_gate,
+            qgrs_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            q_clip_scale: Vec.filled(q_dim, 1.0f32),
+            rel_clip_scale: Vec.filled(r_dim, 1.0f32),
+            rel_proj_t: Vec.filled(rel_extent * cfg.d_rel, 0.01f32),
+            k_conv_w: Vec.filled(kv_dim * cfg.sconv_kernel_size, 0.1f32),
+            v_conv_w: Vec.filled(kv_dim * cfg.sconv_kernel_size, 0.1f32),
+            k_conv_dyn_proj: if is_sliding { [] } else { Vec.filled(n_kv * cfg.sconv_kernel_size * h, 0.01f32) },
+            v_conv_dyn_proj: if is_sliding { [] } else { Vec.filled(n_kv * cfg.sconv_kernel_size * h, 0.01f32) },
+            post_attn_conv_w: Vec.filled(h * cfg.sconv_kernel_size, 0.1f32),
+            post_mlp_conv_w: Vec.filled(h * cfg.sconv_kernel_size, 0.1f32),
+            router_weight: router_w,
+            router_bias: Vec.filled(n_exp, 0.0f32),
+            experts_w13: w13,
+            experts_w2: w2,
+        })
+    }
+
+    Inkling2Model {
+        cfg: cfg.clone(),
+        tables: inkling.quant.QuantTables.build(),
+        embed_tokens,
+        embed_norm,
+        layers,
+        message_queries,
+        final_res_query,
+        final_norm,
+        lm_head,
+    }
+}
+
+priv fn make_synth_gate(h: u64, rank: u64, qk: inkling.config.QuantKind) -> MessageGateWeights {
+    let seed: u64 = 0xCAFEBABE12345678
+    let (s1, dp) = synth_dense(rank, 2 * h, qk, mut seed)
+    seed = s1
+    let (s2, fp) = synth_dense(h, rank, qk, mut seed)
+    seed = s2
+    let (_, gp) = synth_dense(h, rank, qk, mut seed)
+    MessageGateWeights {
+        down_proj: dp,
+        forget_proj: fp,
+        gain_proj: gp,
+    }
+}

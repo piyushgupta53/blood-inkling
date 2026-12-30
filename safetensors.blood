@@ -1,0 +1,597 @@
+namespace inkling.safetensors
+
+/// Supported Safetensors tensor element types.
+@derive(Copy, Eq, Show)
+pub enum StDType {
+    F32
+    BF16
+    F16
+    U8
+    F8_E4M3
+    I64
+    I32
+    Unknown
+}
+
+pub struct TensorMeta {
+    pub dtype: StDType
+    pub shape: Vec<u64>
+    pub offset_start: u64
+    pub offset_end: u64
+}
+
+pub struct SafetensorsHeader {
+    pub data_base: u64
+    pub tensors: Map<str, TensorMeta>
+}
+
+pub enum StError {
+    TooShort
+    BadHeader { msg: str }
+    MissingTensor { name: str }
+    BadDType { name: str }
+    Io { msg: str }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_u64_le(bytes: [u8], off: u64) -> u64 {
+    bytes[off].to_u64()
+        | (bytes[off + 1].to_u64() << 8)
+        | (bytes[off + 2].to_u64() << 16)
+        | (bytes[off + 3].to_u64() << 24)
+        | (bytes[off + 4].to_u64() << 32)
+        | (bytes[off + 5].to_u64() << 40)
+        | (bytes[off + 6].to_u64() << 48)
+        | (bytes[off + 7].to_u64() << 56)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1].to_u32() << 8)
+        | (bytes[off + 2].to_u32() << 16)
+        | (bytes[off + 3].to_u32() << 24)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_u16_le(bytes: [u8], off: u64) -> u16 {
+    bytes[off].to_u16() | (bytes[off + 1].to_u16() << 8)
+}
+
+priv fn parse_dtype(s: str) -> StDType {
+    match s {
+        "F32" => StDType.F32,
+        "BF16" => StDType.BF16,
+        "F16" => StDType.F16,
+        "U8" => StDType.U8,
+        "F8_E4M3" => StDType.F8_E4M3,
+        "I64" => StDType.I64,
+        "I32" => StDType.I32,
+        _ => StDType.Unknown,
+    }
+}
+
+/// Parses the JSON object body of a Safetensors header given its `data_base` file offset.
+priv fn parse_header_json(header_bytes: [u8], data_base: u64) -> SafetensorsHeader fails { StError } {
+    let cur = std.json.Cursor.new(header_bytes)
+    let tensors: Map<str, TensorMeta> = Map.new()
+
+    while true {
+        let field_opt = cur.next_field() catch { _ => fail .BadHeader { msg: "malformed JSON header" } }
+        let .Some(field) = field_opt else { break }
+        let key: str = field.key_str() catch { _ => fail .BadHeader { msg: "non-utf8 key" } }
+        if key == "__metadata__" {
+            continue
+        }
+        let val = field.value
+        let dt_str: str = val.str_or("dtype", "") catch { _ => fail .BadHeader { msg: "missing dtype" } }
+        let dtype: StDType = parse_dtype(dt_str)
+
+        let shape: Vec<u64> = []
+        let shape_cur_opt = val.opt_field("shape") catch { _ => .None }
+        if shape_cur_opt is .Some(sc) {
+            let s_it = sc
+            while true {
+                let el_opt = s_it.next_elem() catch { _ => .None }
+                let .Some(el) = el_opt else { break }
+                let dim: u64 = el.as_u64() catch { _ => fail .BadHeader { msg: "bad shape elem" } }
+                shape.push(dim)
+            }
+        }
+
+        let off_cur = val.field("data_offsets") catch { _ => fail .BadHeader { msg: "missing data_offsets" } }
+        let o0_opt = off_cur.next_elem() catch { _ => .None }
+        let .Some(o0_c) = o0_opt else { fail .BadHeader { msg: "empty data_offsets" } }
+        let o1_opt = off_cur.next_elem() catch { _ => .None }
+        let .Some(o1_c) = o1_opt else { fail .BadHeader { msg: "short data_offsets" } }
+        let offset_start: u64 = o0_c.as_u64() catch { _ => fail .BadHeader { msg: "bad offset_start" } }
+        let offset_end: u64 = o1_c.as_u64() catch { _ => fail .BadHeader { msg: "bad offset_end" } }
+
+        tensors.insert(move key, TensorMeta { dtype, shape, offset_start, offset_end })
+    }
+
+    SafetensorsHeader { data_base, tensors }
+}
+
+/// Parses a Safetensors file header from a zero-copy byte slice (`ReadMap.view_of()` or `Vec<u8>`).
+pub fn parse_header(bytes: [u8]) -> SafetensorsHeader fails { StError } {
+    if bytes.len() < 8 {
+        fail .TooShort
+    }
+    let header_len: u64 = read_u64_le(bytes, 0)
+    if 8 + header_len > bytes.len() {
+        fail .BadHeader { msg: "header length exceeds file size" }
+    }
+    parse_header_json(bytes[8..(8 + header_len)], 8 + header_len)?
+}
+
+/// Reads ONLY the small JSON header (`8 + header_len` bytes) of a Safetensors file via `pread`,
+/// avoiding mapping or reading multi-gigabyte shard payloads at open time!
+pub fn parse_header_from_file(path: str) -> SafetensorsHeader needs { std.sys.Fs } fails { StError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { _ => fail .Io { msg: "open failed for $path" } }
+    defer { std.sys.close_quiet(move fd) }
+    let len_bytes: Vec<u8> = std.sys.Fs.read_exact_at(fd, 0, 8) catch { _ => fail .TooShort }
+    if len_bytes.len() < 8 {
+        fail .TooShort
+    }
+    let header_len: u64 = read_u64_le(len_bytes.view_of(), 0)
+    let hdr_bytes: Vec<u8> = std.sys.Fs.read_exact_at(fd, 8, header_len) catch {
+        _ => fail .BadHeader { msg: "failed reading header from $path" }
+    }
+    parse_header_json(hdr_bytes.view_of(), 8 + header_len)?
+}
+
+pub fn SafetensorsHeader.contains(h: SafetensorsHeader, name: str) -> bool {
+    h.tensors.contains(name)
+}
+
+pub fn SafetensorsHeader.meta(h: SafetensorsHeader, name: str) -> TensorMeta fails { StError } {
+    let m_opt = h.tensors.get_view(name)
+    let .Some(m) = m_opt else { fail .MissingTensor { name: name.clone() } }
+    m.to_owned()
+}
+
+@overflow(wrap)
+priv fn decode_f32_slice(raw: [u8], dtype: StDType, name: str) -> Vec<f32> fails { StError } {
+    let nbytes: u64 = raw.len()
+    match dtype {
+        .F32 => {
+            let n: u64 = nbytes / 4
+            let out: Vec<f32> = Vec.with_capacity<f32>(n)
+            for i in 0u64..n {
+                out.push(std.f32.from_bits(read_u32_le(raw, i * 4)))
+            }
+            out
+        }
+        .BF16 => {
+            let n: u64 = nbytes / 2
+            let out: Vec<f32> = Vec.with_capacity<f32>(n)
+            for i in 0u64..n {
+                out.push(inkling.quant.bf16_to_f32(read_u16_le(raw, i * 2)))
+            }
+            out
+        }
+        .F16 => {
+            let n: u64 = nbytes / 2
+            let out: Vec<f32> = Vec.with_capacity<f32>(n)
+            for i in 0u64..n {
+                let f16v: f16 = std.f16.from_bits(read_u16_le(raw, i * 2))
+                out.push(f16v.to_f32())
+            }
+            out
+        }
+        _ => fail .BadDType { name: name.clone() },
+    }
+}
+
+@overflow(wrap)
+priv fn decode_bf16_slice(raw: [u8], dtype: StDType, name: str) -> Vec<u16> fails { StError } {
+    let nbytes: u64 = raw.len()
+    match dtype {
+        .BF16 => {
+            let n: u64 = nbytes / 2
+            let out: Vec<u16> = Vec.with_capacity<u16>(n)
+            for i in 0u64..n {
+                out.push(read_u16_le(raw, i * 2))
+            }
+            out
+        }
+        .F32 => {
+            let n: u64 = nbytes / 4
+            let out: Vec<u16> = Vec.with_capacity<u16>(n)
+            for i in 0u64..n {
+                let f: f32 = std.f32.from_bits(read_u32_le(raw, i * 4))
+                out.push(inkling.quant.f32_to_bf16(f))
+            }
+            out
+        }
+        _ => fail .BadDType { name: name.clone() },
+    }
+}
+
+priv fn pack_dense_from_f32(
+    move data: Vec<f32>,
+    rows: u64,
+    cols: u64,
+    target_quant: inkling.config.QuantKind,
+) -> inkling.quant.DenseMatrix {
+    match target_quant {
+        .Q8_32 => {
+            if cols % 32 == 0 {
+                inkling.quant.quantize_dense_q8_32(data.view_of(), rows, cols)
+            } else {
+                inkling.quant.DenseMatrix.F32 { rows, cols, data }
+            }
+        }
+        .Q4_32 => {
+            if cols % 32 == 0 {
+                inkling.quant.quantize_dense_q4_32(data.view_of(), rows, cols)
+            } else {
+                inkling.quant.DenseMatrix.F32 { rows, cols, data }
+            }
+        }
+        .BF16 => {
+            let b: Vec<u16> = Vec.with_capacity<u16>(data.len())
+            for i in 0u64..data.len() {
+                b.push(inkling.quant.f32_to_bf16(data[i]))
+            }
+            inkling.quant.DenseMatrix.BF16 { rows, cols, data: b }
+        }
+        _ => inkling.quant.DenseMatrix.F32 { rows, cols, data },
+    }
+}
+
+/// Reads any F32, BF16, or F16 tensor into an owned `Vec<f32>`.
+@overflow(wrap)
+pub fn read_tensor_f32(bytes: [u8], h: SafetensorsHeader, name: str) -> Vec<f32> fails { StError } {
+    let m: TensorMeta = h.meta(name)?
+    let start: u64 = h.data_base + m.offset_start
+    let end: u64 = h.data_base + m.offset_end
+    decode_f32_slice(bytes[start..end], m.dtype, name)?
+}
+
+/// Reads a BF16 tensor directly into `Vec<u16>` (no F32 expansion!).
+@overflow(wrap)
+pub fn read_tensor_bf16(bytes: [u8], h: SafetensorsHeader, name: str) -> Vec<u16> fails { StError } {
+    let m: TensorMeta = h.meta(name)?
+    let start: u64 = h.data_base + m.offset_start
+    let end: u64 = h.data_base + m.offset_end
+    decode_bf16_slice(bytes[start..end], m.dtype, name)?
+}
+
+/// Reads raw byte tensors (`U8` or `F8_E4M3`) for native NVFP4/MXFP8 experts!
+pub fn read_tensor_u8(bytes: [u8], h: SafetensorsHeader, name: str) -> Vec<u8> fails { StError } {
+    let m: TensorMeta = h.meta(name)?
+    let start: u64 = h.data_base + m.offset_start
+    let end: u64 = h.data_base + m.offset_end
+    bytes[start..end].to_vec()
+}
+
+/// Loads a 2D weight matrix `[rows, cols]` into the requested `QuantKind` (`F32`, `BF16`, `Q8_32`, or `Q4_32`).
+pub fn read_dense_matrix(
+    bytes: [u8],
+    h: SafetensorsHeader,
+    name: str,
+    target_quant: inkling.config.QuantKind,
+) -> inkling.quant.DenseMatrix fails { StError } {
+    let m: TensorMeta = h.meta(name)?
+    if m.shape.len() < 2 {
+        fail .BadHeader { msg: "expected 2D matrix" }
+    }
+    let rows: u64 = m.shape[0]
+    let cols: u64 = m.shape[1]
+    match target_quant {
+        .BF16 => {
+            let data = read_tensor_bf16(bytes, h, name)?
+            inkling.quant.DenseMatrix.BF16 { rows, cols, data }
+        }
+        _ => {
+            let data = read_tensor_f32(bytes, h, name)?
+            pack_dense_from_f32(move data, rows, cols, target_quant)
+        }
+    }
+}
+
+/// Concatenates multiple `[rows_i, cols]` F32 weight tensors vertically into one fused `DenseMatrix`!
+/// Used to fuse `q_proj + gate_proj + r_proj + sink_proj` (and `k_proj + v_proj` on single-input visits).
+pub fn fuse_dense_matrices(
+    bytes: [u8],
+    h: SafetensorsHeader,
+    names: Vec<str>,
+    cols: u64,
+    target_quant: inkling.config.QuantKind,
+) -> inkling.quant.DenseMatrix fails { StError } {
+    let total_rows: u64 = 0
+    for i in 0u64..names.len() {
+        let m: TensorMeta = h.meta(names[i])?
+        total_rows += m.shape[0]
+    }
+    let flat: Vec<f32> = Vec.with_capacity<f32>(total_rows * cols)
+    for i in 0u64..names.len() {
+        let part = read_tensor_f32(bytes, h, names[i])?
+        for j in 0u64..part.len() {
+            flat.push(part[j])
+        }
+    }
+    pack_dense_from_f32(move flat, total_rows, cols, target_quant)
+}
+
+// ============================================================================
+// Multi-Shard Safetensors Checkpoint Index & Positional `pread` Helpers
+// ============================================================================
+
+/// Exact on-disk location of a tensor inside a single or sharded Safetensors checkpoint.
+pub struct TensorFileLoc {
+    pub shard_path: str
+    pub file_offset: u64
+    pub nbytes: u64
+    pub meta: TensorMeta
+}
+
+/// Multi-shard Hugging Face Safetensors checkpoint index.
+/// Transparently supports BOTH `model.safetensors.index.json` (multi-shard HF repos like Inkling 2 Mini)
+/// and single-file `model.safetensors` checkpoints with sub-millisecond header-only opening!
+pub struct CheckpointIndex {
+    pub shard_paths: Vec<str>
+    pub headers: Vec<SafetensorsHeader>
+    pub tensor_to_shard: Map<str, u64>
+}
+
+/// Positional `pread` of `[offset, offset + len)` from `path` directly into a caller-owned
+/// pre-allocated `std.bytes.Bytes` buffer (ZERO heap allocation once `dst.cap() >= len`!).
+pub fn read_range_into(
+    path: str,
+    offset: u64,
+    len: u64,
+    mut dst: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { StError } {
+    dst.clear()
+    if len == 0 {
+        return
+    }
+    if dst.cap() < len {
+        dst.reserve(len)
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { _ => fail .Io { msg: "open failed for $path" } }
+    defer { std.sys.close_quiet(move fd) }
+    let got: u64 = 0
+    while got < len {
+        let n: u64 = std.sys.Fs.read_at(fd, offset + got, len - got, mut dst) catch {
+            _ => fail .Io { msg: "read_at failed for $path" }
+        }
+        if n == 0 {
+            fail .Io { msg: "unexpected EOF reading $path" }
+        }
+        got += n
+    }
+}
+
+/// Positional `pread` of `[offset, offset + len)` from `path` into a newly allocated `Vec<u8>`.
+pub fn read_range_vec(path: str, offset: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { StError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { _ => fail .Io { msg: "open failed for $path" } }
+    defer { std.sys.close_quiet(move fd) }
+    std.sys.Fs.read_exact_at(fd, offset, len) catch { _ => fail .Io { msg: "read_exact_at failed for $path" } }
+}
+
+/// Opens a checkpoint directory containing either `model.safetensors.index.json` or `model.safetensors`.
+pub fn CheckpointIndex.open_dir(dir: str) -> CheckpointIndex needs { std.sys.Fs } fails { StError } {
+    let idx_path: str = "$dir/model.safetensors.index.json"
+    let has_index: bool = try { std.sys.Fs.exists(idx_path)? } catch { _ => false }
+    if has_index {
+        let idx_bytes: Vec<u8> = std.sys.Fs.read(idx_path) catch { _ => fail .Io { msg: "failed reading $idx_path" } }
+        let root = std.json.Cursor.new(idx_bytes.view_of())
+        let wm = root.field("weight_map") catch { _ => fail .BadHeader { msg: "missing weight_map in index.json" } }
+
+        let shard_paths: Vec<str> = []
+        let file_to_id: Map<str, u64> = Map.new()
+        let tensor_to_shard: Map<str, u64> = Map.new()
+
+        while true {
+            let f_opt = wm.next_field() catch { _ => fail .BadHeader { msg: "malformed weight_map" } }
+            let .Some(f) = f_opt else { break }
+            let t_name: str = f.key_str() catch { _ => fail .BadHeader { msg: "bad tensor key in weight_map" } }
+            let shard_file: str = f.value.as_str() catch { _ => fail .BadHeader { msg: "bad shard filename in weight_map" } }
+            let shard_id: u64 = match file_to_id.get_view(shard_file) {
+                .Some(id) => id,
+                .None => {
+                    let new_id: u64 = shard_paths.len()
+                    shard_paths.push("$dir/$shard_file")
+                    file_to_id.insert(move shard_file, new_id)
+                    new_id
+                }
+            }
+            tensor_to_shard.insert(move t_name, shard_id)
+        }
+
+        let headers: Vec<SafetensorsHeader> = Vec.with_capacity<SafetensorsHeader>(shard_paths.len())
+        for s in 0u64..shard_paths.len() {
+            let hdr = parse_header_from_file(shard_paths[s])?
+            headers.push(hdr)
+        }
+        CheckpointIndex { shard_paths, headers, tensor_to_shard }
+    } else {
+        let single_path: str = "$dir/model.safetensors"
+        let hdr = parse_header_from_file(single_path)?
+        let tensor_to_shard: Map<str, u64> = Map.new()
+        hdr.tensors.for_each { k, _ =>
+            tensor_to_shard.insert(k.clone(), 0u64)
+        }
+        let shard_paths: Vec<str> = [single_path]
+        let headers: Vec<SafetensorsHeader> = [hdr]
+        CheckpointIndex { shard_paths, headers, tensor_to_shard }
+    }
+}
+
+pub fn CheckpointIndex.contains(idx: CheckpointIndex, name: str) -> bool {
+    idx.tensor_to_shard.contains(name)
+}
+
+pub fn CheckpointIndex.tensor_loc(idx: CheckpointIndex, name: str) -> TensorFileLoc fails { StError } {
+    let s_opt = idx.tensor_to_shard.get_view(name)
+    let .Some(sid) = s_opt else { fail .MissingTensor { name: name.clone() } }
+    let hdr = idx.headers[sid]
+    let meta: TensorMeta = hdr.meta(name)?
+    let file_offset: u64 = hdr.data_base + meta.offset_start
+    let nbytes: u64 = meta.offset_end - meta.offset_start
+    TensorFileLoc {
+        shard_path: idx.shard_paths[sid].clone(),
+        file_offset,
+        nbytes,
+        meta,
+    }
+}
+
+pub fn CheckpointIndex.read_tensor_u8(idx: CheckpointIndex, name: str) -> Vec<u8> needs { std.sys.Fs } fails { StError } {
+    let loc = idx.tensor_loc(name)?
+    read_range_vec(loc.shard_path, loc.file_offset, loc.nbytes)?
+}
+
+pub fn CheckpointIndex.read_tensor_f32(idx: CheckpointIndex, name: str) -> Vec<f32> needs { std.sys.Fs } fails { StError } {
+    let loc = idx.tensor_loc(name)?
+    let raw = read_range_vec(loc.shard_path, loc.file_offset, loc.nbytes)?
+    decode_f32_slice(raw.view_of(), loc.meta.dtype, name)?
+}
+
+pub fn CheckpointIndex.read_tensor_bf16(idx: CheckpointIndex, name: str) -> Vec<u16> needs { std.sys.Fs } fails { StError } {
+    let loc = idx.tensor_loc(name)?
+    let raw = read_range_vec(loc.shard_path, loc.file_offset, loc.nbytes)?
+    decode_bf16_slice(raw.view_of(), loc.meta.dtype, name)?
+}
+
+pub fn CheckpointIndex.read_dense_matrix(
+    idx: CheckpointIndex,
+    name: str,
+    target_quant: inkling.config.QuantKind,
+) -> inkling.quant.DenseMatrix needs { std.sys.Fs } fails { StError } {
+    let loc = idx.tensor_loc(name)?
+    if loc.meta.shape.len() < 2 {
+        fail .BadHeader { msg: "expected 2D matrix" }
+    }
+    let rows: u64 = loc.meta.shape[0]
+    let cols: u64 = loc.meta.shape[1]
+    match target_quant {
+        .BF16 => {
+            let data = idx.read_tensor_bf16(name)?
+            inkling.quant.DenseMatrix.BF16 { rows, cols, data }
+        }
+        _ => {
+            let data = idx.read_tensor_f32(name)?
+            pack_dense_from_f32(move data, rows, cols, target_quant)
+        }
+    }
+}
+
+pub fn CheckpointIndex.fuse_dense_matrices(
+    idx: CheckpointIndex,
+    names: Vec<str>,
+    cols: u64,
+    target_quant: inkling.config.QuantKind,
+) -> inkling.quant.DenseMatrix needs { std.sys.Fs } fails { StError } {
+    let total_rows: u64 = 0
+    for i in 0u64..names.len() {
+        let loc = idx.tensor_loc(names[i])?
+        total_rows += loc.meta.shape[0]
+    }
+    let flat: Vec<f32> = Vec.with_capacity<f32>(total_rows * cols)
+    for i in 0u64..names.len() {
+        let part = idx.read_tensor_f32(names[i])?
+        for j in 0u64..part.len() {
+            flat.push(part[j])
+        }
+    }
+    pack_dense_from_f32(move flat, total_rows, cols, target_quant)
+}
+
+/// Opens a Safetensors file via zero-copy OS `mmap` (`std.sys.Fs.mmap_ro_os`) with sequential read advice.
+pub fn open_mmap(path: str) -> std.ReadMap needs { std.sys.Fs } fails { StError } {
+    let os_path = std.path.OsPath.from_str(path)
+    let rm = std.sys.Fs.mmap_ro_os(os_path) catch { _ => fail .Io { msg: "mmap_ro_os failed for $path" } }
+    let _ = try rm.advise(std.sys.AccessAdvice.Sequential)
+    rm
+}
+
+test "parse synthetic safetensors buffer cleanly" {
+    let hdr_str: str = r#"{"w":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}}"#
+    let hdr_bytes: [u8] = hdr_str
+    let buf = std.bytes.Bytes.new()
+    buf.push_u64_le(hdr_bytes.len())
+    buf.push_bytes(hdr_bytes)
+    buf.push_u32_le(std.f32.to_bits(1.25))
+    buf.push_u32_le(std.f32.to_bits(-2.5))
+    buf.push_u32_le(std.f32.to_bits(3.75))
+    buf.push_u32_le(std.f32.to_bits(4.0))
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+    let parsed = parse_header(raw.view_of())?
+    assert parsed.contains("w")
+    let vals = read_tensor_f32(raw.view_of(), parsed, "w")?
+    assert vals.len() == 4
+    assert vals[0] == 1.25
+    assert vals[1] == -2.5
+    assert vals[2] == 3.75
+    assert vals[3] == 4.0
+}
+
+test "multi-shard CheckpointIndex loads across shards and read_range_into reuses buffer" {
+    provide { std.sys.SystemFs } {
+        let tmp_dir: str = "/tmp/blood_inkling_test_sharded"
+        let _ = try std.sys.Fs.remove_tree(tmp_dir)
+        std.sys.Fs.make_dir_all(tmp_dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+
+        // Shard 1: tensor "a" ([2, 2] F32)
+        let h1_str: str = r#"{"a":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}}"#
+        let h1_b: [u8] = h1_str
+        let b1 = std.bytes.Bytes.new()
+        b1.push_u64_le(h1_b.len())
+        b1.push_bytes(h1_b)
+        b1.push_u32_le(std.f32.to_bits(1.5))
+        b1.push_u32_le(std.f32.to_bits(-2.0))
+        b1.push_u32_le(std.f32.to_bits(3.25))
+        b1.push_u32_le(std.f32.to_bits(4.5))
+        std.sys.Fs.write("$tmp_dir/model-00001-of-00002.safetensors", std.bytes.Bytes.into_vec(move b1))?
+
+        // Shard 2: tensor "b" ([4] U8)
+        let h2_str: str = r#"{"b":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}"#
+        let h2_b: [u8] = h2_str
+        let b2 = std.bytes.Bytes.new()
+        b2.push_u64_le(h2_b.len())
+        b2.push_bytes(h2_b)
+        b2.push_byte(11u8)
+        b2.push_byte(22u8)
+        b2.push_byte(33u8)
+        b2.push_byte(44u8)
+        std.sys.Fs.write("$tmp_dir/model-00002-of-00002.safetensors", std.bytes.Bytes.into_vec(move b2))?
+
+        // Index JSON mapping "a" -> shard 1, "b" -> shard 2
+        let idx_json: str = r#"{"metadata":{"total_size":20},"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}}"#
+        std.sys.write_text("$tmp_dir/model.safetensors.index.json", idx_json)?
+
+        let idx = CheckpointIndex.open_dir(tmp_dir)?
+        assert idx.shard_paths.len() == 2
+        assert idx.contains("a")
+        assert idx.contains("b")
+
+        let a_vals = idx.read_tensor_f32("a")?
+        assert a_vals.len() == 4
+        assert a_vals[0] == 1.5
+        assert a_vals[1] == -2.0
+        assert a_vals[2] == 3.25
+        assert a_vals[3] == 4.5
+
+        let b_vals = idx.read_tensor_u8("b")?
+        assert b_vals.len() == 4
+        assert b_vals[0] == 11u8 && b_vals[3] == 44u8
+
+        // Verify zero-realloc pread into a pre-allocated Bytes buffer
+        let loc_b = idx.tensor_loc("b")?
+        let reusable = std.bytes.Bytes.with_capacity(64)
+        read_range_into(loc_b.shard_path, loc_b.file_offset + 1, 2, mut reusable)?
+        assert reusable.len() == 2
+        assert reusable.byte(0) == 22u8
+        assert reusable.byte(1) == 33u8
+    }
+}
+
