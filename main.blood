@@ -1399,12 +1399,14 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
     let model_dir: str = ""
     let prompt: str = "Explain how looped MoE transformers work in one paragraph."
     let prompt_file: str = ""
+    let token_ids_file: str = ""
     let effort: str = "high"
     let raw_prompt: bool = false
     let max_tokens: u64 = 64
     let trace_routing_path: str = ""
     let probe_passes_path: str = ""
     let dump_top1_path: str = ""
+    let do_profile: bool = false
     let rt = inkling.config.RuntimeConfig.default_fast()
 
     let i: u64 = 0
@@ -1419,11 +1421,21 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
         } else if a == "--prompt-file" && i + 1 < args.len() {
             prompt_file = args[i + 1].clone()
             i += 2
+        } else if a == "--token-ids-file" && i + 1 < args.len() {
+            token_ids_file = args[i + 1].clone()
+            i += 2
         } else if a == "--effort" && i + 1 < args.len() {
             effort = args[i + 1].clone()
             i += 2
         } else if a == "--raw-prompt" {
             raw_prompt = true
+            i += 1
+        } else if a == "--exact-moe" {
+            rt.fast_sdot = false
+            rt.use_fast_math = false
+            i += 1
+        } else if a == "--profile" {
+            do_profile = true
             i += 1
         } else if a == "--max-tokens" && i + 1 < args.len() {
             let v_opt: Option<u64> = try { .Some(std.num.parse_u64(args[i + 1])?) } catch { _ => .None }
@@ -1521,7 +1533,7 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
         }
     }
     if model_dir.len() == 0 {
-        eprintln("Usage: inkling run --model <dir> --prompt <text> [--prompt-file <path>] [--effort high|medium|low|none|0.0..0.99] [--raw-prompt] [--max-tokens 64] [--passes 3] [--dense q8|q4|bf16|f32] [--gate-quant q8|f32] [--lm-head q4|q8|bf16|f32] [--kv q8|q4|f32] [--simd auto|madd|sdot] [--expert-cache-mb 0] [--cache-policy class-lru|lru] [--temp 0.0] [--top-k 40] [--top-p 0.95] [--seed 42] [--share-kv] [--dspark] [--trace-routing <csv>] [--probe-passes <csv>] [--dump-top1 <csv>]")
+        eprintln("Usage: inkling run --model <dir> [--prompt <text> | --prompt-file <path> | --token-ids-file <path>] [--effort high|medium|low|none|0.0..0.99] [--raw-prompt] [--max-tokens 64] [--passes 3] [--dense q8|q4|bf16|f32] [--gate-quant q8|f32] [--lm-head q4|q8|bf16|f32] [--kv q8|q4|f32] [--exact-moe] [--simd auto|madd|sdot] [--expert-cache-mb 0] [--cache-policy class-lru|lru] [--profile] [--temp 0.0] [--top-k 40] [--top-p 0.95] [--seed 42] [--share-kv] [--dspark] [--trace-routing <csv>] [--probe-passes <csv>] [--dump-top1 <csv>]")
         return 1u8
     }
     if prompt_file.len() > 0 {
@@ -1618,36 +1630,59 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
 
     // Warm TTFT starts here: format prompt + tokenize + prefill + sample first token!
     let t_warm_start: u64 = std.sys.Clock.now()
-    let formatted: str = if raw_prompt {
-        prompt.clone()
-    } else {
-        try {
-            inkling.tokenizer.format_inkling2_prompt(prompt, effort)?
-        } catch {
-            inkling.tokenizer.TokError.InvalidEffort { msg } => {
-                eprintln("ERROR: $msg")
-                return 1u8
-            }
-            inkling.tokenizer.TokError.BadJson { msg } => {
-                eprintln("ERROR: $msg")
+    let prompt_ids: Vec<u64> = if token_ids_file.len() > 0 {
+        let id_opt: Option<str> = try { .Some(std.sys.Fs.read_text(token_ids_file)?) } catch { _ => .None }
+        let .Some(id_text) = id_opt else {
+            eprintln("ERROR: could not read --token-ids-file '$token_ids_file'")
+            return 1u8
+        }
+        let .Some(ids) = parse_u64_list_flexible(id_text) else {
+            eprintln("ERROR: failed parsing integer token IDs from '$token_ids_file'")
+            return 1u8
+        }
+        for ti in 0u64..ids.len() {
+            if ids[ti] >= cfg.unpadded_vocab_size {
+                eprintln("ERROR: token ID ${ids[ti]} at index $ti >= unpadded_vocab_size ${cfg.unpadded_vocab_size}")
                 return 1u8
             }
         }
+        ids
+    } else {
+        let formatted: str = if raw_prompt {
+            prompt.clone()
+        } else {
+            try {
+                inkling.tokenizer.format_inkling2_prompt(prompt, effort)?
+            } catch {
+                inkling.tokenizer.TokError.InvalidEffort { msg } => {
+                    eprintln("ERROR: $msg")
+                    return 1u8
+                }
+                inkling.tokenizer.TokError.BadJson { msg } => {
+                    eprintln("ERROR: $msg")
+                    return 1u8
+                }
+            }
+        }
+        tok.encode(formatted)
     }
-    let prompt_ids: Vec<u64> = tok.encode(formatted)
     if prompt_ids.len() == 0 {
         eprintln("ERROR: prompt tokenized to 0 tokens")
         return 1u8
     }
     let tok_enc_ms: f64 = (std.sys.Clock.now() - t_warm_start).to_f64() / 1.0e6
+    let want_trace: bool = trace_routing_path.len() > 0
+    let want_probe: bool = probe_passes_path.len() > 0
+    let want_top1: bool = dump_top1_path.len() > 0
+    if want_top1 || token_ids_file.len() > 0 {
+        let thash: u64 = fnv1a_64_u64_slice(prompt_ids.view_of())
+        println("[Input]  tokens=${prompt_ids.len()} | FNV-1a token_hash=0x${fmt_hex64(thash)}")
+    }
 
     let cache = inkling.cache.ModelCache.new(cfg, passes, rt.kv_quant, rt.share_loop_kv, prompt_ids.len() + max_tokens + 16)
     if is_streamed {
         cache.expert_lru = inkling.cache.ExpertLruCache.for_budget_mb_with_policy(cfg, rt.expert_cache_mb, rt.cache_policy)
     }
-    let want_trace: bool = trace_routing_path.len() > 0
-    let want_probe: bool = probe_passes_path.len() > 0
-    let want_top1: bool = dump_top1_path.len() > 0
     cache.trace_routing = want_trace
     cache.probe_passes = want_probe
     let top1_csv = std.bytes.Bytes.new()
@@ -1852,11 +1887,31 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
             println("[DSpark] rounds=${policy.total_rounds} | accepted=${policy.total_accepted}/${policy.total_drafted} (${fmt_fixed(acc_rate, 1)}%) | max_snap_backup=${max_snap_bytes / 1024} KiB")
         }
         .None => {
+            let prof_sum = inkling.model.StepProfile.zero()
+            let prof_steps: u64 = 0
             while gen_count < max_tokens {
                 if next_tok == cfg.eos_token_id { break }
                 let dec_pos: u64 = cache.seq_len
                 let in_tok: u64 = next_tok
-                if is_streamed {
+                if do_profile {
+                    if is_streamed {
+                        let p_opt: Option<inkling.model.StepProfile> = try {
+                            .Some(model.forward_token_streaming_profiled(in_tok, rt, mut cache, mut arena)?)
+                        } catch {
+                            e => {
+                                eprintln("ERROR: profiled streaming decode failed: ${st_error_msg(e)}")
+                                .None
+                            }
+                        }
+                        let .Some(sp) = p_opt else { return 1u8 }
+                        prof_sum.add_from(sp)
+                        prof_steps += 1
+                    } else {
+                        let sp = model.forward_token_profiled(in_tok, rt, mut cache, mut arena)
+                        prof_sum.add_from(sp)
+                        prof_steps += 1
+                    }
+                } else if is_streamed {
                     let ok: bool = try {
                         model.forward_token_streaming(in_tok, rt, true, false, mut cache, mut arena)?
                         true
@@ -1883,6 +1938,22 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
             }
             let tail: str = stream_dec.flush()
             if tail.len() > 0 { let _ = try { std.sys.Stdio.write_out(tail)? } catch { _ => () } }
+            if do_profile && prof_steps > 0 {
+                let d: f64 = prof_steps.to_f64()
+                let tot_ns_f: f64 = if prof_sum.total_ns > 0 { prof_sum.total_ns.to_f64() } else { 1.0 }
+                let tot: f64 = prof_sum.total_ns.to_f64() / 1.0e6 / d
+                println("")
+                println("[Profile] Per-token decode breakdown (avg over $prof_steps tokens, total=${fmt_fixed(tot, 2)} ms/tok):")
+                println("  MoE Expert I/O (SSD/LRU) : ${fmt_fixed(prof_sum.moe_io_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.moe_io_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
+                println("  MoE Expert Compute       : ${fmt_fixed(prof_sum.moe_experts_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.moe_experts_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
+                println("  Attn Projections (QKV+O) : ${fmt_fixed(prof_sum.attn_proj_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.attn_proj_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
+                println("  LM Head (200K vocab)     : ${fmt_fixed(prof_sum.lm_head_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.lm_head_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
+                println("  MessageGate Controllers  : ${fmt_fixed(prof_sum.message_gate_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.message_gate_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
+                println("  Attention Core (GQA+KV)  : ${fmt_fixed(prof_sum.attn_core_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.attn_core_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
+                println("  BlockAttnRes + Norms     : ${fmt_fixed(prof_sum.attn_res_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.attn_res_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
+                println("  ShortConvs (K/V/Attn/MLP): ${fmt_fixed(prof_sum.conv_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.conv_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
+                println("  MoE Router Top-K         : ${fmt_fixed(prof_sum.moe_router_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.moe_router_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
+            }
         }
     }
 
@@ -2046,7 +2117,703 @@ priv fn cmd_tokenize(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
 }
 
 // ============================================================================
-// Subcommand 5: `info`
+// Subcommand 5: `eval-kl` (Exact llama-perplexity `_logits_` KL Divergence & PPL)
+// ============================================================================
+
+priv fn parse_u64_list_flexible(s: str) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    let n: u64 = s.len()
+    let start: u64 = 0
+    for i in 0u64..(n + 1) {
+        let is_sep: bool = if i == n {
+            true
+        } else {
+            let b: u8 = std.text.byte(s, i)
+            b == 44 || b == 32 || b == 10 || b == 13 || b == 9 || b == 91 || b == 93
+        }
+        if is_sep {
+            if i > start {
+                let part: str = s[start..i].clone()
+                let v_opt: Option<u64> = try { .Some(std.num.parse_u64(part)?) } catch { _ => .None }
+                let .Some(v) = v_opt else { return .None }
+                out.push(v)
+            }
+            start = i + 1
+        }
+    }
+    if out.len() == 0 { .None } else { .Some(out) }
+}
+
+@overflow(wrap)
+priv fn fnv1a_64_u64_slice(ids: [u64]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    for i in 0u64..ids.len() {
+        let v: u64 = ids[i]
+        for b in 0u64..8u64 {
+            let byte: u64 = (v >> (b * 8)) & 0xFFu64
+            h = (h ^ byte) * prime
+        }
+    }
+    h
+}
+
+priv fn fmt_hex64(v: u64) -> str {
+    let hex_chars: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    let out: str = ""
+    for i in 0u64..16u64 {
+        let shift: u64 = (15u64 - i) * 4u64
+        let nib: u64 = (v >> shift) & 0xFu64
+        out.push(hex_chars[nib])
+    }
+    out
+}
+
+priv fn push_u16_le(mut buf: std.bytes.Bytes, v: u16) {
+    buf.push_byte((v & 0xFFu16).to_u8())
+    buf.push_byte(((v >> 8) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le(mut buf: std.bytes.Bytes, v: u32) {
+    buf.push_byte((v & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 8) & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 16) & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn read_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1].to_u16() << 8)
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8)
+        | (b[off + 2].to_u32() << 16)
+        | (b[off + 3].to_u32() << 24)
+}
+
+priv fn read_f32_le(b: [u8], off: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(b, off))
+}
+
+priv fn llama_logits_rec_bytes(n_vocab: u64) -> u64 {
+    let nv: u64 = 2 * ((n_vocab + 1) / 2) + 4
+    nv * 2
+}
+
+/// Encodes one position's full FP32 logits into `llama-perplexity`'s exact uint16 log-prob record
+/// (`[scale: f32, min_log_prob: f32, q[0..n_vocab]: u16, pad]`), returning exact NLL for `target_tok`.
+priv fn encode_llama_log_probs_record(
+    logits: [f32],
+    n_vocab: u64,
+    target_tok: u64,
+    mut out_rec: [u8],
+) -> f64 {
+    let max_l: f32 = logits[0]
+    let min_l: f32 = logits[0]
+    for i in 1u64..n_vocab {
+        let v: f32 = logits[i]
+        if v > max_l { max_l = v }
+        if v < min_l { min_l = v }
+    }
+    let floor_l: f32 = max_l - 16.0f32
+    if min_l < floor_l { min_l = floor_l }
+    let sum_exp: f64 = 0.0
+    for i in 0u64..n_vocab {
+        sum_exp += std.f32.exp(logits[i] - max_l).to_f64()
+    }
+    let log_sum_exp: f32 = std.f64.ln(sum_exp).to_f32()
+    let min_log_prob: f32 = min_l - max_l - log_sum_exp
+    let scale: f32 = (max_l - min_l) / 65535.0f32
+
+    let sb: u32 = std.f32.to_bits(scale)
+    let mb: u32 = std.f32.to_bits(min_log_prob)
+    out_rec[0] = (sb & 0xFFu32).to_u8()
+    out_rec[1] = ((sb >> 8) & 0xFFu32).to_u8()
+    out_rec[2] = ((sb >> 16) & 0xFFu32).to_u8()
+    out_rec[3] = ((sb >> 24) & 0xFFu32).to_u8()
+    out_rec[4] = (mb & 0xFFu32).to_u8()
+    out_rec[5] = ((mb >> 8) & 0xFFu32).to_u8()
+    out_rec[6] = ((mb >> 16) & 0xFFu32).to_u8()
+    out_rec[7] = ((mb >> 24) & 0xFFu32).to_u8()
+
+    if scale > 0.0f32 {
+        let inv_scale: f32 = 1.0f32 / scale
+        for i in 0u64..n_vocab {
+            let v: f32 = logits[i]
+            let q: u16 = if v > min_l {
+                let qi: i32 = std.f32.to_i32_sat(std.f32.clamp(std.f32.round((v - min_l) * inv_scale), 0.0f32, 65535.0f32))
+                qi.to_u16()
+            } else {
+                0u16
+            }
+            let off: u64 = 8 + i * 2
+            out_rec[off] = (q & 0xFFu16).to_u8()
+            out_rec[off + 1] = ((q >> 8) & 0xFFu16).to_u8()
+        }
+    } else {
+        for i in 8u64..out_rec.len() { out_rec[i] = 0u8 }
+    }
+    let tail_off: u64 = 8 + n_vocab * 2
+    for i in tail_off..out_rec.len() { out_rec[i] = 0u8 }
+    (max_l + log_sum_exp - logits[target_tok]).to_f64()
+}
+
+struct KlStats {
+    sum_nll: f64
+    sum_nll2: f64
+    sum_nll_base: f64
+    sum_nll_base2: f64
+    sum_kld: f64
+    sum_kld2: f64
+    sum_p_diff: f64
+    sum_p_diff2: f64
+    max_p_diff: f64
+    n_same_top: u64
+    count: u64
+}
+
+priv fn KlStats.zero() -> KlStats {
+    KlStats {
+        sum_nll: 0.0, sum_nll2: 0.0, sum_nll_base: 0.0, sum_nll_base2: 0.0,
+        sum_kld: 0.0, sum_kld2: 0.0, sum_p_diff: 0.0, sum_p_diff2: 0.0,
+        max_p_diff: 0.0, n_same_top: 0, count: 0,
+    }
+}
+
+/// Scores one position's full FP32 logits against a `llama-perplexity` uint16 base log-prob record,
+/// matching `tools/perplexity/perplexity.cpp:log_softmax` identically!
+priv fn score_llama_kl_record(
+    logits: [f32],
+    n_vocab: u64,
+    base_rec: [u8],
+    target_tok: u64,
+    mut kld: KlStats,
+) {
+    let max_l: f32 = logits[0]
+    let imax: u64 = 0
+    for i in 1u64..n_vocab {
+        let v: f32 = logits[i]
+        if v > max_l {
+            max_l = v
+            imax = i
+        }
+    }
+    let sum_exp: f64 = 0.0
+    for i in 0u64..n_vocab {
+        sum_exp += std.f32.exp(logits[i] - max_l).to_f64()
+    }
+    let log_sum_exp: f32 = std.f64.ln(sum_exp).to_f32()
+    let scale: f32 = read_f32_le(base_rec, 0)
+    let min_log_prob: f32 = read_f32_le(base_rec, 4)
+
+    let nll: f64 = (max_l + log_sum_exp - logits[target_tok]).to_f64()
+    kld.sum_nll += nll
+    kld.sum_nll2 += nll * nll
+
+    let q_tok: u16 = read_u16_le(base_rec, 8 + target_tok * 2)
+    let nll_base: f64 = -((scale * q_tok.to_f32() + min_log_prob).to_f64())
+    kld.sum_nll_base += nll_base
+    kld.sum_nll_base2 += nll_base * nll_base
+
+    let lse_total: f32 = max_l + log_sum_exp
+    let kl_sum: f64 = 0.0
+    let imax_base: u64 = 0
+    let p_log_base_max: f32 = -1.0e30f32
+    for i in 0u64..n_vocab {
+        let qi: u16 = read_u16_le(base_rec, 8 + i * 2)
+        let p_log_base: f32 = scale * qi.to_f32() + min_log_prob
+        if i == 0 || p_log_base > p_log_base_max {
+            p_log_base_max = p_log_base
+            imax_base = i
+        }
+        if p_log_base > -16.0f32 {
+            let p_base: f64 = std.f32.exp(p_log_base).to_f64()
+            kl_sum += p_base * (p_log_base - logits[i] + lse_total).to_f64()
+        }
+    }
+    kld.sum_kld += kl_sum
+    kld.sum_kld2 += kl_sum * kl_sum
+    kld.count += 1
+    if imax == imax_base {
+        kld.n_same_top += 1
+    }
+    let p_base_t: f64 = std.f64.exp(-nll_base)
+    let p_t: f64 = std.f64.exp(-nll)
+    let p_diff: f64 = p_t - p_base_t
+    kld.sum_p_diff += p_diff
+    kld.sum_p_diff2 += p_diff * p_diff
+    let abs_pd: f64 = std.f64.abs(p_diff)
+    if abs_pd > kld.max_p_diff { kld.max_p_diff = abs_pd }
+}
+
+struct LlamaLogitsHeader {
+    n_ctx: u64
+    n_vocab: u64
+    n_chunk: u64
+    tokens: Vec<u64>
+    data_offset: u64
+}
+
+priv fn read_llama_logits_header(path: str, expected_vocab: u64) -> Option<LlamaLogitsHeader> needs { std.sys.Stdio, std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { _ => .None }
+    let .Some(st) = st_opt else {
+        eprintln("ERROR: could not stat logits file '$path'")
+        return .None
+    }
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Fs.open(path, std.sys.OpenHow.Read)?) } catch { _ => .None }
+    let .Some(fd) = fd_opt else {
+        eprintln("ERROR: could not open logits file '$path'")
+        return .None
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+
+    let hdr_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read_exact_at(fd, 0, 20)?) } catch { _ => .None }
+    let .Some(hdr) = hdr_opt else {
+        eprintln("ERROR: logits file '$path' truncated before 20-byte header")
+        return .None
+    }
+    let magic: [u8; 8] = [95u8, 108u8, 111u8, 103u8, 105u8, 116u8, 115u8, 95u8] // "_logits_"
+    for mi in 0u64..8u64 {
+        if hdr[mi] != magic[mi] {
+            eprintln("ERROR: '$path' does not have '_logits_' magic header")
+            return .None
+        }
+    }
+    let n_ctx: u64 = read_u32_le(hdr.view_of(), 8).to_u64()
+    let n_vocab: u64 = read_u32_le(hdr.view_of(), 12).to_u64()
+    let n_chunk: u64 = read_u32_le(hdr.view_of(), 16).to_u64()
+    if n_ctx < 4 || n_chunk == 0 {
+        eprintln("ERROR: invalid header in '$path' (n_ctx=$n_ctx, n_chunk=$n_chunk)")
+        return .None
+    }
+    if expected_vocab > 0 && n_vocab != expected_vocab {
+        eprintln("ERROR: vocabulary mismatch in '$path': file has n_vocab=$n_vocab, model unpadded_vocab_size=$expected_vocab")
+        return .None
+    }
+    let n_toks: u64 = n_chunk * n_ctx
+    let tok_bytes_len: u64 = n_toks * 4
+    let tb_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read_exact_at(fd, 20, tok_bytes_len)?) } catch { _ => .None }
+    let .Some(tb) = tb_opt else {
+        eprintln("ERROR: logits file '$path' truncated while reading $n_toks token IDs")
+        return .None
+    }
+    let tokens: Vec<u64> = Vec.with_capacity<u64>(n_toks)
+    for ti in 0u64..n_toks {
+        let tid: u64 = read_u32_le(tb.view_of(), ti * 4).to_u64()
+        if tid >= n_vocab {
+            eprintln("ERROR: out-of-range token ID $tid at index $ti in '$path' (n_vocab=$n_vocab)")
+            return .None
+        }
+        tokens.push(tid)
+    }
+    let data_offset: u64 = 20 + tok_bytes_len
+    let n_scored: u64 = n_ctx - 1 - (n_ctx / 2)
+    let expected_size: u64 = data_offset + n_chunk * n_scored * llama_logits_rec_bytes(n_vocab)
+    if st.len != expected_size {
+        eprintln("ERROR: logits file '$path' size mismatch: actual=${st.len} bytes, expected=$expected_size bytes (n_chunk=$n_chunk, n_ctx=$n_ctx, n_vocab=$n_vocab)")
+        return .None
+    }
+    .Some(LlamaLogitsHeader { n_ctx, n_vocab, n_chunk, tokens, data_offset })
+}
+
+/// Evaluates one chunk `[0..n_ctx)` with full context reset, returning `[n_scored * v_len]` FP32 logits
+/// for positions `first .. (n_ctx - 2)` (matching `llama-perplexity` where `first = n_ctx / 2`).
+priv fn eval_chunk_logits(
+    model: inkling.model.Inkling2Model,
+    chunk_tokens: [u64],
+    n_ctx: u64,
+    first: u64,
+    batch_size: u64,
+    is_streamed: bool,
+    rt: inkling.config.RuntimeConfig,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+) -> Option<Vec<f32>> needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    cache.reset()
+    let v_len: u64 = model.cfg.unpadded_vocab_size
+    let n_scored: u64 = n_ctx - 1 - first
+    let out_logits: Vec<f32> = Vec.filled(n_scored * v_len, 0.0f32)
+
+    let end_pos: u64 = n_ctx - 1
+    if batch_size >= end_pos {
+        if is_streamed {
+            return try {
+                .Some(model.forward_batch_eval_logits_streaming(
+                    chunk_tokens[0..end_pos], first, rt, mut cache, mut arena,
+                )?)
+            } catch {
+                e => {
+                    eprintln("ERROR: eval-kl streaming full-chunk batch failed: ${st_error_msg(e)}")
+                    .None
+                }
+            }
+        } else {
+            let (bl, _, _) = model.forward_batch_verify_tracked(
+                chunk_tokens[0..end_pos], rt, true, false, false, mut cache, mut arena,
+            )
+            for si in 0u64..n_scored {
+                let dst_base: u64 = si * v_len
+                let src_base: u64 = (first + si) * v_len
+                for v in 0u64..v_len {
+                    out_logits[dst_base + v] = bl[src_base + v]
+                }
+            }
+            return .Some(out_logits)
+        }
+    }
+
+    // Phase 1: Context prefix [0 .. first) -> skip LM Head (`compute_logits = false`)!
+    let pos: u64 = 0
+    while pos < first {
+        let rem: u64 = first - pos
+        let step: u64 = if rem < batch_size { rem } else { batch_size }
+        if is_streamed {
+            let ok: bool = try {
+                let _ = model.forward_batch_verify_tracked_streaming(
+                    chunk_tokens[pos..(pos + step)], rt, false, false, false, mut cache, mut arena,
+                )?
+                true
+            } catch {
+                e => {
+                    eprintln("ERROR: eval-kl streaming prefix failed at pos=$pos: ${st_error_msg(e)}")
+                    false
+                }
+            }
+            if !ok { return .None }
+        } else {
+            let _ = model.forward_batch_verify_tracked(
+                chunk_tokens[pos..(pos + step)], rt, false, false, false, mut cache, mut arena,
+            )
+        }
+        pos += step
+    }
+
+    // Phase 2: Scored window [first .. n_ctx - 1) -> compute full [step, v_len] FP32 logits!
+    while pos < end_pos {
+        let rem: u64 = end_pos - pos
+        let step: u64 = if rem < batch_size { rem } else { batch_size }
+        let bl_opt: Option<Vec<f32>> = if is_streamed {
+            try {
+                let (bl, _, _) = model.forward_batch_verify_tracked_streaming(
+                    chunk_tokens[pos..(pos + step)], rt, true, false, false, mut cache, mut arena,
+                )?
+                .Some(bl)
+            } catch {
+                e => {
+                    eprintln("ERROR: eval-kl streaming scored batch failed at pos=$pos: ${st_error_msg(e)}")
+                    .None
+                }
+            }
+        } else {
+            let (bl, _, _) = model.forward_batch_verify_tracked(
+                chunk_tokens[pos..(pos + step)], rt, true, false, false, mut cache, mut arena,
+            )
+            .Some(bl)
+        }
+        let .Some(bl) = bl_opt else { return .None }
+        for bi in 0u64..step {
+            let dst_base: u64 = (pos + bi - first) * v_len
+            let src_base: u64 = bi * v_len
+            for v in 0u64..v_len {
+                out_logits[dst_base + v] = bl[src_base + v]
+            }
+        }
+        pos += step
+    }
+    .Some(out_logits)
+}
+
+priv fn cmd_eval_kl(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let model_dir: str = ""
+    let text_file: str = ""
+    let save_logits_path: str = ""
+    let ref_logits_path: str = ""
+    let tokens_from_path: str = ""
+    let token_ids_file: str = ""
+    let chunk_start: u64 = 0
+    let n_chunks_req: u64 = 40
+    let n_ctx_req: u64 = 512
+    let batch_size: u64 = 32
+    let rt = inkling.config.RuntimeConfig.default_fast()
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--model" && i + 1 < args.len() {
+            model_dir = args[i + 1].clone(); i += 2
+        } else if a == "--text-file" && i + 1 < args.len() {
+            text_file = args[i + 1].clone(); i += 2
+        } else if a == "--save-logits" && i + 1 < args.len() {
+            save_logits_path = args[i + 1].clone(); i += 2
+        } else if a == "--ref-logits" && i + 1 < args.len() {
+            ref_logits_path = args[i + 1].clone(); i += 2
+        } else if a == "--tokens-from" && i + 1 < args.len() {
+            tokens_from_path = args[i + 1].clone(); i += 2
+        } else if a == "--token-ids-file" && i + 1 < args.len() {
+            token_ids_file = args[i + 1].clone(); i += 2
+        } else if a == "--chunk-start" && i + 1 < args.len() {
+            let v_opt: Option<u64> = try { .Some(std.num.parse_u64(args[i + 1])?) } catch { _ => .None }
+            let .Some(v) = v_opt else { eprintln("ERROR: invalid --chunk-start '${args[i + 1]}'"); return 1u8 }
+            chunk_start = v; i += 2
+        } else if a == "--chunks" && i + 1 < args.len() {
+            let v_opt: Option<u64> = try { .Some(std.num.parse_u64(args[i + 1])?) } catch { _ => .None }
+            let .Some(v) = v_opt else { eprintln("ERROR: invalid --chunks '${args[i + 1]}'"); return 1u8 }
+            n_chunks_req = v; i += 2
+        } else if a == "--ctx" && i + 1 < args.len() {
+            let v_opt: Option<u64> = try { .Some(std.num.parse_u64(args[i + 1])?) } catch { _ => .None }
+            let .Some(v) = v_opt else { eprintln("ERROR: invalid --ctx '${args[i + 1]}'"); return 1u8 }
+            n_ctx_req = v; i += 2
+        } else if a == "--batch" && i + 1 < args.len() {
+            let v_opt: Option<u64> = try { .Some(std.num.parse_u64(args[i + 1])?) } catch { _ => .None }
+            let .Some(v) = v_opt else { eprintln("ERROR: invalid --batch '${args[i + 1]}'"); return 1u8 }
+            batch_size = if v > 0 { v } else { 1 }; i += 2
+        } else if a == "--passes" && i + 1 < args.len() {
+            let v_opt: Option<u64> = try { .Some(std.num.parse_u64(args[i + 1])?) } catch { _ => .None }
+            let .Some(v) = v_opt else { eprintln("ERROR: invalid --passes '${args[i + 1]}'"); return 1u8 }
+            rt.num_passes = v; i += 2
+        } else if a == "--dense" && i + 1 < args.len() {
+            let .Some(q) = parse_quant_flag(args[i + 1]) else { eprintln("ERROR: invalid --dense '${args[i + 1]}'"); return 1u8 }
+            rt.dense_quant = q; i += 2
+        } else if a == "--gate-quant" && i + 1 < args.len() {
+            let .Some(q) = parse_quant_flag(args[i + 1]) else { eprintln("ERROR: invalid --gate-quant '${args[i + 1]}'"); return 1u8 }
+            rt.gate_quant = q; i += 2
+        } else if a == "--lm-head" && i + 1 < args.len() {
+            let .Some(q) = parse_quant_flag(args[i + 1]) else { eprintln("ERROR: invalid --lm-head '${args[i + 1]}'"); return 1u8 }
+            rt.lm_head_quant = q; i += 2
+        } else if a == "--kv" && i + 1 < args.len() {
+            let .Some(kv) = parse_kv_flag(args[i + 1]) else { eprintln("ERROR: invalid --kv '${args[i + 1]}'"); return 1u8 }
+            rt.kv_quant = kv; i += 2
+        } else if a == "--exact-moe" {
+            rt.fast_sdot = false; rt.use_fast_math = false; i += 1
+        } else if a == "--expert-cache-mb" && i + 1 < args.len() {
+            let v_opt: Option<u64> = try { .Some(std.num.parse_u64(args[i + 1])?) } catch { _ => .None }
+            let .Some(v) = v_opt else { eprintln("ERROR: invalid --expert-cache-mb '${args[i + 1]}'"); return 1u8 }
+            rt.expert_cache_mb = v; i += 2
+        } else if a == "--cache-policy" && i + 1 < args.len() {
+            let pol: str = args[i + 1]
+            if pol == "class-lru" { rt.cache_policy = inkling.config.ExpertCachePolicy.ClassLru }
+            else if pol == "lru" { rt.cache_policy = inkling.config.ExpertCachePolicy.Lru }
+            else { eprintln("ERROR: invalid --cache-policy '$pol'"); return 1u8 }
+            i += 2
+        } else if a == "--simd" && i + 1 < args.len() {
+            let mode: str = args[i + 1]
+            if mode == "sdot" { rt.use_arm_sdot = true }
+            else if mode == "madd" { rt.use_arm_sdot = false }
+            else if mode == "auto" { rt.use_arm_sdot = inkling.config.detect_default_arm_sdot() }
+            else { eprintln("ERROR: invalid --simd '$mode'"); return 1u8 }
+            i += 2
+        } else {
+            eprintln("ERROR: unrecognized or incomplete eval-kl flag '$a'")
+            return 1u8
+        }
+    }
+    if model_dir.len() == 0 || (save_logits_path.len() == 0 && ref_logits_path.len() == 0) {
+        eprintln("Usage: inkling eval-kl --model <dir> (--ref-logits <base.logits> | (--text-file <wiki.test.raw> | --tokens-from <ref.logits>) --save-logits <out.logits>) [--chunks 40] [--ctx 512] [--batch 32] [--passes 3] [--dense bf16|q8|q4|f32] [--gate-quant f32|q8] [--lm-head bf16|q8|q4|f32] [--kv f32|q8|q4] [--exact-moe] [--expert-cache-mb 4096] [--cache-policy class-lru|lru] [--simd auto|madd|sdot]")
+        return 1u8
+    }
+
+    let cfg_text: str = try { std.sys.Fs.read_text("$model_dir/config.json")? } catch { _ => { eprintln("ERROR: could not read $model_dir/config.json"); return 1u8 } }
+    let cfg = try { inkling.config.parse_config_json(cfg_text)? } catch { _ => { eprintln("ERROR: failed to parse $model_dir/config.json"); return 1u8 } }
+    let passes: u64 = if rt.num_passes > 0 { rt.num_passes } else { cfg.num_passes }
+    let v_len: u64 = cfg.unpadded_vocab_size
+
+    let t_load: u64 = std.sys.Clock.now()
+    let m_opt: Option<inkling.model.Inkling2Model> = try {
+        .Some(inkling.model.load_from_model_dir(model_dir, cfg, rt)?)
+    } catch {
+        e => { eprintln("ERROR: failed to load model from $model_dir (${st_error_msg(e)})"); .None }
+    }
+    let .Some(model) = m_opt else { return 1u8 }
+    let load_ms: f64 = (std.sys.Clock.now() - t_load).to_f64() / 1.0e6
+    let is_streamed: bool = model.has_streamed_experts()
+    let cache = inkling.cache.ModelCache.new(cfg, passes, rt.kv_quant, false, n_ctx_req + 16)
+    if is_streamed {
+        cache.expert_lru = inkling.cache.ExpertLruCache.for_budget_mb_with_policy(cfg, rt.expert_cache_mb, rt.cache_policy)
+    }
+    let arena = inkling.cache.ScratchArena.new(cfg)
+
+    if ref_logits_path.len() > 0 {
+        let .Some(hdr) = read_llama_logits_header(ref_logits_path, v_len) else { return 1u8 }
+        let n_ctx: u64 = hdr.n_ctx
+        let first: u64 = n_ctx / 2
+        let n_scored: u64 = n_ctx - 1 - first
+        let n_chunk: u64 = if n_chunks_req < hdr.n_chunk { n_chunks_req } else { hdr.n_chunk }
+        let eval_toks = hdr.tokens[0..(n_chunk * n_ctx)]
+        let thash: u64 = fnv1a_64_u64_slice(eval_toks)
+        let rec_bytes: u64 = llama_logits_rec_bytes(v_len)
+        println("=== Blood-Inkling Verified Full-Logit KL Evaluation (llama-perplexity compatible) ===")
+        println("Loaded model in ${fmt_fixed(load_ms, 1)} ms | backbone=${model.total_weight_bytes() / (1024 * 1024)} MiB | cache=${rt.expert_cache_mb} MiB | passes=$passes | batch=$batch_size | exact_moe=${!rt.fast_sdot}")
+        println("Ref logits: $ref_logits_path | n_ctx=$n_ctx | first=$first | scored/chunk=$n_scored | chunks=$n_chunk/${hdr.n_chunk} | n_vocab=$v_len | token_hash=0x${fmt_hex64(thash)}")
+
+        let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Fs.open(ref_logits_path, std.sys.OpenHow.Read)?) } catch { _ => .None }
+        let .Some(ref_fd) = fd_opt else { eprintln("ERROR: failed reopening $ref_logits_path"); return 1u8 }
+        defer { std.sys.Fs.close_quiet(move ref_fd) }
+
+        let kld = KlStats.zero()
+        let t_eval0: u64 = std.sys.Clock.now()
+        for ci in 0u64..n_chunk {
+            let tc0: u64 = std.sys.Clock.now()
+            let c_start: u64 = ci * n_ctx
+            let .Some(c_logits) = eval_chunk_logits(
+                model, eval_toks[c_start..(c_start + n_ctx)], n_ctx, first, batch_size, is_streamed, rt, mut cache, mut arena,
+            ) else { return 1u8 }
+
+            for si in 0u64..n_scored {
+                let rec_off: u64 = hdr.data_offset + (ci * n_scored + si) * rec_bytes
+                let rec_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read_exact_at(ref_fd, rec_off, rec_bytes)?) } catch { _ => .None }
+                let .Some(rec) = rec_opt else { eprintln("ERROR: failed reading base log-prob record chunk=$ci si=$si"); return 1u8 }
+                let target_tok: u64 = eval_toks[c_start + first + si + 1]
+                let loff: u64 = si * v_len
+                score_llama_kl_record(c_logits[loff..(loff + v_len)], v_len, rec.view_of(), target_tok, mut kld)
+            }
+            let c_sec: f64 = (std.sys.Clock.now() - tc0).to_f64() / 1.0e9
+            let cnt: f64 = kld.count.to_f64()
+            let mean_kld: f64 = kld.sum_kld / cnt
+            let ppl_test: f64 = std.f64.exp(kld.sum_nll / cnt)
+            let ppl_base: f64 = std.f64.exp(kld.sum_nll_base / cnt)
+            let rms_pd: f64 = std.f64.sqrt(kld.sum_p_diff2 / cnt)
+            let same_pct: f64 = (kld.n_same_top.to_f64() * 100.0) / cnt
+            println("[chunk ${ci + 1}/$n_chunk] ${fmt_fixed(c_sec, 1)}s | PPL=${fmt_fixed(ppl_test, 4)} (base=${fmt_fixed(ppl_base, 4)}) | KLD=${fmt_fixed(mean_kld, 6)} | Δp_RMS=${fmt_fixed(rms_pd, 6)} | same_top=${fmt_fixed(same_pct, 2)}% (${kld.n_same_top}/${kld.count})")
+        }
+        let tot_sec: f64 = (std.sys.Clock.now() - t_eval0).to_f64() / 1.0e9
+        let cnt: f64 = kld.count.to_f64()
+        let mean_kld: f64 = kld.sum_kld / cnt
+        let kld_var: f64 = kld.sum_kld2 / cnt - mean_kld * mean_kld
+        let kld_se: f64 = if kld_var > 0.0 && kld.count > 1 { std.f64.sqrt(kld_var / (cnt - 1.0)) } else { 0.0 }
+        let ppl_test: f64 = std.f64.exp(kld.sum_nll / cnt)
+        let ppl_base: f64 = std.f64.exp(kld.sum_nll_base / cnt)
+        let ln_ratio: f64 = (kld.sum_nll - kld.sum_nll_base) / cnt
+        let rms_pd: f64 = std.f64.sqrt(kld.sum_p_diff2 / cnt)
+        let same_pct: f64 = (kld.n_same_top.to_f64() * 100.0) / cnt
+        println("")
+        println("=== FINAL VERIFIED KL RESULT ===")
+        println("Scored positions : ${kld.count} ($n_chunk chunks x $n_scored pos, n_ctx=$n_ctx, first=$first, n_vocab=$v_len)")
+        println("Token ID hash    : 0x${fmt_hex64(thash)} (verified exact match to $ref_logits_path)")
+        println("PPL (test/base)  : ${fmt_fixed(ppl_test, 4)} / ${fmt_fixed(ppl_base, 4)} | ln(PPL/base)=${fmt_fixed(ln_ratio, 6)}")
+        println("Mean KLD         : ${fmt_fixed(mean_kld, 6)} +/- ${fmt_fixed(kld_se, 6)}")
+        println("Same top token   : ${fmt_fixed(same_pct, 2)}% (${kld.n_same_top}/${kld.count})")
+        println("Δp RMS / max|Δp| : ${fmt_fixed(rms_pd, 6)} / ${fmt_fixed(kld.max_p_diff, 6)}")
+        println("Wall time        : ${fmt_fixed(tot_sec, 1)} s (${fmt_fixed((n_chunk * (n_ctx - 1)).to_f64() / (tot_sec + 0.001), 2)} tok/s)")
+        return 0u8
+    }
+
+    // Save-logits mode: obtain exact evaluation tokens from `--tokens-from`, `--token-ids-file`, or `--text-file`
+    let n_ctx: u64 = n_ctx_req
+    let all_toks: Vec<u64> = if tokens_from_path.len() > 0 {
+        let .Some(hdr) = read_llama_logits_header(tokens_from_path, v_len) else { return 1u8 }
+        n_ctx = hdr.n_ctx
+        hdr.tokens
+    } else if token_ids_file.len() > 0 {
+        let id_opt: Option<str> = try { .Some(std.sys.Fs.read_text(token_ids_file)?) } catch { _ => .None }
+        let .Some(id_text) = id_opt else {
+            eprintln("ERROR: could not read --token-ids-file '$token_ids_file'")
+            return 1u8
+        }
+        let .Some(ids) = parse_u64_list_flexible(id_text) else {
+            eprintln("ERROR: failed parsing token IDs from '$token_ids_file'")
+            return 1u8
+        }
+        for ti in 0u64..ids.len() {
+            if ids[ti] >= v_len {
+                eprintln("ERROR: token ID ${ids[ti]} at index $ti >= unpadded_vocab_size $v_len")
+                return 1u8
+            }
+        }
+        ids
+    } else if text_file.len() > 0 {
+        let tok_text: str = try { std.sys.Fs.read_text("$model_dir/tokenizer.json")? } catch { _ => { eprintln("ERROR: could not read $model_dir/tokenizer.json"); return 1u8 } }
+        let tok = try { inkling.tokenizer.Tokenizer.from_json(tok_text)? } catch { _ => { eprintln("ERROR: failed to parse $model_dir/tokenizer.json"); return 1u8 } }
+        let raw_txt: str = try { std.sys.Fs.read_text(text_file)? } catch { _ => { eprintln("ERROR: could not read --text-file '$text_file'"); return 1u8 } }
+        tok.encode(raw_txt)
+    } else {
+        eprintln("ERROR: --save-logits requires --tokens-from, --token-ids-file, or --text-file")
+        return 1u8
+    }
+    let max_chunks: u64 = all_toks.len() / n_ctx
+    if chunk_start >= max_chunks {
+        eprintln("ERROR: --chunk-start $chunk_start >= available chunks $max_chunks")
+        return 1u8
+    }
+    let avail_chunks: u64 = max_chunks - chunk_start
+    let n_chunk: u64 = if n_chunks_req < avail_chunks { n_chunks_req } else { avail_chunks }
+    if n_chunk == 0 {
+        eprintln("ERROR: input has only ${all_toks.len()} tokens (< n_ctx=$n_ctx)")
+        return 1u8
+    }
+    let tok_off: u64 = chunk_start * n_ctx
+    let eval_toks = all_toks[tok_off..(tok_off + n_chunk * n_ctx)]
+    let thash: u64 = fnv1a_64_u64_slice(eval_toks)
+    let first: u64 = n_ctx / 2
+    let n_scored: u64 = n_ctx - 1 - first
+    let rec_bytes: u64 = llama_logits_rec_bytes(v_len)
+
+    println("=== Blood-Inkling Reference Logits Generator (llama-perplexity '_logits_' format) ===")
+    println("Loaded model in ${fmt_fixed(load_ms, 1)} ms | backbone=${model.total_weight_bytes() / (1024 * 1024)} MiB | cache=${rt.expert_cache_mb} MiB | passes=$passes | batch=$batch_size | exact_moe=${!rt.fast_sdot}")
+    println("Output: $save_logits_path | chunk_start=$chunk_start | chunks=$n_chunk | n_ctx=$n_ctx | first=$first | scored/chunk=$n_scored | n_vocab=$v_len | token_hash=0x${fmt_hex64(thash)}")
+
+    let af_opt: Option<std.sys.AtomicFile> = try { .Some(std.sys.AtomicFile.create(save_logits_path, 420u32)?) } catch { _ => .None }
+    let .Some(af) = af_opt else { eprintln("ERROR: failed creating $save_logits_path"); return 1u8 }
+
+    // Write 20-byte header + exact int32 token array
+    let hdr_b = std.bytes.Bytes.with_capacity(20 + n_chunk * n_ctx * 4)
+    hdr_b.push_str("_logits_")
+    push_u32_le(mut hdr_b, n_ctx.to_u32())
+    push_u32_le(mut hdr_b, v_len.to_u32())
+    push_u32_le(mut hdr_b, n_chunk.to_u32())
+    for ti in 0u64..(n_chunk * n_ctx) {
+        push_u32_le(mut hdr_b, eval_toks[ti].to_u32())
+    }
+    let ok_hdr: bool = try { std.sys.AtomicFile.write_all(af, hdr_b.view_of())?; true } catch { _ => false }
+    if !ok_hdr {
+        std.sys.AtomicFile.abort(move af)
+        eprintln("ERROR: failed writing header to $save_logits_path")
+        return 1u8
+    }
+
+    let rec_buf: Vec<u8> = Vec.filled(rec_bytes, 0u8)
+    let sum_nll: f64 = 0.0
+    let count: u64 = 0
+    let t_gen0: u64 = std.sys.Clock.now()
+    for ci in 0u64..n_chunk {
+        let tc0: u64 = std.sys.Clock.now()
+        let c_start: u64 = ci * n_ctx
+        let c_opt = eval_chunk_logits(
+            model, eval_toks[c_start..(c_start + n_ctx)], n_ctx, first, batch_size, is_streamed, rt, mut cache, mut arena,
+        )
+        let .Some(c_logits) = c_opt else {
+            std.sys.AtomicFile.abort(move af)
+            return 1u8
+        }
+        for si in 0u64..n_scored {
+            let target_tok: u64 = eval_toks[c_start + first + si + 1]
+            let loff: u64 = si * v_len
+            let nll: f64 = encode_llama_log_probs_record(c_logits[loff..(loff + v_len)], v_len, target_tok, mut rec_buf)
+            sum_nll += nll
+            count += 1
+            let ok_w: bool = try { std.sys.AtomicFile.write_all(af, rec_buf.view_of())?; true } catch { _ => false }
+            if !ok_w {
+                std.sys.AtomicFile.abort(move af)
+                eprintln("ERROR: failed writing record chunk=$ci si=$si")
+                return 1u8
+            }
+        }
+        let c_sec: f64 = (std.sys.Clock.now() - tc0).to_f64() / 1.0e9
+        let ppl: f64 = std.f64.exp(sum_nll / count.to_f64())
+        println("[save chunk ${ci + 1}/$n_chunk] ${fmt_fixed(c_sec, 1)}s | running PPL=${fmt_fixed(ppl, 4)} ($count scored)")
+    }
+    let ok_c: bool = try { std.sys.AtomicFile.commit(move af)?; true } catch { _ => false }
+    if !ok_c {
+        eprintln("ERROR: failed committing $save_logits_path")
+        return 1u8
+    }
+    let tot_sec: f64 = (std.sys.Clock.now() - t_gen0).to_f64() / 1.0e9
+    println("Saved verified '_logits_' file to $save_logits_path | PPL=${fmt_fixed(std.f64.exp(sum_nll / count.to_f64()), 4)} | token_hash=0x${fmt_hex64(thash)} | wall=${fmt_fixed(tot_sec, 1)} s")
+    0u8
+}
+
+// ============================================================================
+// Subcommand 6: `info`
 // ============================================================================
 
 priv fn cmd_info() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
@@ -2136,9 +2903,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
                 cmd_bench(mode)
             }
             "run" => cmd_run(args[1..])
+            "eval-kl" => cmd_eval_kl(args[1..])
             "tokenize" => cmd_tokenize(args[1..])
             _ => {
-                eprintln("ERROR: unknown command '$cmd'. Usage: inkling [info | parity [dir] [--strict-quant] | bench <tiny|mini4|mini4q4|mini8|stream|all> | run --model <dir> ... | tokenize <tokenizer.json> [--chat <effort>] <text>]")
+                eprintln("ERROR: unknown command '$cmd'. Usage: inkling [info | parity [dir] [--strict-quant] | bench <tiny|mini4|mini4q4|mini8|stream|all> | run --model <dir> ... | eval-kl --model <dir> ... | tokenize <tokenizer.json> [--chat <effort>] <text>]")
                 1u8
             }
         }
@@ -2268,4 +3036,44 @@ test "parity comparator rejects corrupted logits, zero-norm, NaN, Inf, top-1 dro
         assert p95 >= 40.0
     }
 }
+
+test "llama-perplexity KL encoder/scorer, token-ID parser, and FNV-1a hash are exact" {
+    // 1. Flexible token ID parsing + deterministic FNV-1a token-ID hash
+    let .Some(ids_a) = parse_u64_list_flexible("[12, 345, 6789]\n") else { assert false; return }
+    let .Some(ids_b) = parse_u64_list_flexible("12 345\n6789") else { assert false; return }
+    assert ids_a.len() == 3 && ids_b.len() == 3
+    assert ids_a[0] == 12 && ids_a[1] == 345 && ids_a[2] == 6789
+    assert fnv1a_64_u64_slice(ids_a.view_of()) == fnv1a_64_u64_slice(ids_b.view_of())
+    let .Some(ids_c) = parse_u64_list_flexible("12 346 6789") else { assert false; return }
+    assert fnv1a_64_u64_slice(ids_a.view_of()) != fnv1a_64_u64_slice(ids_c.view_of())
+    assert match parse_u64_list_flexible("   , \n ") { .None => true, _ => false }
+
+    // 2. llama-perplexity uint16 log-prob record sizing & self-KL == 0
+    let n_vocab: u64 = 5
+    // nv = 2 * ((5+1)/2) + 4 = 10 u16s = 20 bytes
+    assert llama_logits_rec_bytes(n_vocab) == 20
+    let base_logits: [f32; 5] = [1.0, 3.0, 0.5, -1.0, 2.0]
+    let rec: Vec<u8> = Vec.filled(llama_logits_rec_bytes(n_vocab), 0u8)
+    let nll0: f64 = encode_llama_log_probs_record(base_logits, n_vocab, 1, mut rec)
+    assert nll0 > 0.0 && nll0 < 1.0
+
+    let kld_self = KlStats.zero()
+    score_llama_kl_record(base_logits, n_vocab, rec.view_of(), 1, mut kld_self)
+    assert kld_self.count == 1
+    assert kld_self.n_same_top == 1
+    assert std.f64.abs(kld_self.sum_kld) < 1.0e-4
+    assert kld_self.max_p_diff < 1.0e-4
+
+    // 3. Analytic KL against a shifted distribution must be strictly positive and match D_KL(P_base || P_test)
+    let shifted_logits: [f32; 5] = [2.5, 1.5, 0.5, -1.0, 2.0]
+    let kld_diff = KlStats.zero()
+    score_llama_kl_record(shifted_logits, n_vocab, rec.view_of(), 1, mut kld_diff)
+    assert kld_diff.count == 1
+    assert kld_diff.n_same_top == 0
+    // Base top is idx 1 (logit 3.0), shifted top is idx 0 (logit 2.5); KL should be > 0.3
+    assert kld_diff.sum_kld > 0.3 && kld_diff.sum_kld < 1.5
+    assert kld_diff.max_p_diff > 0.1
+}
+
+
 

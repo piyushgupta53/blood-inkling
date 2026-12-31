@@ -38,7 +38,7 @@ Zero C/C++/Rust FFI, zero garbage collector, zero `unsafe` blocks, and compile-t
 ### 1. Automatic GitHub Actions Apple Silicon CI & Benchmarks
 Every push to `main` (or manual **Actions -> Apple Silicon ARM64 CI & Benchmark -> Run workflow**) runs across `macos-26` ARM64, `ubuntu-24.04` x86-64, and `ubuntu-24.04-arm` ARM64:
 - Installs Bloodlang `v0.0.27`
-- Runs `blood check`, all **27/27** unit tests (including `@budget(max_heap_allocs: 0)` on Q8/Q4 KV + ARM64 `sdot`, bit-exact 4-row packed Q8/Q4/NVFP4 tests, parallel Rank-64 Q8 `fused_message_gate_qkv_3x`, wave-pinned tight-budget mixed NVFP4+MXFP8 eviction regression tests, `ClassLRU` hot-expert protection test, shared-KV causality, delta-slot wraparound rollback, atomic streaming error rollback, DSpark RoPE sync & positive-temperature rejection sampling, and NaN/Inf/zero-norm parity rejection), and `blood lint` (`0 unwired_export`)
+- Runs `blood check`, all **29/29** unit tests (including `@budget(max_heap_allocs: 0)` on Q8/Q4 KV + ARM64 `sdot`, bit-exact 4-row packed Q8/Q4/NVFP4 tests, 8-layer scale `H=128/inter=64/E=8/V=500` cross-ISA/packed4/batch-vs-seq equivalence, parallel Rank-64 Q8 `fused_message_gate_qkv_3x`, wave-pinned tight-budget mixed NVFP4+MXFP8 eviction regression tests, `ClassLRU` hot-expert protection test, shared-KV causality, delta-slot wraparound rollback, atomic streaming error rollback, DSpark RoPE sync & positive-temperature rejection sampling, `llama-perplexity` uint16 KL encoder/scorer + FNV-1a token hashing, and NaN/Inf/zero-norm parity rejection), and `blood lint` (`0 unwired_export`)
 - Builds the native release binary (`./build_macos.sh native` on macOS, `BLOOD_CPU=native` on Linux)
 - Runs `./target/inkling parity tests/fixtures/tiny_parity --strict-quant` (all **19/19** PyTorch parity checks enforced!) plus **6/6** negative CLI / missing-ref / NaN / all-zero exit-code checks (`RC1..RC6`) on all three architectures
 - Audits real emitted ARM64 `sdot`, `udot`, `usdot`, `tbl`, and `fmla` opcodes via `otool -tV`
@@ -57,7 +57,56 @@ HF_TOKEN=hf_xxx ./scripts/cloud_mac_profile.sh --download-model
 
 ## Real Trained 26.4B Checkpoint Evaluation (`thinkingmachines/Inkling-2-Mini`)
 
-Tested directly against the official SHA-256 verified `19.53 GB` checkpoint (`model-00001-of-00001.safetensors`, SHA-256 `65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1`) on a 4-vCPU Intel Xeon VM (`15 GiB` RAM, host STREAM Read `17.23 GB/s` median / `24.30 GB/s` peak, raw `O_DIRECT` disk read `728 MB/s`).
+Tested directly against the official SHA-256 verified `19.53 GB` safetensors checkpoint (`model-00001-of-00001.safetensors`, SHA-256 `65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1`) and mainline **`llama.cpp` (`328e4c9`, CPU-only)** running official `ggml-org/Inkling-2-Mini-GGUF/Inkling-2-Mini-NVFP4.gguf` (`16.41 GiB` / `18.75 GB`) on a 4-vCPU Intel Xeon AVX2+FMA VM (`15 GiB` RAM + `8 GiB` swap, host STREAM Read `17.2–29.4 GB/s`, block device `vda` with `8192 KiB` kernel readahead delivering `411.5 MB/s` cold `QD=1` / `871.2 MB/s` `QD=4` burst vs `~167 MB/s` sustained cold `dd`).
+
+### 0. Head-to-Head CPU Baseline vs Mainline `llama.cpp` (`4T`, Standard 3-Pass Checkpoint, `temp=0.0`)
+
+- **Exact WikiText-2 Token-ID Parity**: Verified **`20,480 / 20,480` (`100.000%`, `0` mismatches)** identical token IDs between Blood-Inkling's pure Bloodlang `o200k` tokenizer and `llama.cpp` across all `40 × 512` WikiText-2 chunks.
+- **Independent Official PyTorch FP32 Validation (`scripts/validate_bf16_ref_pytorch.py`, `transformers 5.27.1` `Inkling2LoopForCausalLM` streaming real 26.4B weights, `n_ctx=32`, `15` scored pos, full `200,058`-vocab logits)**:
+
+| Engine / Config (vs Official PyTorch FP32, `PPL = 40.8344`) | PPL | `ln(PPL/base)` | Mean KLD | Same Top-1 | `Δp` RMS |
+|---|---:|---:|---:|---:|---:|
+| **Blood Exact BF16 (`--dense bf16 --lm-head bf16 --gate-quant f32 --kv f32 --exact-moe`)** | **`40.8344`** | **`-0.000002`** | **`-0.000004 ± 0.000004`** | **`100.00% (15/15)`** | **`0.0005%`** |
+| **Official `llama.cpp` NVFP4 (`Inkling-2-Mini-NVFP4.gguf`)** | `40.9310` | `+0.00236` | `0.00303 ± 0.00147` | `93.33% (14/15)` | `0.506%` |
+| **Blood Config A (`Q8 dense + Q8 LM + FP32 ctrl + Q8 KV`)** | `40.5055` | `-0.00809` | `0.003425 ± 0.001521` | `93.33% (14/15)` | `0.498%` |
+| **Blood 4-Chunk BF16 Ref (`fast_sdot=true`, Q8_16 MoE acts)** | `39.8645` | `-0.02404` | `0.007355 ± 0.003721` | `93.33% (14/15)` | `0.427%` |
+| **Blood Config B (Low-Mem `Q4 dense + Q4 LM + Q8 ctrl + Q4 KV`)** | `38.0246` | `-0.07129` | `0.085315 ± 0.037935` | `86.67% (13/15)` | `3.483%` |
+
+- **4-Chunk WikiText-2 Full-Logit KL Evaluation (`4 × 512`, `1,020` scored positions, `first=256`, `n_vocab=200,058`, `token_hash=0x4b95ba2b34648569`, context reset per chunk, binary `llama-perplexity` `_logits_` format)**:
+  - *Transparency note*: The shared 4-chunk reference (`blood_bf16_4c.logits`, `base PPL = 6.5291`) uses BF16 dense/LM + FP32 controllers/KV with `fast_sdot=true` (Q8_16 MoE activations) because scalar `--exact-moe` exceeded the VM's 10-minute per-command limit (`Inkling-2-Mini-BF16.gguf` is `52.2 GB`). Because Blood Config A shares Q8_16 MoE activations with `blood_bf16_4c.logits`, interpret this alongside the true PyTorch FP32 validation above; full `40 × 512` evaluation against exact FP32/BF16 is deferred to a higher-RAM/multi-core machine.
+
+| Engine / Config (4-Chunk Shared `blood_bf16_4c.logits`, `1,020` pos) | PPL (`base=6.5291`) | `ln(PPL/base)` | Mean KLD | Same Top-1 | `Δp` RMS |
+|---|---:|---:|---:|---:|---:|
+| **Official `llama.cpp` NVFP4 (`llama-perplexity --kl-divergence`)** | `6.6082 ± 0.5233` | `+0.01205` | `0.003200 ± 0.000479` | **`98.14% (1001/1020)`** | `1.461%` |
+| **Blood Config A (`Q8 dense + Q8 LM + FP32 ctrl + Q8 KV`)** | **`6.6040`** | **`+0.01140`** | **`0.002291 ± 0.000182`** | `97.25% (992/1020)` | **`1.250%`** |
+| **Blood Config B (Low-Mem `Q4 dense + Q4 LM + Q8 ctrl + Q4 KV`)** | `6.7322` | `+0.03064` | `0.023892 ± 0.001257` | `92.94% (948/1020)` | `4.493%` |
+
+- **Head-to-Head CPU-Only Performance (`scripts/bench_head_to_head.py`, verified identical `128`-token WikiText-2 prompt -> `32` generated tokens, `4T`, `ctx=1024`, `passes=3`, `temp=0.0`)**:
+  - *Note*: Cold runs explicitly evict the model file(s) from the Linux OS page cache via `posix_fadvise(POSIX_FADV_DONTNEED)`. Canonical `llama-bench` (`-t 4 -ngl 0 -r 2`): `pp128 = 4.49 ± 0.71 t/s`, `pp512 = 5.33 ± 0.13 t/s`, `tg32 = 2.04 ± 0.07 t/s`, `Peak RSS = 13,822 MiB`, `Swap = 180 MiB`, `DiskRead = 46.14 GB`.
+
+| Regime & Engine | Cold / Warm | Wall | Cold TTFT | Warm TTFT | Prefill (`pp`) | Decode (`tg`) | Peak RSS | Peak Swap | Physical Disk Read |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Unrestricted** — `llama.cpp` NVFP4 (`16.4 GiB` GGUF) | Cold | `135.9 s` | `116.2 s` | `66.3 s` | `1.93 t/s` | `1.57 t/s` | `14,959 MiB` | `453 MiB` | `32.61 GB` |
+| **Unrestricted** — `llama.cpp` NVFP4 | Warm | **`102.1 s`** | **`82.5 s`** | **`63.6 s`** | **`2.01 t/s`** | `1.58 t/s` | `14,634 MiB` | `235 MiB` | `20.49 GB` |
+| **Unrestricted** — Blood **Config A** (`Q8 + FP32 ctrl + Q8 KV`, `10 GiB`) | Cold | `180.7 s` | `164.3 s` | `137.5 s` | `0.90 t/s` | **`2.14 t/s`** | `12,051 MiB` | `1,988 MiB` | `17.23 GB` |
+| **Unrestricted** — Blood **Config A** (`10 GiB`, 32/32 exact tokens == `llama.cpp`) | Warm | `120.6 s` | `107.8 s` | `88.8 s` | `1.40 t/s` | **`2.61 t/s`** (**1.65×**) | `12,638 MiB` | **`0 MiB`** | `18.25 GB` |
+| **Unrestricted** — Blood **Config B** (`Q4 + Q8 ctrl + Q4 KV`, `10 GiB`) | Cold | `153.9 s` | `142.0 s` | `112.3 s` | `1.10 t/s` | **`2.81 t/s`** (**1.79×**) | `12,026 MiB` | **`0 MiB`** | `18.13 GB` |
+| **Unrestricted** — Blood **Config B** (`10 GiB`) | Warm | `112.7 s` | `100.0 s` | `76.3 s` | `1.70 t/s` | **`2.63 t/s`** (**1.66×**) | `12,026 MiB` | **`0 MiB`** | `16.69 GB` |
+| **Constrained (`2.5 GiB ClassLRU`)** — `llama.cpp` `--moe-cache-mib 2560` | — | *FAILS* | — | — | — | — | — | — | *`MoE cache requires a GPU backend`* |
+| **Constrained (`2.5 GiB ClassLRU`)** — Blood **Config A** | Cold / Warm | `188.1 / 133.4 s` | `165.6 / 109.8 s` | `145.0 / 86.1 s` | `0.90 / 1.50 t/s` | `1.40 / 1.33 t/s` | **`5,502 MiB`** | **`0 MiB`** | `30.5 / 21.0 GB` *(75.5 GB logical `pread`)* |
+| **Constrained (`2.5 GiB ClassLRU`)** — Blood **Config B** | Cold / Warm | `180.5 / 119.3 s` | `161.8 / 100.8 s` | `138.1 / 77.3 s` | `0.90 / 1.70 t/s` | **`1.68 / 1.71 t/s`** | **`4,896 MiB`** | **`0 MiB`** | `28.3 / 21.6 GB` *(75.1 GB logical `pread`)* |
+
+- **Real 26.4B Per-Component Decode Profile (`--profile`, avg over 23 decode tokens)**:
+
+| Component | Config A `2.5 GiB` (`715.3 ms/tok`) | Config A `10 GiB` (`363.7 ms/tok`) | Config B `2.5 GiB` (`576.3 ms/tok`) | Config B `10 GiB` (`362.1 ms/tok`) |
+|---|---:|---:|---:|---:|
+| **MoE Expert I/O (SSD/LRU)** | **`363.6 ms (50.8%)`** | `27.9 ms (7.7%)` | **`245.6 ms (42.6%)`** | `38.1 ms (10.5%)` |
+| **MoE Expert Compute** | `202.5 ms (28.3%)` | **`191.1 ms (52.5%)`** | `205.7 ms (35.7%)` | **`200.7 ms (55.4%)`** |
+| **Attn Projections (QKV+O)** | `75.2 ms (10.5%)` | **`72.9 ms (20.0%)`** | `63.6 ms (11.0%)` | **`61.2 ms (16.9%)`** |
+| **Attention Core (GQA+KV)** | `23.6 ms (3.3%)` | `22.2 ms (6.1%)` | `23.6 ms (4.1%)` | `23.1 ms (6.4%)` |
+| **LM Head (200K vocab)** | `18.5 ms (2.6%)` | `17.6 ms (4.8%)` | `12.7 ms (2.2%)` | `13.2 ms (3.7%)` |
+| **MessageGate Controllers** | `18.4 ms (2.6%)` *(FP32)* | `17.8 ms (4.9%)` *(FP32)* | `11.5 ms (2.0%)` *(Q8)* | `11.4 ms (3.1%)` *(Q8)* |
+| **Router + ShortConvs + Norms** | `11.1 ms (1.6%)` | `10.6 ms (3.0%)` | `11.2 ms (1.9%)` | `10.8 ms (3.0%)` |
 
 ### 1. Real Cache-Budget Sweep & Live `ClassLRU` vs `LRU` A/B (Identical 64-tok Math Prompt -> 57-tok EOS Answer `$27`, `q4` dense/LM/KV, 3 passes)
 

@@ -509,39 +509,105 @@ def analyze_routing(trace_paths):
         )
 
 
-def analyze_passes(p1_csv, p2_csv, p3_csv, probe_csv):
-    def load_top1(path):
-        out = {}
-        with open(path, newline="") as f:
-            for r in csv.DictReader(f):
-                out[int(r["step"])] = {
-                    "input_tok": int(r["input_tok"]),
-                    "pred_top1": int(r["pred_top1"]),
-                    "margin": float(r["margin"]),
-                    "prob": float(r["top1_prob"]),
-                }
-        return out
+def _fnv1a_64_u64(ids):
+    h = 0xcbf29ce484222325
+    for v in ids:
+        for shift in range(0, 64, 8):
+            h ^= (v >> shift) & 0xFF
+            h = (h * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    return h
 
-    d1, d2, d3 = load_top1(p1_csv), load_top1(p2_csv), load_top1(p3_csv)
+
+def _load_top1_strict(path):
+    out = {}
+    with open(path, newline="") as f:
+        for row_idx, r in enumerate(csv.DictReader(f)):
+            step = int(r["step"])
+            if step in out:
+                raise SystemExit(f"ERROR: duplicate step={step} in {path} (row {row_idx})")
+            out[step] = {
+                "input_tok": int(r["input_tok"]),
+                "pred_top1": int(r["pred_top1"]),
+                "top1_logit": float(r["top1_logit"]) if "top1_logit" in r else 0.0,
+                "margin": float(r["margin"]),
+                "prob": float(r["top1_prob"]),
+            }
+    if not out:
+        raise SystemExit(f"ERROR: empty top-1 CSV: {path}")
+    expected_steps = list(range(len(out)))
+    actual_steps = sorted(out.keys())
+    if actual_steps != expected_steps:
+        raise SystemExit(
+            f"ERROR: non-contiguous steps in {path}: expected 0..{len(out)-1}, "
+            f"got min={actual_steps[0]} max={actual_steps[-1]} count={len(actual_steps)}"
+        )
+    return out
+
+
+def verify_teacher_forced_histories(labeled_tables):
+    """Strictly verifies identical sequence lengths, step indices, and input_tok at every step."""
+    ref_name, ref = labeled_tables[0]
+    n = len(ref)
+    ref_ids = [ref[s]["input_tok"] for s in range(n)]
+    for name, tbl in labeled_tables[1:]:
+        if len(tbl) != n:
+            raise SystemExit(
+                f"ERROR: teacher-forced sequence length mismatch: {ref_name} has {n} steps, "
+                f"{name} has {len(tbl)} steps (refusing to compare mismatched histories)"
+            )
+        for s in range(n):
+            if tbl[s]["input_tok"] != ref[s]["input_tok"]:
+                raise SystemExit(
+                    f"ERROR: teacher-forced input token history mismatch at step {s}: "
+                    f"{ref_name} input_tok={ref[s]['input_tok']} != {name} input_tok={tbl[s]['input_tok']} "
+                    f"(runs are NOT identically teacher-forced!)"
+                )
+    return n, _fnv1a_64_u64(ref_ids)
+
+
+def compare_top1_pair(ref_csv, test_csv):
+    ref = _load_top1_strict(ref_csv)
+    tst = _load_top1_strict(test_csv)
+    n, tok_hash = verify_teacher_forced_histories([("ref", ref), ("test", tst)])
+    same = sum(1 for s in range(n) if ref[s]["pred_top1"] == tst[s]["pred_top1"])
+    max_ldiff = max(abs(ref[s]["top1_logit"] - tst[s]["top1_logit"]) for s in range(n))
+    max_pdiff = max(abs(ref[s]["prob"] - tst[s]["prob"]) for s in range(n))
+    print(f"=== Verified Teacher-Forced Top-1 Comparison (n={n} steps) ===")
+    print(f"Verified identical input token history: {n}/{n} steps, FNV-1a token_hash=0x{tok_hash:016x}")
+    print(f"Top-1 agreement: {same}/{n} ({100.0 * same / n:.2f}%) | max|Δtop1_logit|={max_ldiff:.4f} | max|Δtop1_prob|={max_pdiff:.6f}")
+
+
+def analyze_passes(p1_csv, p2_csv, p3_csv, probe_csv):
+    d1, d2, d3 = _load_top1_strict(p1_csv), _load_top1_strict(p2_csv), _load_top1_strict(p3_csv)
+    n, tok_hash = verify_teacher_forced_histories([("p1", d1), ("p2", d2), ("p3", d3)])
+    steps = list(range(n))
+
     probes = {}
     if probe_csv:
         with open(probe_csv, newline="") as f:
             for r in csv.DictReader(f):
-                probes[int(r["step"])] = {
+                s = int(r["step"])
+                if s >= n:
+                    raise SystemExit(f"ERROR: probe CSV step {s} exceeds sequence length {n}")
+                if "tok_id" in r and int(r["tok_id"]) != d3[s]["input_tok"]:
+                    raise SystemExit(
+                        f"ERROR: probe CSV token mismatch at step {s}: "
+                        f"probe tok_id={r['tok_id']} != p3 input_tok={d3[s]['input_tok']}"
+                    )
+                probes[s] = {
                     "cos_h12": float(r["cos_h12"]),
                     "cos_h23": float(r["cos_h23"]),
                     "rel_d12": float(r["rel_d12"]),
                     "rel_d23": float(r["rel_d23"]),
                 }
+        if len(probes) != n:
+            raise SystemExit(f"ERROR: probe CSV length {len(probes)} != sequence length {n}")
 
-    steps = sorted(set(d1.keys()) & set(d2.keys()) & set(d3.keys()))
-    if not steps:
-        print("No overlapping steps for pass analysis.")
-        return
     eq13 = sum(1 for s in steps if d1[s]["pred_top1"] == d3[s]["pred_top1"])
     eq23 = sum(1 for s in steps if d2[s]["pred_top1"] == d3[s]["pred_top1"])
     eq12 = sum(1 for s in steps if d1[s]["pred_top1"] == d2[s]["pred_top1"])
     print(f"\n=== Real 26.4B Adaptive Loop Computation Probe (n={len(steps)} tokens) ===")
+    print(f"Verified identical input token history: {n}/{n} steps, FNV-1a token_hash=0x{tok_hash:016x}")
     print(f"Teacher-forced top-1 agreement vs 3-pass reference:")
     print(f"  1-pass == 3-pass: {eq13}/{len(steps)} ({100*eq13/len(steps):.1f}%)")
     print(f"  2-pass == 3-pass: {eq23}/{len(steps)} ({100*eq23/len(steps):.1f}%)")
@@ -585,11 +651,14 @@ def main():
     ap.add_argument("--p2", default="")
     ap.add_argument("--p3", default="")
     ap.add_argument("--probe", default="")
+    ap.add_argument("--compare-top1", nargs=2, metavar=("REF_CSV", "TEST_CSV"), default=None)
     args = ap.parse_args()
     if args.traces:
         analyze_routing(args.traces)
     if args.p1 and args.p2 and args.p3:
         analyze_passes(args.p1, args.p2, args.p3, args.probe)
+    if args.compare_top1:
+        compare_top1_pair(args.compare_top1[0], args.compare_top1[1])
 
 
 if __name__ == "__main__":

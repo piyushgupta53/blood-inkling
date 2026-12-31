@@ -553,6 +553,9 @@ pub fn quantize_dense_bf16(src: [f32], rows: u64, cols: u64) -> DenseMatrix {
 
 /// Quantizes an `f32` matrix `[rows, cols]` (with `cols % 32 == 0`) to 4-row cache-line-packed `DenseMatrix.Q8_32`.
 pub fn quantize_dense_q8_32(src: [f32], rows: u64, cols: u64) -> DenseMatrix {
+    if cols < 32 || (cols % 32) != 0 {
+        return DenseMatrix.F32 { rows, cols, data: src.to_vec() }
+    }
     let groups_per_row: u64 = cols / 32
     let rows4: u64 = (rows / 4) * 4
     let packed4: bool = rows >= 4
@@ -588,6 +591,9 @@ pub fn quantize_dense_q8_32(src: [f32], rows: u64, cols: u64) -> DenseMatrix {
 /// Quantizes an `f32` matrix `[rows, cols]` (with `cols % 32 == 0`) to 4-row cache-line-packed `DenseMatrix.Q4_32`.
 /// Stored nibbles are unsigned `0..15` representing signed `q in [-8, +7]` via `nibble = q + 8`.
 pub fn quantize_dense_q4_32(src: [f32], rows: u64, cols: u64) -> DenseMatrix {
+    if cols < 32 || (cols % 32) != 0 {
+        return DenseMatrix.F32 { rows, cols, data: src.to_vec() }
+    }
     let groups_per_row: u64 = cols / 32
     let half_cols: u64 = cols / 2
     let rows4: u64 = (rows / 4) * 4

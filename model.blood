@@ -84,6 +84,7 @@ pub struct StepProfile {
     pub attn_core_ns: u64
     pub conv_ns: u64
     pub moe_router_ns: u64
+    pub moe_io_ns: u64
     pub moe_experts_ns: u64
     pub lm_head_ns: u64
     pub total_ns: u64
@@ -97,10 +98,24 @@ pub fn StepProfile.zero() -> StepProfile {
         attn_core_ns: 0,
         conv_ns: 0,
         moe_router_ns: 0,
+        moe_io_ns: 0,
         moe_experts_ns: 0,
         lm_head_ns: 0,
         total_ns: 0,
     }
+}
+
+pub fn StepProfile.add_from(mut dst: StepProfile, other: StepProfile) {
+    dst.attn_res_ns += other.attn_res_ns
+    dst.message_gate_ns += other.message_gate_ns
+    dst.attn_proj_ns += other.attn_proj_ns
+    dst.attn_core_ns += other.attn_core_ns
+    dst.conv_ns += other.conv_ns
+    dst.moe_router_ns += other.moe_router_ns
+    dst.moe_io_ns += other.moe_io_ns
+    dst.moe_experts_ns += other.moe_experts_ns
+    dst.lm_head_ns += other.lm_head_ns
+    dst.total_ns += other.total_ns
 }
 
 pub fn Inkling2Model.total_weight_bytes(m: Inkling2Model) -> u64 {
@@ -1107,9 +1122,9 @@ priv fn Inkling2Model.forward_token_streaming_inner(
     }
 }
 
-/// Profiled version of `run_layer_token` accumulating nanosecond component timings into `prof`.
+/// Profiled pre-MoE stage of one physical decoder layer visit (shared by in-RAM and SSD-streamed profilers).
 @overflow(wrap)
-priv fn run_layer_token_profiled(
+priv fn run_layer_token_profiled_pre_moe(
     m: Inkling2Model,
     layer: DecoderLayerWeights,
     kv_slot: u64,
@@ -1381,25 +1396,93 @@ priv fn run_layer_token_profiled(
     let t10: u64 = std.sys.Clock.now()
     prof.moe_router_ns += t10 - t9
 
-    if rt.fast_sdot {
-        if layer.experts_w13 is .NVFP4 { .. } {
-            inkling.quant.quantize_act_q8_full(arena.mlp_in.view_of(), mut arena.x_q16)
-        }
+    if rt.fast_sdot && layer.experts_w13.is_nvfp4_kind() {
+        inkling.quant.quantize_act_q8_full(arena.mlp_in.view_of(), mut arena.x_q16)
     }
+    n_blocks
+}
+
+@overflow(wrap)
+priv fn run_layer_token_profiled_post_moe(
+    m: Inkling2Model,
+    layer: DecoderLayerWeights,
+    conv_slot: u64,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+    mut prof: StepProfile,
+) needs { std.sys.Clock } {
+    let t11: u64 = std.sys.Clock.now()
+    let h: u64 = m.cfg.hidden_size
+    inkling.kernels.fused_short_conv_step(arena.moe_out.view_of(), layer.post_mlp_conv_w.view_of(), mut cache.conv_states[conv_slot].mlp_state, mut arena.mlp_conv_out, h, m.cfg.sconv_kernel_size)
+    for j in 0u64..h { arena.h[j] = arena.residual[j] + arena.mlp_conv_out[j] }
+    prof.conv_ns += std.sys.Clock.now() - t11
+}
+
+/// Profiled version of `run_layer_token` accumulating nanosecond component timings into `prof`.
+@overflow(wrap)
+priv fn run_layer_token_profiled(
+    m: Inkling2Model,
+    layer: DecoderLayerWeights,
+    kv_slot: u64,
+    conv_slot: u64,
+    pos: u64,
+    n_blocks_in: u64,
+    has_messages: bool,
+    msg_base: u64,
+    rt: inkling.config.RuntimeConfig,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+    mut prof: StepProfile,
+) -> u64 needs { std.tasks.Tasks, std.sys.Clock } {
+    let n_blocks: u64 = run_layer_token_profiled_pre_moe(
+        m, layer, kv_slot, conv_slot, pos, n_blocks_in, has_messages, msg_base, rt, mut cache, mut arena, mut prof,
+    )
+    let cfg = m.cfg
+    let t10: u64 = std.sys.Clock.now()
     inkling.kernels.moe_experts_token(
         arena.mlp_in.view_of(), arena.x_q16, layer.experts_w13, layer.experts_w2, m.tables,
         arena.router_indices.view_of(), arena.router_weights.view_of(),
-        cfg.num_experts_per_tok, h, cfg.intermediate_size,
+        cfg.num_experts_per_tok, cfg.hidden_size, cfg.intermediate_size,
         cfg.mlp_gate_softcap, cfg.mlp_up_softcap, rt.fast_sdot, rt.use_arm_sdot, rt.use_fast_math,
         mut arena.moe_act, mut arena.act_q16, mut arena.moe_exp_outs, mut arena.moe_bal, mut arena.moe_out,
     )
-    let t11: u64 = std.sys.Clock.now()
-    prof.moe_experts_ns += t11 - t10
+    prof.moe_experts_ns += std.sys.Clock.now() - t10
+    run_layer_token_profiled_post_moe(m, layer, conv_slot, mut cache, mut arena, mut prof)
+    n_blocks
+}
 
-    inkling.kernels.fused_short_conv_step(arena.moe_out.view_of(), layer.post_mlp_conv_w.view_of(), mut cache.conv_states[conv_slot].mlp_state, mut arena.mlp_conv_out, h, cfg.sconv_kernel_size)
-    for j in 0u64..h { arena.h[j] = arena.residual[j] + arena.mlp_conv_out[j] }
-    let t12: u64 = std.sys.Clock.now()
-    prof.conv_ns += t12 - t11
+/// Profiled version of `run_layer_token_streaming` separating SSD/ClassLRU expert miss I/O from MoE compute.
+@overflow(wrap)
+priv fn run_layer_token_streaming_profiled(
+    m: Inkling2Model,
+    layer: DecoderLayerWeights,
+    kv_slot: u64,
+    conv_slot: u64,
+    pos: u64,
+    n_blocks_in: u64,
+    has_messages: bool,
+    msg_base: u64,
+    rt: inkling.config.RuntimeConfig,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+    mut prof: StepProfile,
+) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { inkling.safetensors.StError } {
+    let n_blocks: u64 = run_layer_token_profiled_pre_moe(
+        m, layer, kv_slot, conv_slot, pos, n_blocks_in, has_messages, msg_base, rt, mut cache, mut arena, mut prof,
+    )
+    let cfg = m.cfg
+    let (io_ns, comp_ns) = inkling.kernels.moe_experts_token_streamed_timed(
+        layer.layer_idx,
+        arena.mlp_in.view_of(), arena.x_q16, layer.experts_w13, layer.experts_w2, m.tables,
+        arena.router_indices.view_of(), arena.router_weights.view_of(),
+        cfg.num_experts_per_tok, cfg.hidden_size, cfg.intermediate_size,
+        cfg.mlp_gate_softcap, cfg.mlp_up_softcap, rt.fast_sdot, rt.use_arm_sdot, rt.use_fast_math,
+        mut arena.moe_act, mut arena.act_q16, mut arena.moe_exp_outs, mut arena.moe_bal, mut arena.moe_out,
+        mut cache.expert_lru,
+    )?
+    prof.moe_io_ns += io_ns
+    prof.moe_experts_ns += comp_ns
+    run_layer_token_profiled_post_moe(m, layer, conv_slot, mut cache, mut arena, mut prof)
     n_blocks
 }
 
@@ -1465,6 +1548,89 @@ pub fn Inkling2Model.forward_token_profiled(
     }
     for l_idx in end..cfg.num_hidden_layers {
         n_blocks = run_layer_token_profiled(m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mut cache, mut arena, mut prof)
+    }
+
+    let tf0: u64 = std.sys.Clock.now()
+    inkling.kernels.fused_block_attn_res(arena.norm_blocks.view_of(), n_blocks, arena.h.view_of(), mut arena.norm_partial, m.final_res_query.view_of(), 1, h, eps, mut arena.final_mixed)
+    inkling.kernels.rms_norm_weighted(arena.final_mixed.view_of(), m.final_norm.view_of(), eps, mut arena.final_norm)
+    cache.seq_len = pos + 1
+    let tf1: u64 = std.sys.Clock.now()
+    prof.attn_res_ns += tf1 - tf0
+
+    let need_q32: bool = match m.lm_head { .Q8_32 { .. } => true, .Q4_32 { .. } => true, _ => false }
+    if need_q32 { inkling.quant.quantize_act_q8_full(arena.final_norm.view_of(), mut arena.x_q32) }
+    inkling.kernels.matvec_dense_ex(m.lm_head, arena.final_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.logits)
+    inkling.kernels.apply_logit_softcap_inplace(mut arena.logits, cfg.unpadded_vocab_size, cfg.final_logit_softcapping, rt.use_fast_math)
+    let tf2: u64 = std.sys.Clock.now()
+    prof.lm_head_ns = tf2 - tf1
+    prof.total_ns = tf2 - t_start
+    prof
+}
+
+/// Runs a profiled SSD-streamed single-token forward pass returning exact per-component timings
+/// (including `moe_io_ns` separated cleanly from `moe_experts_ns`).
+@overflow(wrap)
+pub fn Inkling2Model.forward_token_streaming_profiled(
+    m: Inkling2Model,
+    tok_id: u64,
+    rt: inkling.config.RuntimeConfig,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+) -> StepProfile needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { inkling.safetensors.StError } {
+    let prof = StepProfile.zero()
+    let t_start: u64 = std.sys.Clock.now()
+    let cfg = m.cfg
+    let h: u64 = cfg.hidden_size
+    let eps: f32 = cfg.rms_norm_eps
+    let pos: u64 = cache.seq_len
+    let passes: u64 = cache.passes
+    let start: u64 = cfg.core_start
+    let end: u64 = cfg.core_end
+    let n_loop: u64 = end - start
+
+    cache.expert_lru.set_token_step(pos)
+    m.embed_token_into(tok_id, mut arena.norm_partial, mut arena.h)
+    let n_blocks: u64 = 0
+
+    for l_idx in 0u64..start {
+        n_blocks = run_layer_token_streaming_profiled(m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mut cache, mut arena, mut prof)?
+    }
+    copy_slice_f32(arena.h.view_of(), mut arena.pre_loop_h)
+    let num_pre_blocks: u64 = n_blocks
+    if num_pre_blocks > 0 {
+        copy_slice_f32(arena.norm_blocks[0..(num_pre_blocks * h)], mut arena.pre_loop_norm_blocks[0..(num_pre_blocks * h)])
+    }
+    for l_idx in start..end {
+        n_blocks = run_layer_token_streaming_profiled(m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mut cache, mut arena, mut prof)?
+    }
+    for p in 1u64..passes {
+        let tm0: u64 = std.sys.Clock.now()
+        let prev_start_b: u64 = num_pre_blocks + 1
+        let n_prev_blocks: u64 = if n_blocks > prev_start_b { n_blocks - prev_start_b } else { 0 }
+        if n_prev_blocks > 0 {
+            copy_slice_f32(arena.norm_blocks[(prev_start_b * h)..(n_blocks * h)], mut arena.prev_pass_norm_blocks[0..(n_prev_blocks * h)])
+        }
+        copy_slice_f32(arena.h.view_of(), mut arena.prev_pass_h)
+        inkling.kernels.fused_block_attn_res(
+            arena.prev_pass_norm_blocks.view_of(), n_prev_blocks, arena.prev_pass_h.view_of(), mut arena.norm_partial,
+            m.message_queries.view_of(), n_loop * 4, h, eps, mut arena.all_messages,
+        )
+        copy_slice_f32(arena.pre_loop_h.view_of(), mut arena.h)
+        n_blocks = num_pre_blocks
+        if num_pre_blocks > 0 {
+            copy_slice_f32(arena.pre_loop_norm_blocks[0..(num_pre_blocks * h)], mut arena.norm_blocks[0..(num_pre_blocks * h)])
+        }
+        prof.attn_res_ns += std.sys.Clock.now() - tm0
+
+        for j in 0u64..n_loop {
+            let l_idx: u64 = start + j
+            let kv_slot: u64 = cfg.visit_to_cache_slot(p, l_idx, cache.share_loop_kv)
+            let conv_slot: u64 = cfg.visit_to_cache_slot(p, l_idx, false)
+            n_blocks = run_layer_token_streaming_profiled(m, m.layers[l_idx], kv_slot, conv_slot, pos, n_blocks, true, j * 4 * h, rt, mut cache, mut arena, mut prof)?
+        }
+    }
+    for l_idx in end..cfg.num_hidden_layers {
+        n_blocks = run_layer_token_streaming_profiled(m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mut cache, mut arena, mut prof)?
     }
 
     let tf0: u64 = std.sys.Clock.now()
@@ -2186,8 +2352,36 @@ pub fn Inkling2Model.forward_batch_verify_tracked_streaming(
     let err_snap = cache.snapshot_for_batch(k_toks)
     try {
         m.forward_batch_verify_tracked_streaming_inner(
-            tok_ids, rt, compute_logits, capture_dspark, record_convs, mut cache, mut arena,
+            tok_ids, rt, compute_logits, 0, capture_dspark, record_convs, mut cache, mut arena,
         )?
+    } catch {
+        e => {
+            cache.restore(err_snap)
+            fail e
+        }
+    }
+}
+
+/// Evaluates `tok_ids` in one expert-coalesced streaming batch and computes LM Head logits ONLY for
+/// positions `[logits_from .. tok_ids.len())` (avoiding wasted prefix LM Head compute during `eval-kl`).
+pub fn Inkling2Model.forward_batch_eval_logits_streaming(
+    m: Inkling2Model,
+    tok_ids: [u64],
+    logits_from: u64,
+    rt: inkling.config.RuntimeConfig,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+) -> Vec<f32> needs { std.tasks.Tasks, std.sys.Fs } fails { inkling.safetensors.StError } {
+    let k_toks: u64 = tok_ids.len()
+    if k_toks == 0 {
+        return []
+    }
+    let err_snap = cache.snapshot_for_batch(k_toks)
+    try {
+        let (logits, _, _) = m.forward_batch_verify_tracked_streaming_inner(
+            tok_ids, rt, true, logits_from, false, false, mut cache, mut arena,
+        )?
+        logits
     } catch {
         e => {
             cache.restore(err_snap)
@@ -2202,6 +2396,7 @@ priv fn Inkling2Model.forward_batch_verify_tracked_streaming_inner(
     tok_ids: [u64],
     rt: inkling.config.RuntimeConfig,
     compute_logits: bool,
+    logits_from: u64,
     capture_dspark: bool,
     record_convs: bool,
     mut cache: inkling.cache.ModelCache,
@@ -2370,31 +2565,48 @@ priv fn Inkling2Model.forward_batch_verify_tracked_streaming_inner(
 
     cache.seq_len = pos_base + k_toks
 
-    let logits_all: Vec<f32> = if compute_logits { Vec.filled(k_toks * v_len, 0.0f32) } else { [] }
+    let l_start: u64 = if logits_from < k_toks { logits_from } else { k_toks }
+    let n_logit_toks: u64 = if compute_logits { k_toks - l_start } else { 0 }
+    let logits_all: Vec<f32> = if n_logit_toks > 0 { Vec.filled(n_logit_toks * v_len, 0.0f32) } else { [] }
     let cap: f32 = cfg.final_logit_softcapping
-    let final_norm_batch: Vec<f32> = Vec.filled(k_toks * h, 0.0f32)
+    let t_norm_start: u64 = if capture_dspark { 0 } else { l_start }
+    let final_norm_batch: Vec<f32> = if capture_dspark {
+        Vec.filled(k_toks * h, 0.0f32)
+    } else if n_logit_toks > 0 {
+        Vec.filled(n_logit_toks * h, 0.0f32)
+    } else {
+        []
+    }
 
-    for t in 0u64..k_toks {
-        let nb_off: u64 = t * nb_stride
-        inkling.kernels.fused_block_attn_res(
-            norm_blocks_batch[nb_off..(nb_off + nb_stride)], n_blocks, h_batch[(t * h)..((t + 1) * h)],
-            mut arena.norm_partial, m.final_res_query.view_of(), 1, h, eps, mut arena.final_mixed,
-        )
-        inkling.kernels.rms_norm_weighted(arena.final_mixed.view_of(), m.final_norm.view_of(), eps, mut final_norm_batch[(t * h)..((t + 1) * h)])
-        if capture_dspark {
-            let dst_off: u64 = t * 4 * h + 3 * h
-            copy_slice_f32(final_norm_batch[(t * h)..((t + 1) * h)], mut step_captured[dst_off..(dst_off + h)])
+    if capture_dspark || n_logit_toks > 0 {
+        for t in t_norm_start..k_toks {
+            let nb_off: u64 = t * nb_stride
+            let dst_t: u64 = if capture_dspark { t } else { t - l_start }
+            inkling.kernels.fused_block_attn_res(
+                norm_blocks_batch[nb_off..(nb_off + nb_stride)], n_blocks, h_batch[(t * h)..((t + 1) * h)],
+                mut arena.norm_partial, m.final_res_query.view_of(), 1, h, eps, mut arena.final_mixed,
+            )
+            inkling.kernels.rms_norm_weighted(arena.final_mixed.view_of(), m.final_norm.view_of(), eps, mut final_norm_batch[(dst_t * h)..((dst_t + 1) * h)])
+            if capture_dspark {
+                let dst_off: u64 = t * 4 * h + 3 * h
+                copy_slice_f32(final_norm_batch[(dst_t * h)..((dst_t + 1) * h)], mut step_captured[dst_off..(dst_off + h)])
+            }
         }
     }
     if capture_dspark {
         let last_cap: u64 = (k_toks - 1) * 4 * h
         copy_slice_f32(step_captured[last_cap..(last_cap + 4 * h)], mut arena.captured)
     }
-    if compute_logits {
-        inkling.kernels.matmul_dense_batch_ex(m.lm_head, final_norm_batch.view_of(), k_toks, rt.use_arm_sdot, mut logits_all)
+    if n_logit_toks > 0 {
+        let fn_slice = if capture_dspark {
+            final_norm_batch[(l_start * h)..(k_toks * h)]
+        } else {
+            final_norm_batch[0..(n_logit_toks * h)]
+        }
+        inkling.kernels.matmul_dense_batch_ex(m.lm_head, fn_slice, n_logit_toks, rt.use_arm_sdot, mut logits_all)
         if cap > 0.0 {
             let inv_cap: f32 = 1.0 / cap
-            let total_l: u64 = k_toks * v_len
+            let total_l: u64 = n_logit_toks * v_len
             for i in 0u64..total_l {
                 let x: f32 = logits_all[i] * inv_cap
                 logits_all[i] = cap * (if rt.use_fast_math { inkling.kernels.fast_tanh(x) } else { std.f32.tanh(x) })
