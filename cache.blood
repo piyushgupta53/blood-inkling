@@ -913,53 +913,81 @@ priv fn ExpertLruCache.ensure_expert_impl(
     sid
 }
 
-priv struct WaveMissJob {
-    sid: u64
-    prev_alloc: u64
-    key: u64
-    clock: u64
-    freq_class: u8
-    o0: u64
-    l0: u64
-    o1: u64
-    l1: u64
-    o2: u64
-    l2: u64
-    o3: u64
-    l3: u64
-    w13_w: std.bytes.Bytes
-    w13_s: std.bytes.Bytes
-    w2_w: std.bytes.Bytes
-    w2_s: std.bytes.Bytes
-    ok: bool
-    err_msg: str
+pub struct WaveMissJob {
+    pub sid: u64
+    pub prev_alloc: u64
+    pub key: u64
+    pub clock: u64
+    pub freq_class: u8
+    pub o0: u64
+    pub l0: u64
+    pub o1: u64
+    pub l1: u64
+    pub o2: u64
+    pub l2: u64
+    pub o3: u64
+    pub l3: u64
+    pub w13_w: std.bytes.Bytes
+    pub w13_s: std.bytes.Bytes
+    pub w2_w: std.bytes.Bytes
+    pub w2_s: std.bytes.Bytes
+    pub ok: bool
+    pub err_msg: str
 }
 
-/// Ensures an entire wave of distinct experts is resident and pinned in `ExpertLruCache`.
-/// Performs strict byte-budgeted victim selection serially (preserving exact ClassLRU/LRU semantics
-/// and pinning every hit & miss slot), then reads all misses in PARALLEL across worker threads
-/// (1 `open` per worker, ascending file offsets, zero extra buffer allocation past `budget_bytes`).
-pub fn ExpertLruCache.ensure_wave_pinned(
+pub fn WaveMissJob.empty() -> WaveMissJob {
+    WaveMissJob {
+        sid: 0, prev_alloc: 0, key: 0, clock: 0, freq_class: 0,
+        o0: 0, l0: 0, o1: 0, l1: 0, o2: 0, l2: 0, o3: 0, l3: 0,
+        w13_w: std.bytes.Bytes.new(), w13_s: std.bytes.Bytes.new(),
+        w2_w: std.bytes.Bytes.new(), w2_s: std.bytes.Bytes.new(),
+        ok: true, err_msg: "",
+    }
+}
+
+pub struct PreparedWave {
+    pub slots: Vec<u64>
+    pub is_hit: Vec<bool>
+    pub jobs: Vec<WaveMissJob>
+    pub shard_path: str
+    pub is_mxfp8: bool
+}
+
+/// Reads a single `WaveMissJob`'s 4 expert slices from an already-open read FD via 4 positional `pread`s.
+pub fn read_wave_miss_job_fd(fd: std.os.Fd, mut job: WaveMissJob, shard_p: str) needs { std.sys.Fs } {
+    let r_ok: bool = try {
+        inkling.safetensors.read_fd_range_into(fd, shard_p, job.o0, job.l0, mut job.w13_w)?
+        inkling.safetensors.read_fd_range_into(fd, shard_p, job.o1, job.l1, mut job.w13_s)?
+        inkling.safetensors.read_fd_range_into(fd, shard_p, job.o2, job.l2, mut job.w2_w)?
+        inkling.safetensors.read_fd_range_into(fd, shard_p, job.o3, job.l3, mut job.w2_s)?
+        true
+    } catch {
+        _ => false
+    }
+    job.ok = r_ok
+    if !r_ok {
+        job.err_msg = "parallel pread failed for $shard_p"
+    }
+}
+
+/// Phase 1 + Phase 2 of wave loading: pins all resident hits FIRST, then serially reserves strict
+/// byte-budgeted slots for all distinct misses and swaps their pre-allocated `Bytes` buffers into
+/// `PreparedWave.jobs` so callers can overlap hit-expert compute with miss-expert `pread`s!
+pub fn ExpertLruCache.prepare_wave_pinned(
     mut lru: ExpertLruCache,
     layer_idx: u64,
     experts: [u64],
     w13: inkling.quant.ExpertWeights,
     w2: inkling.quant.ExpertWeights,
-) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { inkling.safetensors.StError } {
+) -> PreparedWave needs { std.sys.Fs } fails { inkling.safetensors.StError } {
     let n: u64 = experts.len()
     let out_slots: Vec<u64> = Vec.filled(n, 0u64)
+    let is_hit: Vec<bool> = Vec.filled(n, false)
+    let jobs: Vec<WaveMissJob> = []
     if n == 0 {
-        return out_slots
-    }
-    let n_threads: u64 = std.tasks.Tasks.width()
-    if n == 1 || n_threads <= 1 {
-        for j in 0u64..n {
-            out_slots[j] = lru.ensure_expert_pinned(layer_idx, experts[j], w13, w2)?
-        }
-        return out_slots
+        return PreparedWave { slots: out_slots, is_hit, jobs, shard_path: "", is_mxfp8: false }
     }
 
-    // Extract shard metadata once for the layer.
     let p0: str = ""
     let p1: str = ""
     let p2: str = ""
@@ -979,7 +1007,7 @@ pub fn ExpertLruCache.ensure_wave_pinned(
             shard_path_s, s_base_off, s_expert_bytes, ..
         } => {
             is_mx = is_mxfp8
-            p0 = shard_path_w
+            p0 = shard_path_w.clone()
             w13_base = w_base_off
             w13_eb = w_expert_bytes
             p1 = shard_path_s
@@ -1006,8 +1034,9 @@ pub fn ExpertLruCache.ensure_wave_pinned(
     if !same_shard {
         for j in 0u64..n {
             out_slots[j] = lru.ensure_expert_pinned(layer_idx, experts[j], w13, w2)?
+            is_hit[j] = true
         }
-        return out_slots
+        return PreparedWave { slots: out_slots, is_hit, jobs, shard_path: "", is_mxfp8: is_mx }
     }
 
     let needed: u64 = streamed_expert_payload_bytes(w13, w2)
@@ -1018,7 +1047,6 @@ pub fn ExpertLruCache.ensure_wave_pinned(
     }
 
     // Phase 1: Pin all existing hits FIRST so miss eviction in this wave can never evict a wave hit!
-    let is_hit: Vec<bool> = Vec.filled(n, false)
     let miss_count: u64 = 0
     for j in 0u64..n {
         let e: u64 = experts[j]
@@ -1037,19 +1065,10 @@ pub fn ExpertLruCache.ensure_wave_pinned(
         }
     }
     if miss_count == 0 {
-        return out_slots
-    }
-    if miss_count == 1 {
-        for j in 0u64..n {
-            if !is_hit[j] {
-                out_slots[j] = lru.ensure_expert_pinned(layer_idx, experts[j], w13, w2)?
-            }
-        }
-        return out_slots
+        return PreparedWave { slots: out_slots, is_hit, jobs, shard_path: p0, is_mxfp8: is_mx }
     }
 
-    // Phase 2: Reserve & pin victim/new slots for all misses serially (zero allocation past budget!).
-    let jobs: Vec<WaveMissJob> = Vec.with_capacity<WaveMissJob>(miss_count)
+    // Phase 2: Reserve & pin victim/new slots for all distinct misses serially (zero allocation past budget!).
     for j in 0u64..n {
         if is_hit[j] { continue }
         let e: u64 = experts[j]
@@ -1142,7 +1161,6 @@ pub fn ExpertLruCache.ensure_wave_pinned(
         lru.slots[sid].pinned = true
         out_slots[j] = sid
 
-        // Move slot's pre-allocated Bytes buffers into the parallel read job (zero extra allocation!).
         let bw13 = std.bytes.Bytes.new()
         let bs13 = std.bytes.Bytes.new()
         let bw2 = std.bytes.Bytes.new()
@@ -1162,43 +1180,15 @@ pub fn ExpertLruCache.ensure_wave_pinned(
             ok: false, err_msg: "",
         })
     }
+    PreparedWave { slots: out_slots, is_hit, jobs, shard_path: p0, is_mxfp8: is_mx }
+}
 
-    // Phase 3: Parallel multi-threaded positional pread (1 open per worker, ascending file offsets!).
-    let workers: u64 = if n_threads < 4 { 4 } else { n_threads }
-    let chunk: u64 = (jobs.len() + workers - 1) / workers
-    let shard_p: str = p0.clone()
-    std.tasks.par_for_chunks_mut(mut jobs, chunk) { _, mut sub =>
-        let fd_opt: Option<std.os.Fd> = try {
-            .Some(std.sys.Fs.open(shard_p, std.sys.OpenHow.Read)?)
-        } catch {
-            _ => .None
-        }
-        let .Some(fd) = fd_opt else {
-            for k in 0u64..sub.len() {
-                sub[k].ok = false
-                sub[k].err_msg = "open failed for $shard_p"
-            }
-            return
-        }
-        defer { std.sys.close_quiet(move fd) }
-        for k in 0u64..sub.len() {
-            let r_ok: bool = try {
-                inkling.safetensors.read_fd_range_into(fd, shard_p, sub[k].o0, sub[k].l0, mut sub[k].w13_w)?
-                inkling.safetensors.read_fd_range_into(fd, shard_p, sub[k].o1, sub[k].l1, mut sub[k].w13_s)?
-                inkling.safetensors.read_fd_range_into(fd, shard_p, sub[k].o2, sub[k].l2, mut sub[k].w2_w)?
-                inkling.safetensors.read_fd_range_into(fd, shard_p, sub[k].o3, sub[k].l3, mut sub[k].w2_s)?
-                true
-            } catch {
-                _ => false
-            }
-            sub[k].ok = r_ok
-            if !r_ok {
-                sub[k].err_msg = "parallel pread failed for $shard_p"
-            }
-        }
-    }
-
-    // Phase 4: Move filled buffers back into `lru.slots` and check for any I/O error.
+/// Phase 4 of wave loading: swaps filled `WaveMissJob` buffers back into `lru.slots` and propagates any I/O failure.
+pub fn ExpertLruCache.commit_wave_pinned(
+    mut lru: ExpertLruCache,
+    mut jobs: Vec<WaveMissJob>,
+    is_mx: bool,
+) fails { inkling.safetensors.StError } {
     let first_err: str = ""
     for k in 0u64..jobs.len() {
         let sid: u64 = jobs[k].sid
@@ -1223,7 +1213,58 @@ pub fn ExpertLruCache.ensure_wave_pinned(
     if first_err.len() > 0 {
         fail inkling.safetensors.StError.Io { msg: first_err }
     }
-    out_slots
+}
+
+/// Ensures an entire wave of distinct experts is resident and pinned in `ExpertLruCache`.
+/// Performs strict byte-budgeted victim selection serially (preserving exact ClassLRU/LRU semantics
+/// and pinning every hit & miss slot), then reads all misses in PARALLEL across worker threads
+/// (1 `open` per worker, ascending file offsets, zero extra buffer allocation past `budget_bytes`).
+pub fn ExpertLruCache.ensure_wave_pinned(
+    mut lru: ExpertLruCache,
+    layer_idx: u64,
+    experts: [u64],
+    w13: inkling.quant.ExpertWeights,
+    w2: inkling.quant.ExpertWeights,
+) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { inkling.safetensors.StError } {
+    let n: u64 = experts.len()
+    if n == 0 {
+        return []
+    }
+    let n_threads: u64 = std.tasks.Tasks.width()
+    if n == 1 || n_threads <= 1 {
+        let out_slots: Vec<u64> = Vec.filled(n, 0u64)
+        for j in 0u64..n {
+            out_slots[j] = lru.ensure_expert_pinned(layer_idx, experts[j], w13, w2)?
+        }
+        return out_slots
+    }
+    let prep = lru.prepare_wave_pinned(layer_idx, experts, w13, w2)?
+    if prep.jobs.len() == 0 {
+        return prep.slots
+    }
+    let workers: u64 = if n_threads < 4 { 4 } else { n_threads }
+    let chunk: u64 = (prep.jobs.len() + workers - 1) / workers
+    let shard_p: str = prep.shard_path.clone()
+    std.tasks.par_for_chunks_mut(mut prep.jobs, chunk) { _, mut sub =>
+        let fd_opt: Option<std.os.Fd> = try {
+            .Some(std.sys.Fs.open(shard_p, std.sys.OpenHow.Read)?)
+        } catch {
+            _ => .None
+        }
+        let .Some(fd) = fd_opt else {
+            for k in 0u64..sub.len() {
+                sub[k].ok = false
+                sub[k].err_msg = "open failed for $shard_p"
+            }
+            return
+        }
+        defer { std.sys.close_quiet(move fd) }
+        for k in 0u64..sub.len() {
+            read_wave_miss_job_fd(fd, mut sub[k], shard_p)
+        }
+    }
+    lru.commit_wave_pinned(mut prep.jobs, prep.is_mxfp8)?
+    prep.slots
 }
 
 /// One MoE layer visit's top-k routing decision recorded when `--trace-routing` is enabled.

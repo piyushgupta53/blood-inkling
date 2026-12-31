@@ -72,7 +72,7 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
-      - name: Run blood check, unit tests (31/31 incl. zero-alloc @budget), and lint unwired check
+      - name: Run blood check, unit tests (32/32 incl. zero-alloc @budget), and lint unwired check
         run: |
           blood check
           blood test
@@ -214,7 +214,7 @@ jobs:
         run: |
           curl -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION="${BLOOD_VERSION}" sh
 
-      - name: Check, Test (31/31), Lint, Build, Strict Parity & Negative Checks
+      - name: Check, Test (32/32), Lint, Build, Strict Parity & Negative Checks
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
           blood --version
@@ -267,7 +267,7 @@ jobs:
         run: |
           curl -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION="${BLOOD_VERSION}" sh
 
-      - name: Check, Test (31/31), Lint, Build, Parity, NEON Opcode Audit & Benchmarks (ARM64)
+      - name: Check, Test (32/32), Lint, Build, Parity, NEON Opcode Audit & Benchmarks (ARM64)
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
           lscpu | grep -E "Model name|CPU\(s\)|Flags" || true
