@@ -49,7 +49,7 @@ pub fn encode_e4m3_byte(x: f32) -> u8 {
         let v: f32 = decode_e4m3_byte(code.to_u8())
         let diff: f32 = ax - v
         let err: f32 = if diff < 0.0 { -diff } else { diff }
-        if err < best_err {
+        if err < best_err || (err == best_err && (code & 1u64) == 0u64) {
             best_err = err
             best = code.to_u8()
         }
@@ -636,6 +636,214 @@ pub fn quantize_dense_q4_32(src: [f32], rows: u64, cols: u64) -> DenseMatrix {
     DenseMatrix.Q4_32 { rows, cols, packed4, data, scales }
 }
 
+/// Multi-threaded direct raw-BF16-bytes -> 4-row cache-line-packed `Q8_32` quantizer.
+/// Eliminates multi-GB intermediate FP32 decode buffers and produces bit-exact results to
+/// `decode_bf16_to_f32` + `quantize_dense_q8_32`.
+@overflow(wrap)
+pub fn quantize_dense_q8_32_from_bf16_par(
+    raw_bf16: [u8],
+    rows: u64,
+    cols: u64,
+) -> DenseMatrix needs { std.tasks.Tasks } {
+    if cols < 32 || (cols % 32) != 0 || raw_bf16.len() < rows * cols * 2 {
+        let f: Vec<f32> = Vec.with_capacity<f32>(rows * cols)
+        for i in 0u64..(rows * cols) {
+            let bits: u16 = raw_bf16[i * 2].to_u16() | (raw_bf16[i * 2 + 1].to_u16() << 8)
+            f.push(bf16_to_f32(bits))
+        }
+        return quantize_dense_q8_32(f.view_of(), rows, cols)
+    }
+    let groups_per_row: u64 = cols / 32
+    let n_blocks: u64 = rows / 4
+    let rows4: u64 = n_blocks * 4
+    let packed4: bool = rows >= 4
+    let n_threads: u64 = std.tasks.Tasks.width()
+    let workers: u64 = if n_threads > 1 && n_blocks >= 8 && (rows * cols) >= 262_144 {
+        if n_threads < n_blocks { n_threads } else { n_blocks }
+    } else {
+        1
+    }
+
+    let blk_q_stride: u64 = groups_per_row * 128
+    let blk_s_stride: u64 = groups_per_row * 4
+    let blk_per_w: u64 = (n_blocks + workers - 1) / workers
+
+    let parts = std.tasks.run_workers(workers) { wid =>
+        let b0: u64 = wid * blk_per_w
+        let b1: u64 = if b0 + blk_per_w < n_blocks { b0 + blk_per_w } else { n_blocks }
+        let nb: u64 = if b1 > b0 { b1 - b0 } else { 0 }
+        let dq: Vec<i8> = Vec.filled(nb * blk_q_stride, 0i8)
+        let ds: Vec<f32> = Vec.filled(nb * blk_s_stride, 0.0f32)
+        let tmp32: [f32; 32] = [0.0; 32]
+        for bi in 0u64..nb {
+            let b: u64 = b0 + bi
+            for sub in 0u64..4u64 {
+                let r: u64 = b * 4 + sub
+                for g in 0u64..groups_per_row {
+                    let elem_base: u64 = r * cols + g * 32
+                    let amax: f32 = 0.0
+                    for j in 0u64..32u64 {
+                        let bo: u64 = (elem_base + j) * 2
+                        let bits: u16 = raw_bf16[bo].to_u16() | (raw_bf16[bo + 1].to_u16() << 8)
+                        let v: f32 = bf16_to_f32(bits)
+                        tmp32[j] = v
+                        let a: f32 = std.f32.abs(v)
+                        if a > amax { amax = a }
+                    }
+                    let scale: f32 = amax / 127.0
+                    let inv: f32 = if amax > 1.0e-30 { 127.0 / amax } else { 0.0 }
+                    ds[(bi * groups_per_row + g) * 4 + sub] = scale
+                    let d_off: u64 = (bi * groups_per_row + g) * 128 + sub * 32
+                    for j in 0u64..32u64 {
+                        let qf: f32 = std.f32.round(tmp32[j] * inv)
+                        let qi: i32 = std.f32.to_i32_sat(std.f32.clamp(qf, -127.0, 127.0))
+                        dq[d_off + j] = qi.to_i8()
+                    }
+                }
+            }
+        }
+        (dq, ds)
+    }
+
+    let data: Vec<i8> = Vec.with_capacity<i8>(rows * cols)
+    let scales: Vec<f32> = Vec.with_capacity<f32>(rows * groups_per_row)
+    for wi in 0u64..parts.len() {
+        let (dq, ds) = parts[wi]
+        for j in 0u64..dq.len() { data.push(dq[j]) }
+        for j in 0u64..ds.len() { scales.push(ds[j]) }
+    }
+    // Tail rows [rows4..rows) (0..3 rows)
+    let tmp32: [f32; 32] = [0.0; 32]
+    for r in rows4..rows {
+        for g in 0u64..groups_per_row {
+            let elem_base: u64 = r * cols + g * 32
+            let amax: f32 = 0.0
+            for j in 0u64..32u64 {
+                let bo: u64 = (elem_base + j) * 2
+                let bits: u16 = raw_bf16[bo].to_u16() | (raw_bf16[bo + 1].to_u16() << 8)
+                let v: f32 = bf16_to_f32(bits)
+                tmp32[j] = v
+                let a: f32 = std.f32.abs(v)
+                if a > amax { amax = a }
+            }
+            let scale: f32 = amax / 127.0
+            let inv: f32 = if amax > 1.0e-30 { 127.0 / amax } else { 0.0 }
+            scales.push(scale)
+            for j in 0u64..32u64 {
+                let qf: f32 = std.f32.round(tmp32[j] * inv)
+                let qi: i32 = std.f32.to_i32_sat(std.f32.clamp(qf, -127.0, 127.0))
+                data.push(qi.to_i8())
+            }
+        }
+    }
+    DenseMatrix.Q8_32 { rows, cols, packed4, data, scales }
+}
+
+/// Multi-threaded direct raw-BF16-bytes -> 4-row cache-line-packed `Q4_32` quantizer.
+@overflow(wrap)
+pub fn quantize_dense_q4_32_from_bf16_par(
+    raw_bf16: [u8],
+    rows: u64,
+    cols: u64,
+) -> DenseMatrix needs { std.tasks.Tasks } {
+    if cols < 32 || (cols % 32) != 0 || raw_bf16.len() < rows * cols * 2 {
+        let f: Vec<f32> = Vec.with_capacity<f32>(rows * cols)
+        for i in 0u64..(rows * cols) {
+            let bits: u16 = raw_bf16[i * 2].to_u16() | (raw_bf16[i * 2 + 1].to_u16() << 8)
+            f.push(bf16_to_f32(bits))
+        }
+        return quantize_dense_q4_32(f.view_of(), rows, cols)
+    }
+    let groups_per_row: u64 = cols / 32
+    let half_cols: u64 = cols / 2
+    let n_blocks: u64 = rows / 4
+    let rows4: u64 = n_blocks * 4
+    let packed4: bool = rows >= 4
+    let n_threads: u64 = std.tasks.Tasks.width()
+    let workers: u64 = if n_threads > 1 && n_blocks >= 8 && (rows * cols) >= 262_144 {
+        if n_threads < n_blocks { n_threads } else { n_blocks }
+    } else {
+        1
+    }
+
+    let blk_p_stride: u64 = groups_per_row * 64
+    let blk_s_stride: u64 = groups_per_row * 4
+    let blk_per_w: u64 = (n_blocks + workers - 1) / workers
+
+    let parts = std.tasks.run_workers(workers) { wid =>
+        let b0: u64 = wid * blk_per_w
+        let b1: u64 = if b0 + blk_per_w < n_blocks { b0 + blk_per_w } else { n_blocks }
+        let nb: u64 = if b1 > b0 { b1 - b0 } else { 0 }
+        let dp: Vec<u8> = Vec.filled(nb * blk_p_stride, 0u8)
+        let ds: Vec<f32> = Vec.filled(nb * blk_s_stride, 0.0f32)
+        let tmp32: [f32; 32] = [0.0; 32]
+        for bi in 0u64..nb {
+            let b: u64 = b0 + bi
+            for sub in 0u64..4u64 {
+                let r: u64 = b * 4 + sub
+                for g in 0u64..groups_per_row {
+                    let elem_base: u64 = r * cols + g * 32
+                    let amax: f32 = 0.0
+                    for j in 0u64..32u64 {
+                        let bo: u64 = (elem_base + j) * 2
+                        let bits: u16 = raw_bf16[bo].to_u16() | (raw_bf16[bo + 1].to_u16() << 8)
+                        let v: f32 = bf16_to_f32(bits)
+                        tmp32[j] = v
+                        let a: f32 = std.f32.abs(v)
+                        if a > amax { amax = a }
+                    }
+                    let scale: f32 = amax / 7.0
+                    let inv: f32 = if amax > 1.0e-30 { 7.0 / amax } else { 0.0 }
+                    ds[(bi * groups_per_row + g) * 4 + sub] = scale
+                    let d_off: u64 = (bi * groups_per_row + g) * 64 + sub * 16
+                    for p in 0u64..16u64 {
+                        let q0f: f32 = std.f32.round(tmp32[2 * p] * inv)
+                        let q1f: f32 = std.f32.round(tmp32[2 * p + 1] * inv)
+                        let q0: i32 = std.f32.to_i32_sat(std.f32.clamp(q0f, -8.0, 7.0)) + 8
+                        let q1: i32 = std.f32.to_i32_sat(std.f32.clamp(q1f, -8.0, 7.0)) + 8
+                        dp[d_off + p] = (q0.to_u8() & 0x0F) | ((q1.to_u8() & 0x0F) << 4)
+                    }
+                }
+            }
+        }
+        (dp, ds)
+    }
+
+    let data: Vec<u8> = Vec.with_capacity<u8>(rows * half_cols)
+    let scales: Vec<f32> = Vec.with_capacity<f32>(rows * groups_per_row)
+    for wi in 0u64..parts.len() {
+        let (dp, ds) = parts[wi]
+        for j in 0u64..dp.len() { data.push(dp[j]) }
+        for j in 0u64..ds.len() { scales.push(ds[j]) }
+    }
+    let tmp32: [f32; 32] = [0.0; 32]
+    for r in rows4..rows {
+        for g in 0u64..groups_per_row {
+            let elem_base: u64 = r * cols + g * 32
+            let amax: f32 = 0.0
+            for j in 0u64..32u64 {
+                let bo: u64 = (elem_base + j) * 2
+                let bits: u16 = raw_bf16[bo].to_u16() | (raw_bf16[bo + 1].to_u16() << 8)
+                let v: f32 = bf16_to_f32(bits)
+                tmp32[j] = v
+                let a: f32 = std.f32.abs(v)
+                if a > amax { amax = a }
+            }
+            let scale: f32 = amax / 7.0
+            let inv: f32 = if amax > 1.0e-30 { 7.0 / amax } else { 0.0 }
+            scales.push(scale)
+            for p in 0u64..16u64 {
+                let q0f: f32 = std.f32.round(tmp32[2 * p] * inv)
+                let q1f: f32 = std.f32.round(tmp32[2 * p + 1] * inv)
+                let q0: i32 = std.f32.to_i32_sat(std.f32.clamp(q0f, -8.0, 7.0)) + 8
+                let q1: i32 = std.f32.to_i32_sat(std.f32.clamp(q1f, -8.0, 7.0)) + 8
+                data.push((q0.to_u8() & 0x0F) | ((q1.to_u8() & 0x0F) << 4))
+            }
+        }
+    }
+    DenseMatrix.Q4_32 { rows, cols, packed4, data, scales }
+}
+
 /// Expert weight bank for one MoE layer (all `num_experts` stacked contiguously).
 /// Supports native NVFP4 (layers 0-19), native MXFP8 (layers 20-23), and F32 (for tiny parity tests).
 /// For `w13` (`gate_up`), rows are stored in either:
@@ -837,7 +1045,7 @@ pub fn quantize_experts_nvfp4(
         }
         let gscale: f32 = if e_amax > 1.0e-30 { e_amax / denom } else { 1.0 / denom }
         global_scale[e] = gscale
-        let inv_gscale: f32 = 1.0 / gscale
+        let denom_s: f32 = 6.0 * gscale
 
         for r in 0u64..rows {
             for g in 0u64..groups_per_row {
@@ -847,7 +1055,7 @@ pub fn quantize_experts_nvfp4(
                     let a: f32 = std.f32.abs(src[b_base + j])
                     if a > b_amax { b_amax = a }
                 }
-                let raw_s: f32 = (b_amax / 6.0) * inv_gscale
+                let raw_s: f32 = if b_amax > 1.0e-30 { b_amax / denom_s } else { 0.0 }
                 let s_byte: u8 = encode_e4m3_byte(std.f32.clamp(raw_s, 0.0, 448.0))
                 scales[(e * rows + r) * groups_per_row + g] = s_byte
                 let eff_scale: f32 = decode_e4m3_byte(s_byte) * gscale
@@ -1019,3 +1227,47 @@ test "4-row cache-line packing preserves Q8_32, Q4_32 (with tail rows), and NVFP
         _ => assert false,
     }
 }
+
+test "parallel direct BF16 dense Q8/Q4 quantizers are bit-exact with FP32 quantizers" {
+    provide { std.tasks.PoolTasks } {
+        let rows: u64 = 14
+        let cols: u64 = 64
+        let raw_bf16: Vec<u8> = Vec.with_capacity<u8>(rows * cols * 2)
+        let f32_src: Vec<f32> = Vec.with_capacity<f32>(rows * cols)
+        for i in 0u64..(rows * cols) {
+            let v: f32 = (((i * 53 + 11) % 127).to_f32() - 63.0) * 0.03125
+            let bits: u32 = std.f32.to_bits(v)
+            let bf: u16 = (bits >> 16).to_u16()
+            raw_bf16.push((bf & 0xFF).to_u8())
+            raw_bf16.push((bf >> 8).to_u8())
+            f32_src.push(bf16_to_f32(bf))
+        }
+
+        let q8_ref = quantize_dense_q8_32(f32_src.view_of(), rows, cols)
+        let q8_par = quantize_dense_q8_32_from_bf16_par(raw_bf16.view_of(), rows, cols)
+        match (q8_ref, q8_par) {
+            (.Q8_32 { packed4: p0, data: d0, scales: s0, .. }, .Q8_32 { packed4: p1, data: d1, scales: s1, .. }) => {
+                assert p0 == p1
+                assert d0.len() == d1.len()
+                assert s0.len() == s1.len()
+                for i in 0u64..d0.len() { assert d0[i] == d1[i] }
+                for i in 0u64..s0.len() { assert std.f32.to_bits(s0[i]) == std.f32.to_bits(s1[i]) }
+            }
+            _ => assert false,
+        }
+
+        let q4_ref = quantize_dense_q4_32(f32_src.view_of(), rows, cols)
+        let q4_par = quantize_dense_q4_32_from_bf16_par(raw_bf16.view_of(), rows, cols)
+        match (q4_ref, q4_par) {
+            (.Q4_32 { packed4: p0, data: d0, scales: s0, .. }, .Q4_32 { packed4: p1, data: d1, scales: s1, .. }) => {
+                assert p0 == p1
+                assert d0.len() == d1.len()
+                assert s0.len() == s1.len()
+                for i in 0u64..d0.len() { assert d0[i] == d1[i] }
+                for i in 0u64..s0.len() { assert std.f32.to_bits(s0[i]) == std.f32.to_bits(s1[i]) }
+            }
+            _ => assert false,
+        }
+    }
+}
+

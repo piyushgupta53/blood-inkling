@@ -340,7 +340,7 @@ pub struct CheckpointIndex {
     pub tensor_to_shard: Map<str, u64>
 }
 
-priv fn read_fd_range_into(
+pub fn read_fd_range_into(
     fd: std.os.Fd,
     path: str,
     offset: u64,
@@ -487,55 +487,147 @@ pub fn CheckpointIndex.read_tensor_u8(idx: CheckpointIndex, name: str) -> Vec<u8
     read_range_vec(loc.shard_path, loc.file_offset, loc.nbytes)?
 }
 
-pub fn CheckpointIndex.read_tensor_f32(idx: CheckpointIndex, name: str) -> Vec<f32> needs { std.sys.Fs } fails { StError } {
-    let loc = idx.tensor_loc(name)?
-    let raw = read_range_vec(loc.shard_path, loc.file_offset, loc.nbytes)?
-    decode_f32_slice(raw.view_of(), loc.meta.dtype, name)?
+pub fn CheckpointIndex.read_tensor_f32_ex(idx: CheckpointIndex, name: str, mmap0: [u8]) -> Vec<f32> needs { std.sys.Fs } fails { StError } {
+    let s_opt = idx.tensor_to_shard.get_view(name)
+    let .Some(sid) = s_opt else { fail .MissingTensor { name: name.clone() } }
+    let hdr = idx.headers[sid]
+    let meta: TensorMeta = hdr.meta(name)?
+    let off: u64 = hdr.data_base + meta.offset_start
+    let nbytes: u64 = meta.offset_end - meta.offset_start
+    if sid == 0 && mmap0.len() >= off + nbytes {
+        decode_f32_slice(mmap0[off..(off + nbytes)], meta.dtype, name)?
+    } else {
+        let raw = read_range_vec(idx.shard_paths[sid], off, nbytes)?
+        decode_f32_slice(raw.view_of(), meta.dtype, name)?
+    }
 }
 
-pub fn CheckpointIndex.read_tensor_bf16(idx: CheckpointIndex, name: str) -> Vec<u16> needs { std.sys.Fs } fails { StError } {
-    let loc = idx.tensor_loc(name)?
-    let raw = read_range_vec(loc.shard_path, loc.file_offset, loc.nbytes)?
-    decode_bf16_slice(raw.view_of(), loc.meta.dtype, name)?
+pub fn CheckpointIndex.read_tensor_bf16_ex(idx: CheckpointIndex, name: str, mmap0: [u8]) -> Vec<u16> needs { std.sys.Fs } fails { StError } {
+    let s_opt = idx.tensor_to_shard.get_view(name)
+    let .Some(sid) = s_opt else { fail .MissingTensor { name: name.clone() } }
+    let hdr = idx.headers[sid]
+    let meta: TensorMeta = hdr.meta(name)?
+    let off: u64 = hdr.data_base + meta.offset_start
+    let nbytes: u64 = meta.offset_end - meta.offset_start
+    if sid == 0 && mmap0.len() >= off + nbytes {
+        decode_bf16_slice(mmap0[off..(off + nbytes)], meta.dtype, name)?
+    } else {
+        let raw = read_range_vec(idx.shard_paths[sid], off, nbytes)?
+        decode_bf16_slice(raw.view_of(), meta.dtype, name)?
+    }
 }
 
-pub fn CheckpointIndex.read_dense_matrix(
+/// Loads the first `take_rows` rows of a 2D weight matrix (or all rows if `take_rows == 0`) directly
+/// from `mmap0` when available, quantizing BF16 -> Q8_32/Q4_32 in parallel without any temporary FP32 buffer!
+pub fn CheckpointIndex.read_dense_prefix_ex(
+    idx: CheckpointIndex,
+    name: str,
+    take_rows: u64,
+    target_quant: inkling.config.QuantKind,
+    mmap0: [u8],
+) -> inkling.quant.DenseMatrix needs { std.sys.Fs, std.tasks.Tasks } fails { StError } {
+    let s_opt = idx.tensor_to_shard.get_view(name)
+    let .Some(sid) = s_opt else { fail .MissingTensor { name: name.clone() } }
+    let hdr = idx.headers[sid]
+    let meta: TensorMeta = hdr.meta(name)?
+    if meta.shape.len() < 2 {
+        fail .BadHeader { msg: "expected 2D matrix" }
+    }
+    let full_rows: u64 = meta.shape[0]
+    let rows: u64 = if take_rows > 0 && take_rows < full_rows { take_rows } else { full_rows }
+    let cols: u64 = meta.shape[1]
+    let off: u64 = hdr.data_base + meta.offset_start
+    let elem_bytes: u64 = match meta.dtype {
+        .F32 => 4,
+        .BF16 => 2,
+        .F16 => 2,
+        _ => 0,
+    }
+    let need_bytes: u64 = rows * cols * elem_bytes
+    if meta.dtype == StDType.BF16 {
+        let use_mm: bool = sid == 0 && mmap0.len() >= off + need_bytes
+        match target_quant {
+            .Q8_32 => {
+                if use_mm {
+                    return inkling.quant.quantize_dense_q8_32_from_bf16_par(mmap0[off..(off + need_bytes)], rows, cols)
+                } else {
+                    let raw = read_range_vec(idx.shard_paths[sid], off, need_bytes)?
+                    return inkling.quant.quantize_dense_q8_32_from_bf16_par(raw.view_of(), rows, cols)
+                }
+            }
+            .Q4_32 => {
+                if use_mm {
+                    return inkling.quant.quantize_dense_q4_32_from_bf16_par(mmap0[off..(off + need_bytes)], rows, cols)
+                } else {
+                    let raw = read_range_vec(idx.shard_paths[sid], off, need_bytes)?
+                    return inkling.quant.quantize_dense_q4_32_from_bf16_par(raw.view_of(), rows, cols)
+                }
+            }
+            .BF16 => {
+                let data = if use_mm {
+                    decode_bf16_slice(mmap0[off..(off + need_bytes)], meta.dtype, name)?
+                } else {
+                    let raw = read_range_vec(idx.shard_paths[sid], off, need_bytes)?
+                    decode_bf16_slice(raw.view_of(), meta.dtype, name)?
+                }
+                return inkling.quant.DenseMatrix.BF16 { rows, cols, data }
+            }
+            _ => {}
+        }
+    }
+    let full = idx.read_tensor_f32_ex(name, mmap0)?
+    let sub: Vec<f32> = if rows < full_rows { full[0..(rows * cols)].to_vec() } else { full }
+    pack_dense_from_f32(move sub, rows, cols, target_quant)
+}
+
+pub fn CheckpointIndex.read_dense_matrix_ex(
     idx: CheckpointIndex,
     name: str,
     target_quant: inkling.config.QuantKind,
-) -> inkling.quant.DenseMatrix needs { std.sys.Fs } fails { StError } {
-    let loc = idx.tensor_loc(name)?
-    if loc.meta.shape.len() < 2 {
-        fail .BadHeader { msg: "expected 2D matrix" }
-    }
-    let rows: u64 = loc.meta.shape[0]
-    let cols: u64 = loc.meta.shape[1]
-    match target_quant {
-        .BF16 => {
-            let data = idx.read_tensor_bf16(name)?
-            inkling.quant.DenseMatrix.BF16 { rows, cols, data }
-        }
-        _ => {
-            let data = idx.read_tensor_f32(name)?
-            pack_dense_from_f32(move data, rows, cols, target_quant)
-        }
-    }
+    mmap0: [u8],
+) -> inkling.quant.DenseMatrix needs { std.sys.Fs, std.tasks.Tasks } fails { StError } {
+    idx.read_dense_prefix_ex(name, 0, target_quant, mmap0)?
 }
 
-pub fn CheckpointIndex.fuse_dense_matrices(
+pub fn CheckpointIndex.fuse_dense_matrices_ex(
     idx: CheckpointIndex,
     names: Vec<str>,
     cols: u64,
     target_quant: inkling.config.QuantKind,
-) -> inkling.quant.DenseMatrix needs { std.sys.Fs } fails { StError } {
+    mmap0: [u8],
+) -> inkling.quant.DenseMatrix needs { std.sys.Fs, std.tasks.Tasks } fails { StError } {
     let total_rows: u64 = 0
+    let all_bf16: bool = true
     for i in 0u64..names.len() {
         let loc = idx.tensor_loc(names[i])?
         total_rows += loc.meta.shape[0]
+        if loc.meta.dtype != StDType.BF16 { all_bf16 = false }
+    }
+    if all_bf16 && (target_quant == inkling.config.QuantKind.Q8_32 || target_quant == inkling.config.QuantKind.Q4_32) {
+        let raw_all: Vec<u8> = Vec.with_capacity<u8>(total_rows * cols * 2)
+        for i in 0u64..names.len() {
+            let s_opt = idx.tensor_to_shard.get_view(names[i])
+            let .Some(sid) = s_opt else { fail .MissingTensor { name: names[i].clone() } }
+            let hdr = idx.headers[sid]
+            let meta: TensorMeta = hdr.meta(names[i])?
+            let off: u64 = hdr.data_base + meta.offset_start
+            let nbytes: u64 = meta.offset_end - meta.offset_start
+            if sid == 0 && mmap0.len() >= off + nbytes {
+                let sl = mmap0[off..(off + nbytes)]
+                for j in 0u64..sl.len() { raw_all.push(sl[j]) }
+            } else {
+                let part = read_range_vec(idx.shard_paths[sid], off, nbytes)?
+                for j in 0u64..part.len() { raw_all.push(part[j]) }
+            }
+        }
+        return match target_quant {
+            .Q8_32 => inkling.quant.quantize_dense_q8_32_from_bf16_par(raw_all.view_of(), total_rows, cols),
+            _ => inkling.quant.quantize_dense_q4_32_from_bf16_par(raw_all.view_of(), total_rows, cols),
+        }
     }
     let flat: Vec<f32> = Vec.with_capacity<f32>(total_rows * cols)
     for i in 0u64..names.len() {
-        let part = idx.read_tensor_f32(names[i])?
+        let part = idx.read_tensor_f32_ex(names[i], mmap0)?
         for j in 0u64..part.len() {
             flat.push(part[j])
         }
@@ -548,6 +640,14 @@ pub fn open_mmap(path: str) -> std.ReadMap needs { std.sys.Fs } fails { StError 
     let os_path = std.path.OsPath.from_str(path)
     let rm = std.sys.Fs.mmap_ro_os(os_path) catch { _ => fail .Io { msg: "mmap_ro_os failed for $path" } }
     let _ = try rm.advise(std.sys.AccessAdvice.Sequential)
+    rm
+}
+
+/// Opens a Safetensors file via zero-copy OS `mmap` with normal read advice (best for sparse MoE expert streaming).
+pub fn open_mmap_normal(path: str) -> std.ReadMap needs { std.sys.Fs } fails { StError } {
+    let os_path = std.path.OsPath.from_str(path)
+    let rm = std.sys.Fs.mmap_ro_os(os_path) catch { _ => fail .Io { msg: "mmap_ro_os failed for $path" } }
+    let _ = try rm.advise(std.sys.AccessAdvice.Normal)
     rm
 }
 
@@ -612,7 +712,8 @@ test "multi-shard CheckpointIndex loads across shards and read_range_into reuses
         assert idx.contains("a")
         assert idx.contains("b")
 
-        let a_vals = idx.read_tensor_f32("a")?
+        let empty_mm: [u8; 0] = []
+        let a_vals = idx.read_tensor_f32_ex("a", empty_mm)?
         assert a_vals.len() == 4
         assert a_vals[0] == 1.5
         assert a_vals[1] == -2.0

@@ -213,12 +213,74 @@ def parse_blood_output(stdout: str) -> dict[str, Any]:
         out["lru_disk_read_gb"] = float(m.group(6))
 
     prof: dict[str, dict[str, float]] = {}
+    prefill_prof: dict[str, dict[str, float]] = {}
+    decode_prof: dict[str, dict[str, float]] = {}
+    section = ""
     for line in stdout.splitlines():
+        if line.startswith("[Prefill Profile]"):
+            section = "prefill"
+            m_re = re.search(
+                r"batches=(\d+)\s+\|\s+distinct_experts=(\d+)\s+\|\s+routes=(\d+)\s+\|\s+reuse=([\d.]+)x",
+                line,
+            )
+            if m_re:
+                out["prefill_batches"] = int(m_re.group(1))
+                out["prefill_distinct_experts"] = int(m_re.group(2))
+                out["prefill_total_routes"] = int(m_re.group(3))
+                out["prefill_expert_reuse"] = float(m_re.group(4))
+            continue
+        if line.startswith("[Decode Profile]") or line.startswith("[Profile]"):
+            section = "decode"
+            continue
+        if line.startswith("[") and not line.startswith(" "):
+            section = ""
         pm = re.match(r"^\s+([A-Za-z0-9 ()/+_-]+?)\s+:\s+([\d.]+)\s+ms\s+\(([\d.]+)%\)", line)
         if pm:
-            prof[pm.group(1).strip()] = {"ms": float(pm.group(2)), "pct": float(pm.group(3))}
+            entry = {"ms": float(pm.group(2)), "pct": float(pm.group(3))}
+            k = pm.group(1).strip()
+            if section == "prefill":
+                prefill_prof[k] = entry
+            elif section == "decode":
+                decode_prof[k] = entry
+                prof[k] = entry
+            else:
+                prof[k] = entry
+    if prefill_prof:
+        out["prefill_profile"] = prefill_prof
+    if decode_prof:
+        out["decode_profile"] = decode_prof
     if prof:
         out["profile"] = prof
+
+    m_pf_lru = re.search(
+        r"\[Prefill LRU\]\s+hits=(\d+)/(\d+)\s+\(([\d.]+)%\)\s+\|\s+disk read=([\d.]+)\s+GB",
+        stdout,
+    )
+    if m_pf_lru:
+        out["prefill_lru_hits"] = int(m_pf_lru.group(1))
+        out["prefill_lru_total"] = int(m_pf_lru.group(2))
+        out["prefill_lru_hit_pct"] = float(m_pf_lru.group(3))
+        out["prefill_lru_disk_read_gb"] = float(m_pf_lru.group(4))
+
+    m_dec_lru = re.search(
+        r"\[Decode LRU\]\s+hits=(\d+)/(\d+)\s+\(([\d.]+)%\)\s+\|\s+disk read=([\d.]+)\s+GB",
+        stdout,
+    )
+    if m_dec_lru:
+        out["decode_lru_hits"] = int(m_dec_lru.group(1))
+        out["decode_lru_total"] = int(m_dec_lru.group(2))
+        out["decode_lru_hit_pct"] = float(m_dec_lru.group(3))
+        out["decode_lru_disk_read_gb"] = float(m_dec_lru.group(4))
+
+    m_io = re.search(r"\[Expert-IO\]\s+mode=(\S+)", stdout)
+    if m_io:
+        out["expert_io_mode"] = m_io.group(1)
+
+    m_gen = re.search(r"--- Generation ---\n(.*?)\n--- End Generation ---", stdout, flags=re.DOTALL)
+    if not m_gen:
+        m_gen = re.search(r"--- Generation ---\n(.*?)\n\[Timing\]", stdout, flags=re.DOTALL)
+    if m_gen:
+        out["generated_text"] = m_gen.group(1)
 
     return out
 
@@ -291,9 +353,13 @@ def run_benchmark_case(
     )
     if engine == "llama" and "decode_ms" in parsed:
         parsed["cold_ttft_ms"] = max(0.0, res["wall_ms"] - parsed["decode_ms"])
+    required_keys = ("prefill_tps", "decode_tps", "warm_ttft_ms", "cold_ttft_ms")
+    missing_keys = [k for k in required_keys if k not in parsed]
+    ok = (res["returncode"] == 0) and (len(missing_keys) == 0)
     summary = {
         "name": name,
         "engine": engine,
+        "ok": ok,
         "returncode": res["returncode"],
         "evicted_gb": evicted / 1e9,
         "wall_ms": res["wall_ms"],
@@ -316,8 +382,13 @@ def run_benchmark_case(
         f"DiskRead={summary['proc_read_gb']:.2f} GB (inblk={summary['ru_inblock_gb']:.2f} GB, majflt={summary['ru_majflt']})",
         flush=True,
     )
-    if summary["returncode"] != 0:
-        print("    STDERR tail:", res["stderr"][-800:], file=sys.stderr, flush=True)
+    if not ok:
+        if summary["returncode"] != 0:
+            print(f"    ERROR: [{name}] exited with code {summary['returncode']}", file=sys.stderr, flush=True)
+        if missing_keys:
+            print(f"    ERROR: [{name}] missing parsed metrics: {missing_keys}", file=sys.stderr, flush=True)
+        if res["stderr"]:
+            print("    STDERR tail:", res["stderr"][-800:], file=sys.stderr, flush=True)
     summary["stdout_tail"] = res["stdout"][-1200:]
     summary["stderr_tail"] = res["stderr"][-1200:]
     return summary
@@ -374,7 +445,7 @@ def main() -> int:
         if args.token_ids_file:
             base += ["--token-ids-file", args.token_ids_file]
         else:
-            base += ["--raw", "--prompt", prompt_text]
+            base += ["--raw-prompt", "--prompt", prompt_text]
         return base + extra
 
     def llama_cmd(extra: list[str]) -> list[str]:
@@ -440,9 +511,23 @@ def main() -> int:
             ev = blood_globs if "(cold)" in label else None
             maybe_run(label, "blood", blood_cmd(extra), evict_globs=ev, env=blood_env)
 
+    if not results:
+        print("ERROR: no benchmark cases matched the requested suite/filter", file=sys.stderr)
+        return 1
+
+    failed = [r for r in results if not r.get("ok", False)]
+    if failed:
+        print(
+            f"\nERROR: {len(failed)}/{len(results)} benchmark case(s) failed; refusing to write {args.out_json}:",
+            file=sys.stderr,
+        )
+        for r in failed:
+            print(f"  - {r['name']} (rc={r['returncode']})", file=sys.stderr)
+        return 1
+
     Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out_json).write_text(json.dumps(results, indent=2), encoding="utf-8")
-    print(f"\nSaved {len(results)} benchmark results to {args.out_json}", flush=True)
+    print(f"\nSaved {len(results)} verified benchmark results to {args.out_json}", flush=True)
     return 0
 
 

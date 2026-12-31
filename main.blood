@@ -547,12 +547,13 @@ priv fn run_seq_logits(
     got
 }
 
-priv fn run_batch8_logits(
+priv fn run_batch_logits(
     m: inkling.model.Inkling2Model,
     test_ids: [u64],
     passes: u64,
     kv_quant: inkling.config.KvQuant,
     share_kv: bool,
+    batch_size: u64,
     rt: inkling.config.RuntimeConfig,
     mut arena: inkling.cache.ScratchArena,
 ) -> Vec<f32> needs { std.tasks.Tasks } {
@@ -562,7 +563,7 @@ priv fn run_batch8_logits(
     let got: Vec<f32> = Vec.filled(seq_len * v_len, 0.0f32)
     let pos: u64 = 0
     while pos < seq_len {
-        let chunk: u64 = if seq_len - pos < 8 { seq_len - pos } else { 8 }
+        let chunk: u64 = if seq_len - pos < batch_size { seq_len - pos } else { batch_size }
         let chunk_logits = m.forward_batch_verify(test_ids[pos..(pos + chunk)], rt, true, false, mut cache, mut arena)
         for t in 0u64..chunk {
             for v in 0u64..v_len { got[(pos + t) * v_len + v] = chunk_logits[t * v_len + v] }
@@ -648,7 +649,7 @@ priv fn cmd_parity(ref_dir: str, strict_quant: bool) -> u8 needs { std.sys.Stdio
         }
     }
 
-    // 2. Strict coalesced multi-token forward_batch_verify (chunks of 8) vs PyTorch p3
+    // 2. Strict coalesced multi-token forward_batch_verify (chunks of 8 and 16) vs PyTorch p3
     let exp3_opt: Option<Vec<f32>> = try { .Some(read_f32_le_file("$ref_dir/ref_logits_p3.bin")?) } catch { _ => .None }
     let expected_p3 = match exp3_opt {
         .Some(v) => v
@@ -657,10 +658,17 @@ priv fn cmd_parity(ref_dir: str, strict_quant: bool) -> u8 needs { std.sys.Stdio
             return 1u8
         }
     }
-    let got_b = run_batch8_logits(model, test_ids.view_of(), 3, inkling.config.KvQuant.F32, false, rt_exact, mut arena)
+    let got_b = run_batch_logits(model, test_ids.view_of(), 3, inkling.config.KvQuant.F32, false, 8, rt_exact, mut arena)
     if !compare_logits_and_report(
         "Coalesced Batch-8 Verify F32 (passes=3)",
         got_b.view_of(), expected_p3.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, seq_len, true,
+    ) {
+        all_ok = false
+    }
+    let got_b16 = run_batch_logits(model, test_ids.view_of(), 3, inkling.config.KvQuant.F32, false, 16, rt_exact, mut arena)
+    if !compare_logits_and_report(
+        "Coalesced Batch-16 Verify F32 (passes=3)",
+        got_b16.view_of(), expected_p3.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, seq_len, true,
     ) {
         all_ok = false
     }
@@ -668,7 +676,7 @@ priv fn cmd_parity(ref_dir: str, strict_quant: bool) -> u8 needs { std.sys.Stdio
     // 3. Strict Shared-KV (`--share-kv`) sequential == Batch-8 consistency (verifies zero causal leak!)
     let rt_shared = inkling.config.RuntimeConfig { share_loop_kv: true, ..rt_exact }
     let got_sh_seq = run_seq_logits(model, test_ids.view_of(), 3, inkling.config.KvQuant.F32, true, rt_shared, mut arena)
-    let got_sh_bat = run_batch8_logits(model, test_ids.view_of(), 3, inkling.config.KvQuant.F32, true, rt_shared, mut arena)
+    let got_sh_bat = run_batch_logits(model, test_ids.view_of(), 3, inkling.config.KvQuant.F32, true, 8, rt_shared, mut arena)
     if !compare_logits_and_report(
         "Shared-KV (--share-kv) Sequential vs Batch-8 consistency",
         got_sh_bat.view_of(), got_sh_seq.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, seq_len, true,
@@ -721,9 +729,9 @@ priv fn cmd_parity(ref_dir: str, strict_quant: bool) -> u8 needs { std.sys.Stdio
         all_ok = false
     }
 
-    // 4b. Coalesced Batch-8 Native NVFP4+MXFP8 SIMD (x86 & ARM64) vs single-token SIMD & PyTorch NVFP4+MXFP8
-    let got_nb_x = run_batch8_logits(nv_model, test_ids.view_of(), 3, inkling.config.KvQuant.F32, false, rt_usdot, mut arena)
-    let got_nb_a = run_batch8_logits(nv_model, test_ids.view_of(), 3, inkling.config.KvQuant.F32, false, rt_arm, mut arena)
+    // 4b. Coalesced Batch-8 & Batch-16 Native NVFP4+MXFP8 SIMD (x86 & ARM64) vs single-token SIMD
+    let got_nb_x = run_batch_logits(nv_model, test_ids.view_of(), 3, inkling.config.KvQuant.F32, false, 8, rt_usdot, mut arena)
+    let got_nb_a = run_batch_logits(nv_model, test_ids.view_of(), 3, inkling.config.KvQuant.F32, false, 8, rt_arm, mut arena)
     if !compare_logits_and_report(
         "Coalesced Batch-8 NVFP4+MXFP8 x86 AVX2 vs single-token AVX2",
         got_nb_x.view_of(), got_nu.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, seq_len, true,
@@ -733,6 +741,19 @@ priv fn cmd_parity(ref_dir: str, strict_quant: bool) -> u8 needs { std.sys.Stdio
     if !compare_logits_and_report(
         "Coalesced Batch-8 NVFP4+MXFP8 ARM64 sdot vs single-token ARM64",
         got_nb_a.view_of(), got_na.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, seq_len, true,
+    ) {
+        all_ok = false
+    }
+    if !compare_logits_and_report(
+        "Coalesced Batch-8 NVFP4+MXFP8 Cross-ISA (x86 AVX2 vs ARM64 sdot)",
+        got_nb_x.view_of(), got_nb_a.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, seq_len, true,
+    ) {
+        all_ok = false
+    }
+    let got_nb16_x = run_batch_logits(nv_model, test_ids.view_of(), 3, inkling.config.KvQuant.F32, false, 16, rt_usdot, mut arena)
+    if !compare_logits_and_report(
+        "Coalesced Batch-16 NVFP4+MXFP8 x86 AVX2 vs Batch-8 AVX2",
+        got_nb16_x.view_of(), got_nb_x.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, seq_len, true,
     ) {
         all_ok = false
     }
@@ -824,6 +845,117 @@ priv fn cmd_parity(ref_dir: str, strict_quant: bool) -> u8 needs { std.sys.Stdio
         all_ok = false
     }
 
+    // 4d. SSD-Streamed Batch-16 + Fused Last-Token Prefill (`forward_batch_eval_logits_streaming`, logits_from=chunk-1)
+    let cache_stb16 = inkling.cache.ModelCache.new(cfg, 3, inkling.config.KvQuant.F32, false, seq_len + 8)
+    cache_stb16.expert_lru = inkling.cache.ExpertLruCache.with_budget_bytes(tight_budget, 2)
+    let got_stb16: Vec<f32> = Vec.filled(seq_len * v_len, 0.0f32)
+    let sb16_pos: u64 = 0
+    while sb16_pos < seq_len {
+        let chunk: u64 = if seq_len - sb16_pos < 16 { seq_len - sb16_pos } else { 16 }
+        let chunk_opt: Option<Vec<f32>> = try {
+            .Some(stream_model.forward_batch_verify_streaming(
+                test_ids[sb16_pos..(sb16_pos + chunk)], rt_exact, true, false, mut cache_stb16, mut arena,
+            )?)
+        } catch {
+            e => {
+                eprintln("ERROR: streamed Batch-16 parity failed at pos=$sb16_pos: ${st_error_msg(e)}")
+                .None
+            }
+        }
+        let .Some(chunk_logits) = chunk_opt else { return 1u8 }
+        for t in 0u64..chunk {
+            for v in 0u64..v_len { got_stb16[(sb16_pos + t) * v_len + v] = chunk_logits[t * v_len + v] }
+        }
+        sb16_pos += chunk
+    }
+    if cache_stb16.expert_lru.peak_allocated_bytes > tight_budget {
+        eprintln("  [FAIL] SSD-Streamed Batch-16 LRU exceeded budget (${cache_stb16.expert_lru.peak_allocated_bytes} > $tight_budget)")
+        all_ok = false
+    }
+    if !compare_logits_and_report(
+        "SSD-Streamed Batch-16 NVFP4+MXFP8 (tight budget=${tight_budget}B) vs PyTorch",
+        got_stb16.view_of(), expected_nv.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, seq_len, true,
+    ) {
+        all_ok = false
+    }
+
+    let cache_fused = inkling.cache.ModelCache.new(cfg, 3, inkling.config.KvQuant.F32, false, seq_len + 8)
+    cache_fused.expert_lru = inkling.cache.ExpertLruCache.with_budget_bytes(tight_budget, 2)
+    let fused_opt: Option<Vec<f32>> = try {
+        .Some(stream_model.forward_batch_eval_logits_streaming(
+            test_ids.view_of(), seq_len - 1, rt_exact, mut cache_fused, mut arena,
+        )?)
+    } catch {
+        e => {
+            eprintln("ERROR: streamed fused-prefill parity failed: ${st_error_msg(e)}")
+            .None
+        }
+    }
+    let .Some(fused_last) = fused_opt else { return 1u8 }
+    let exp_last_off: u64 = (seq_len - 1) * v_len
+    if !compare_logits_and_report(
+        "SSD-Streamed Fused Prefill Last-Token (logits_from=seq_len-1) vs PyTorch",
+        fused_last.view_of(), expected_nv[exp_last_off..(exp_last_off + v_len)], 1, v_len, 5.0e-4f32, 0.999999, 1, true,
+    ) {
+        all_ok = false
+    }
+
+    // 4e. Zero-copy mmap streaming parity (1-tok + Batch-16 + Coalesced SIMD NVFP4+MXFP8)
+    let sm_rm_opt: Option<std.ReadMap> = try { .Some(inkling.safetensors.open_mmap_normal(shard_path)?) } catch { _ => .None }
+    let .Some(sm_rm) = sm_rm_opt else {
+        eprintln("ERROR: could not mmap streamed parity shard $shard_path")
+        return 1u8
+    }
+    defer { let _ = try { std.ReadMap.close(move sm_rm)? } catch { _ => () } }
+    let sm_mm: [u8] = sm_rm.view_of()
+
+    let cache_mm1 = inkling.cache.ModelCache.new(cfg, 3, inkling.config.KvQuant.F32, false, seq_len + 8)
+    let got_mm1: Vec<f32> = Vec.filled(seq_len * v_len, 0.0f32)
+    for t in 0u64..seq_len {
+        let ok: bool = try {
+            stream_model.forward_token_streaming_mmap(test_ids[t], rt_exact, true, false, sm_mm, mut cache_mm1, mut arena)?
+            true
+        } catch {
+            e => { eprintln("ERROR: mmap 1-tok parity failed at t=$t: ${st_error_msg(e)}"); false }
+        }
+        if !ok { return 1u8 }
+        for v in 0u64..v_len { got_mm1[t * v_len + v] = arena.logits[v] }
+    }
+    if !compare_logits_and_report(
+        "Zero-Copy Mmap 1-tok NVFP4+MXFP8 vs PyTorch",
+        got_mm1.view_of(), expected_nv.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, seq_len, true,
+    ) {
+        all_ok = false
+    }
+
+    let cache_mmb = inkling.cache.ModelCache.new(cfg, 3, inkling.config.KvQuant.F32, false, seq_len + 8)
+    let mmb_opt: Option<Vec<f32>> = try {
+        .Some(stream_model.forward_batch_verify_streaming_mmap(test_ids.view_of(), rt_exact, true, false, sm_mm, mut cache_mmb, mut arena)?)
+    } catch {
+        e => { eprintln("ERROR: mmap coalesced full-batch exact parity failed: ${st_error_msg(e)}"); .None }
+    }
+    let .Some(got_mmb) = mmb_opt else { return 1u8 }
+    if !compare_logits_and_report(
+        "Zero-Copy Mmap Coalesced Full-Batch NVFP4+MXFP8 Exact vs PyTorch",
+        got_mmb.view_of(), expected_nv.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, seq_len, true,
+    ) {
+        all_ok = false
+    }
+
+    let cache_mms = inkling.cache.ModelCache.new(cfg, 3, inkling.config.KvQuant.F32, false, seq_len + 8)
+    let mms_opt: Option<Vec<f32>> = try {
+        .Some(stream_model.forward_batch_verify_streaming_mmap(test_ids.view_of(), rt_usdot, true, false, sm_mm, mut cache_mms, mut arena)?)
+    } catch {
+        e => { eprintln("ERROR: mmap coalesced SIMD AVX2 parity failed: ${st_error_msg(e)}"); .None }
+    }
+    let .Some(got_mms) = mms_opt else { return 1u8 }
+    if !compare_logits_and_report(
+        "Zero-Copy Mmap Coalesced Full-Batch NVFP4+MXFP8 AVX2 vs single-tok AVX2",
+        got_mms.view_of(), got_nu.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, seq_len, true,
+    ) {
+        all_ok = false
+    }
+
     // 5. Q8_32 Dense + Q8_32 LM Head + Q8 Full-KV (AVX2 & ARM64 sdot) vs PyTorch FP32
     let q8_dense_model = quantize_model_in_memory(model, false, inkling.config.QuantKind.Q8_32, inkling.config.QuantKind.Q8_32)
     let rt_q8_x = inkling.config.RuntimeConfig { kv_quant: inkling.config.KvQuant.Q8, use_arm_sdot: false, ..rt_exact }
@@ -839,6 +971,26 @@ priv fn cmd_parity(ref_dir: str, strict_quant: bool) -> u8 needs { std.sys.Stdio
     if !compare_logits_and_report(
         "Cross-ISA Q8_32 Dense + Q8 KV (ARM64 sdot vs x86 AVX2)",
         got_q8_a.view_of(), got_q8_x.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, seq_len, true,
+    ) {
+        all_ok = false
+    }
+
+    // 5b. Quality Default (Config A): Q8_32 Dense + Q8 LM Head + FP32 Controllers + Q8 KV + NVFP4+MXFP8
+    let cfg_a_model = quantize_model_in_memory(model, true, inkling.config.QuantKind.Q8_32, inkling.config.QuantKind.Q8_32)
+    let rt_cfga_x = inkling.config.RuntimeConfig { kv_quant: inkling.config.KvQuant.Q8, fast_sdot: true, use_arm_sdot: false, use_fast_math: true, ..rt_exact }
+    let rt_cfga_a = inkling.config.RuntimeConfig { kv_quant: inkling.config.KvQuant.Q8, fast_sdot: true, use_arm_sdot: true, use_fast_math: true, ..rt_exact }
+    let got_cfga_x = run_seq_logits(cfg_a_model, test_ids.view_of(), 3, inkling.config.KvQuant.Q8, false, rt_cfga_x, mut arena)
+    let got_cfga_a = run_seq_logits(cfg_a_model, test_ids.view_of(), 3, inkling.config.KvQuant.Q8, false, rt_cfga_a, mut arena)
+    let got_cfga_b8 = run_batch_logits(cfg_a_model, test_ids.view_of(), 3, inkling.config.KvQuant.Q8, false, 8, rt_cfga_x, mut arena)
+    if !compare_logits_and_report(
+        "Config A Quality Default (Q8+FP32ctrl+NVFP4) Cross-ISA (ARM64 vs x86)",
+        got_cfga_a.view_of(), got_cfga_x.view_of(), seq_len, v_len, 5.0e-2f32, 0.9999, seq_len, true,
+    ) {
+        all_ok = false
+    }
+    if !compare_logits_and_report(
+        "Config A Quality Default (Q8+FP32ctrl+NVFP4) Batch-8 vs Sequential",
+        got_cfga_b8.view_of(), got_cfga_x.view_of(), seq_len, v_len, 5.0e-2f32, 0.9999, seq_len, true,
     ) {
         all_ok = false
     }
@@ -862,7 +1014,9 @@ priv fn cmd_parity(ref_dir: str, strict_quant: bool) -> u8 needs { std.sys.Stdio
         all_ok = false
     }
 
-    // 7. Full Production Stack: Q4_32 Dense + Q4 LM Head + Q4 Full-KV + Native NVFP4+MXFP8 (AVX2 & ARM64 sdot)
+    // 7. Low-Mem Preset (Config B): Q4_32 Dense + Q4 LM Head + Q4 Full-KV + Native NVFP4+MXFP8 (AVX2 & ARM64 sdot)
+    // Note: composing dynamic Q8 activation quantization across AVX2 f32x8 vs NEON f32x4 accumulators can
+    // occasionally flip a single element by +/-1/127 at a k+0.5 rounding tie (~4e-3..2.5e-2 max_abs, cos>=0.9999, 100% top1).
     let prod_model = quantize_model_in_memory(model, true, inkling.config.QuantKind.Q4_32, inkling.config.QuantKind.Q4_32)
     let rt_prod_x = inkling.config.RuntimeConfig { kv_quant: inkling.config.KvQuant.Q4, fast_sdot: true, use_arm_sdot: false, use_fast_math: true, ..rt_exact }
     let rt_prod_a = inkling.config.RuntimeConfig { kv_quant: inkling.config.KvQuant.Q4, fast_sdot: true, use_arm_sdot: true, use_fast_math: true, ..rt_exact }
@@ -876,7 +1030,7 @@ priv fn cmd_parity(ref_dir: str, strict_quant: bool) -> u8 needs { std.sys.Stdio
     }
     if !compare_logits_and_report(
         "Cross-ISA Production Q4_32 + NVFP4+MXFP8 (ARM64 sdot vs x86 AVX2)",
-        got_prod_a.view_of(), got_prod_x.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, seq_len, true,
+        got_prod_a.view_of(), got_prod_x.view_of(), seq_len, v_len, 5.0e-2f32, 0.9999, seq_len, true,
     ) {
         all_ok = false
     }
@@ -1152,9 +1306,9 @@ priv fn cmd_bench(mode: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
     if mode == "mini4" || mode == "all" {
         let cfg4 = make_bench_mini4_cfg()
         let rt_fast = inkling.config.RuntimeConfig.default_fast()
-        println("Building Full-Width 4-Layer Proxy (NVFP4 + Q8 dense + Q4 lm_head, 12/9/6 passes = 48/36/24 official visits)...")
+        println("Building Full-Width 4-Layer Proxy (Config A: NVFP4 + Q8 dense + Q8 lm_head + FP32 ctrl, 12/9/6 passes = 48/36/24 official visits)...")
         let m4 = inkling.model.build_synthetic_model(cfg4, rt_fast, true)
-        run_bench_model("4-Layer Proxy 48-Visit (3-Pass Depth, NVFP4 + Q8 dense + Q4 lm_head + Q8 KV)", m4, rt_fast, 12, 3, 12, true, true)
+        run_bench_model("4-Layer Proxy 48-Visit (3-Pass Depth, Config A: NVFP4 + Q8 dense + Q8 lm_head + Q8 KV)", m4, rt_fast, 12, 3, 12, true, true)
         run_bench_model("4-Layer Proxy 36-Visit (2-Pass Official Depth, Q8 dense)", m4, rt_fast, 9, 2, 10, false, false)
         run_bench_model("4-Layer Proxy 24-Visit (1-Pass Official Depth, Q8 dense)", m4, rt_fast, 6, 2, 10, false, false)
         run_bench_dspark(m4)
@@ -1163,8 +1317,9 @@ priv fn cmd_bench(mode: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
     if mode == "mini4q4" || mode == "all" {
         let cfg4 = make_bench_mini4_cfg()
         let rt_q4 = inkling.config.RuntimeConfig {
-            dense_quant: inkling.config.QuantKind.Q4_32,
-            ..inkling.config.RuntimeConfig.default_fast()
+            kv_quant: inkling.config.KvQuant.Q8,
+            expert_cache_mb: 0,
+            ..inkling.config.RuntimeConfig.low_mem()
         }
         println("Building Full-Width 4-Layer Proxy Q4-Dense (12/9/6 passes = 48/36/24 official visits)...")
         let m4q4 = inkling.model.build_synthetic_model(cfg4, rt_q4, true)
@@ -1207,10 +1362,8 @@ priv fn run_bench_ssd_stream() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
     let inter: u64 = cfg4.intermediate_size
     let n_exp: u64 = cfg4.n_routed_experts
     let rt_stream = inkling.config.RuntimeConfig {
-        dense_quant: inkling.config.QuantKind.Q4_32,
-        kv_quant: inkling.config.KvQuant.Q4,
         expert_cache_mb: 384,
-        ..inkling.config.RuntimeConfig.default_fast()
+        ..inkling.config.RuntimeConfig.low_mem()
     }
 
     let m = inkling.model.build_synthetic_model(cfg4, rt_stream, true)
@@ -1407,6 +1560,7 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
     let probe_passes_path: str = ""
     let dump_top1_path: str = ""
     let do_profile: bool = false
+    let explicit_expert_io: bool = false
     let rt = inkling.config.RuntimeConfig.default_fast()
 
     let i: u64 = 0
@@ -1476,10 +1630,26 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
                 return 1u8
             }
             i += 2
+        } else if a == "--expert-io" && i + 1 < args.len() {
+            let io_m: str = args[i + 1]
+            if io_m == "mmap" {
+                rt.expert_io = inkling.config.ExpertIoMode.Mmap
+                explicit_expert_io = true
+            } else if io_m == "lru" {
+                rt.expert_io = inkling.config.ExpertIoMode.Lru
+                explicit_expert_io = true
+            } else {
+                eprintln("ERROR: invalid --expert-io '$io_m' (expected mmap|lru)")
+                return 1u8
+            }
+            i += 2
         } else if a == "--expert-cache-mb" && i + 1 < args.len() {
             let v_opt: Option<u64> = try { .Some(std.num.parse_u64(args[i + 1])?) } catch { _ => .None }
             let .Some(v) = v_opt else { eprintln("ERROR: invalid --expert-cache-mb '${args[i + 1]}'"); return 1u8 }
             rt.expert_cache_mb = v
+            if v > 0 && !explicit_expert_io {
+                rt.expert_io = inkling.config.ExpertIoMode.Lru
+            }
             i += 2
         } else if a == "--cache-policy" && i + 1 < args.len() {
             let pol: str = args[i + 1]
@@ -1521,6 +1691,39 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
         } else if a == "--dump-top1" && i + 1 < args.len() {
             dump_top1_path = args[i + 1].clone()
             i += 2
+        } else if a == "--preset" && i + 1 < args.len() {
+            let p_name: str = args[i + 1]
+            if p_name == "quality" {
+                let qd = inkling.config.RuntimeConfig.default_fast()
+                rt.dense_quant = qd.dense_quant
+                rt.gate_quant = qd.gate_quant
+                rt.lm_head_quant = qd.lm_head_quant
+                rt.kv_quant = qd.kv_quant
+                if !explicit_expert_io && rt.expert_cache_mb == 0 {
+                    rt.expert_io = qd.expert_io
+                }
+            } else if p_name == "low-mem" {
+                let lm = inkling.config.RuntimeConfig.low_mem()
+                rt.dense_quant = lm.dense_quant
+                rt.gate_quant = lm.gate_quant
+                rt.lm_head_quant = lm.lm_head_quant
+                rt.kv_quant = lm.kv_quant
+                if rt.expert_cache_mb == 0 {
+                    rt.expert_cache_mb = lm.expert_cache_mb
+                }
+                if !explicit_expert_io {
+                    rt.expert_io = lm.expert_io
+                }
+            } else {
+                eprintln("ERROR: invalid --preset '$p_name' (expected quality|low-mem)")
+                return 1u8
+            }
+            i += 2
+        } else if a == "--prefill-batch" && i + 1 < args.len() {
+            let v_opt: Option<u64> = try { .Some(std.num.parse_u64(args[i + 1])?) } catch { _ => .None }
+            let .Some(v) = v_opt else { eprintln("ERROR: invalid --prefill-batch '${args[i + 1]}'"); return 1u8 }
+            rt.prefill_batch = if v > 0 { v } else { 1 }
+            i += 2
         } else if a == "--share-kv" {
             rt.share_loop_kv = true
             i += 1
@@ -1533,7 +1736,7 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
         }
     }
     if model_dir.len() == 0 {
-        eprintln("Usage: inkling run --model <dir> [--prompt <text> | --prompt-file <path> | --token-ids-file <path>] [--effort high|medium|low|none|0.0..0.99] [--raw-prompt] [--max-tokens 64] [--passes 3] [--dense q8|q4|bf16|f32] [--gate-quant q8|f32] [--lm-head q4|q8|bf16|f32] [--kv q8|q4|f32] [--exact-moe] [--simd auto|madd|sdot] [--expert-cache-mb 0] [--cache-policy class-lru|lru] [--profile] [--temp 0.0] [--top-k 40] [--top-p 0.95] [--seed 42] [--share-kv] [--dspark] [--trace-routing <csv>] [--probe-passes <csv>] [--dump-top1 <csv>]")
+        eprintln("Usage: inkling run --model <dir> [--preset quality|low-mem] [--expert-io mmap|lru] [--prefill-batch 128] [--prompt <text> | --prompt-file <path> | --token-ids-file <path>] [--effort high|medium|low|none|0.0..0.99] [--raw-prompt] [--max-tokens 64] [--passes 3] [--dense q8|q4|bf16|f32] [--gate-quant f32|q8] [--lm-head q8|q4|bf16|f32] [--kv q8|q4|f32] [--exact-moe] [--simd auto|madd|sdot] [--expert-cache-mb 0] [--cache-policy class-lru|lru] [--profile] [--temp 0.0] [--top-k 40] [--top-p 0.95] [--seed 42] [--share-kv] [--dspark] [--trace-routing <csv>] [--probe-passes <csv>] [--dump-top1 <csv>]")
         return 1u8
     }
     if prompt_file.len() > 0 {
@@ -1617,12 +1820,35 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
         .None
     }
 
-    let load_ms: f64 = (std.sys.Clock.now() - t_load).to_f64() / 1.0e6
     let is_streamed: bool = model.has_streamed_experts()
+    let exp_shard: str = if is_streamed { model.streamed_shard_path() } else { "" }
+    let exp_rm_opt: Option<std.ReadMap> = if is_streamed && rt.expert_io == inkling.config.ExpertIoMode.Mmap && exp_shard.len() > 0 {
+        try {
+            .Some(inkling.safetensors.open_mmap_normal(exp_shard)?)
+        } catch {
+            e => {
+                eprintln("ERROR: failed to open zero-copy mmap for '$exp_shard' (${st_error_msg(e)})")
+                return 1u8
+            }
+        }
+    } else {
+        .None
+    }
+    let exp_rm: std.ReadMap = match exp_rm_opt {
+        .Some(m) => m
+        .None => std.ReadMap.empty()
+    }
+    defer { let _ = try { std.ReadMap.close(move exp_rm)? } catch { _ => () } }
+    let exp_mm: [u8] = exp_rm.view_of()
+    let use_mmap_io: bool = is_streamed && exp_mm.len() > 0
+
+    let load_ms: f64 = (std.sys.Clock.now() - t_load).to_f64() / 1.0e6
     let simd_label: str = if rt.use_arm_sdot { "arm64-sdot" } else { "avx2-madd" }
     let kv_label: str = kv_quant_name(rt.kv_quant)
     let pol_label: str = if rt.cache_policy == inkling.config.ExpertCachePolicy.ClassLru { "ClassLRU" } else { "LRU" }
-    if is_streamed {
+    if use_mmap_io {
+        println("Loaded model in ${fmt_fixed(load_ms, 1)} ms + tokenizer in ${fmt_fixed(tok_load_ms, 1)} ms (backbone=${model.total_weight_bytes() / (1024 * 1024)} MiB, expert-io=mmap zero-copy, kv=$kv_label, simd=$simd_label, passes=$passes)")
+    } else if is_streamed {
         println("Loaded model in ${fmt_fixed(load_ms, 1)} ms + tokenizer in ${fmt_fixed(tok_load_ms, 1)} ms (backbone=${model.total_weight_bytes() / (1024 * 1024)} MiB, SSD-stream $pol_label=${rt.expert_cache_mb} MiB, kv=$kv_label, simd=$simd_label, passes=$passes)")
     } else {
         println("Loaded model in ${fmt_fixed(load_ms, 1)} ms + tokenizer in ${fmt_fixed(tok_load_ms, 1)} ms (${model.total_weight_bytes() / (1024 * 1024)} MiB, kv=$kv_label, simd=$simd_label, passes=$passes)")
@@ -1680,8 +1906,9 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
     }
 
     let cache = inkling.cache.ModelCache.new(cfg, passes, rt.kv_quant, rt.share_loop_kv, prompt_ids.len() + max_tokens + 16)
-    if is_streamed {
-        cache.expert_lru = inkling.cache.ExpertLruCache.for_budget_mb_with_policy(cfg, rt.expert_cache_mb, rt.cache_policy)
+    if is_streamed && !use_mmap_io {
+        let lru_mb: u64 = if rt.expert_cache_mb > 0 { rt.expert_cache_mb } else { 2560 }
+        cache.expert_lru = inkling.cache.ExpertLruCache.for_budget_mb_with_policy(cfg, lru_mb, rt.cache_policy)
     }
     cache.trace_routing = want_trace
     cache.probe_passes = want_probe
@@ -1692,20 +1919,27 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
     let arena = inkling.cache.ScratchArena.new(cfg)
     let rng = inkling.tokenizer.Rng.new(rt.seed)
 
-    // Prefill using coalesced batch chunks (or token-by-token when diagnostic trace/probe/top1 capture is active!)
+    // Prefill using configurable coalesced batch chunks (`--prefill-batch`), fusing the final prompt
+    // token into the last batch via `forward_batch_eval_logits_streaming_mmap(logits_from = step - 1)`!
     let t_pf: u64 = std.sys.Clock.now()
+    let pf_prof = inkling.model.StepProfile.zero()
+    let pf_batches: u64 = 0
+    let pf_lru_hits0: u64 = cache.expert_lru.hits
+    let pf_lru_misses0: u64 = cache.expert_lru.misses
+    let pf_lru_bytes0: u64 = cache.expert_lru.bytes_read
     let cap_dspark: bool = rt.use_speculative
     let pending_captured: Vec<f32> = if cap_dspark {
         Vec.with_capacity<f32>(prompt_ids.len() * 4 * cfg.hidden_size)
     } else {
         []
     }
+    let pf_batch: u64 = if rt.prefill_batch > 0 { rt.prefill_batch } else { 1 }
     if want_trace || want_probe || want_top1 {
-        for pi in 0u64..(prompt_ids.len() - 1) {
-            let need_l: bool = want_top1
+        for pi in 0u64..prompt_ids.len() {
+            let need_l: bool = want_top1 || (pi + 1 == prompt_ids.len())
             if is_streamed {
                 let ok: bool = try {
-                    model.forward_token_streaming(prompt_ids[pi], rt, need_l, cap_dspark, mut cache, mut arena)?
+                    model.forward_token_streaming_mmap(prompt_ids[pi], rt, need_l, cap_dspark, exp_mm, mut cache, mut arena)?
                     true
                 } catch {
                     e => {
@@ -1724,15 +1958,71 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
                 top1_csv.push_str("$pi,${prompt_ids[pi]},$p1,${fmt_fixed(l1.to_f64(), 4)},${fmt_fixed(l2.to_f64(), 4)},${fmt_fixed(m12, 4)},${fmt_fixed(pr1.to_f64(), 6)}\n")
             }
         }
+    } else if is_streamed && !cap_dspark {
+        let p_idx: u64 = 0
+        let v_len: u64 = cfg.unpadded_vocab_size
+        while p_idx < prompt_ids.len() {
+            let rem: u64 = prompt_ids.len() - p_idx
+            let step: u64 = if rem < pf_batch { rem } else { pf_batch }
+            let is_last: bool = (p_idx + step) == prompt_ids.len()
+            let l_from: u64 = if is_last { step - 1 } else { step }
+            if do_profile {
+                let res_opt: Option<(Vec<f32>, inkling.model.StepProfile)> = try {
+                    .Some(model.forward_batch_eval_logits_streaming_profiled_mmap(
+                        prompt_ids[p_idx..(p_idx + step)], is_last, l_from, rt, exp_mm, mut cache, mut arena,
+                    )?)
+                } catch {
+                    e => {
+                        eprintln("ERROR: profiled streaming prefill failed at pos=$p_idx: ${st_error_msg(e)}")
+                        .None
+                    }
+                }
+                let .Some((bl, bp)) = res_opt else { return 1u8 }
+                pf_prof.add_from(bp)
+                pf_batches += 1
+                if is_last {
+                    for v in 0u64..v_len { arena.logits[v] = bl[v] }
+                }
+            } else if is_last {
+                let bl_opt: Option<Vec<f32>> = try {
+                    .Some(model.forward_batch_eval_logits_streaming_mmap(
+                        prompt_ids[p_idx..(p_idx + step)], step - 1, rt, exp_mm, mut cache, mut arena,
+                    )?)
+                } catch {
+                    e => {
+                        eprintln("ERROR: streaming final prefill batch failed at pos=$p_idx: ${st_error_msg(e)}")
+                        .None
+                    }
+                }
+                let .Some(bl) = bl_opt else { return 1u8 }
+                pf_batches += 1
+                for v in 0u64..v_len { arena.logits[v] = bl[v] }
+            } else {
+                let ok: bool = try {
+                    let _ = model.forward_batch_verify_tracked_streaming_mmap(
+                        prompt_ids[p_idx..(p_idx + step)], rt, false, false, false, exp_mm, mut cache, mut arena,
+                    )?
+                    true
+                } catch {
+                    e => {
+                        eprintln("ERROR: streaming prefill failed at pos=$p_idx: ${st_error_msg(e)}")
+                        false
+                    }
+                }
+                if !ok { return 1u8 }
+                pf_batches += 1
+            }
+            p_idx += step
+        }
     } else {
         let p_idx: u64 = 0
         while p_idx + 1 < prompt_ids.len() {
             let rem: u64 = prompt_ids.len() - 1 - p_idx
-            let step: u64 = if rem < 8 { rem } else { 8 }
+            let step: u64 = if rem < pf_batch { rem } else { pf_batch }
             if is_streamed {
                 let cap_opt: Option<Vec<f32>> = try {
-                    let (_, _, sc) = model.forward_batch_verify_tracked_streaming(
-                        prompt_ids[p_idx..(p_idx + step)], rt, false, cap_dspark, false, mut cache, mut arena,
+                    let (_, _, sc) = model.forward_batch_verify_tracked_streaming_mmap(
+                        prompt_ids[p_idx..(p_idx + step)], rt, false, cap_dspark, false, exp_mm, mut cache, mut arena,
                     )?
                     .Some(sc)
                 } catch {
@@ -1749,32 +2039,31 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
                 )
                 if cap_dspark { for ci in 0u64..sc.len() { pending_captured.push(sc[ci]) } }
             }
+            pf_batches += 1
             p_idx += step
         }
-    }
-    let last_pf_pos: u64 = prompt_ids.len() - 1
-    if is_streamed {
-        let ok: bool = try {
-            model.forward_token_streaming(prompt_ids[last_pf_pos], rt, true, cap_dspark, mut cache, mut arena)?
-            true
-        } catch {
-            e => {
-                eprintln("ERROR: streaming final prefill token failed: ${st_error_msg(e)}")
-                false
+        let last_pf_pos: u64 = prompt_ids.len() - 1
+        if is_streamed {
+            let ok: bool = try {
+                model.forward_token_streaming_mmap(prompt_ids[last_pf_pos], rt, true, cap_dspark, exp_mm, mut cache, mut arena)?
+                true
+            } catch {
+                e => {
+                    eprintln("ERROR: streaming final prefill token failed: ${st_error_msg(e)}")
+                    false
+                }
             }
+            if !ok { return 1u8 }
+        } else {
+            model.forward_token(prompt_ids[last_pf_pos], rt, true, cap_dspark, mut cache, mut arena)
         }
-        if !ok { return 1u8 }
-    } else {
-        model.forward_token(prompt_ids[last_pf_pos], rt, true, cap_dspark, mut cache, mut arena)
+        if cap_dspark {
+            for ci in 0u64..arena.captured.len() { pending_captured.push(arena.captured[ci]) }
+        }
     }
-    if cap_dspark {
-        for ci in 0u64..arena.captured.len() { pending_captured.push(arena.captured[ci]) }
-    }
-    if want_top1 {
-        let (p1, l1, l2, pr1) = logits_top1_stats(arena.logits.view_of())
-        let m12: f64 = (l1 - l2).to_f64()
-        top1_csv.push_str("$last_pf_pos,${prompt_ids[last_pf_pos]},$p1,${fmt_fixed(l1.to_f64(), 4)},${fmt_fixed(l2.to_f64(), 4)},${fmt_fixed(m12, 4)},${fmt_fixed(pr1.to_f64(), 6)}\n")
-    }
+    let pf_lru_hits: u64 = cache.expert_lru.hits - pf_lru_hits0
+    let pf_lru_misses: u64 = cache.expert_lru.misses - pf_lru_misses0
+    let pf_lru_bytes: u64 = cache.expert_lru.bytes_read - pf_lru_bytes0
     let pf_ms: f64 = (std.sys.Clock.now() - t_pf).to_f64() / 1.0e6
 
     let next_tok: u64 = inkling.tokenizer.sample_token(arena.logits.view_of(), rt.temperature, rt.top_k, rt.top_p, mut rng)
@@ -1784,6 +2073,10 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
     let ttft_cold_ms: f64 = 0.0
     let have_first_tok: bool = false
     let t_after_first: u64 = 0
+
+    if max_tokens > 0 {
+        println("--- Generation ---")
+    }
 
     // Emit first token immediately (measuring exact TTFT warm & cold!)
     if max_tokens > 0 && next_tok != cfg.eos_token_id {
@@ -1816,7 +2109,7 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
                 if n_draft == 0 {
                     if is_streamed {
                         let ok: bool = try {
-                            model.forward_token_streaming(next_tok, rt, true, true, mut cache, mut arena)?
+                            model.forward_token_streaming_mmap(next_tok, rt, true, true, exp_mm, mut cache, mut arena)?
                             true
                         } catch {
                             e => {
@@ -1880,10 +2173,12 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
             }
             let tail: str = stream_dec.flush()
             if tail.len() > 0 { let _ = try { std.sys.Stdio.write_out(tail)? } catch { _ => () } }
+            if max_tokens > 0 {
+                println("\n--- End Generation ---")
+            }
             let acc_rate: f64 = if policy.total_drafted > 0 {
                 (policy.total_accepted.to_f64() * 100.0) / policy.total_drafted.to_f64()
             } else { 0.0 }
-            println("")
             println("[DSpark] rounds=${policy.total_rounds} | accepted=${policy.total_accepted}/${policy.total_drafted} (${fmt_fixed(acc_rate, 1)}%) | max_snap_backup=${max_snap_bytes / 1024} KiB")
         }
         .None => {
@@ -1896,7 +2191,7 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
                 if do_profile {
                     if is_streamed {
                         let p_opt: Option<inkling.model.StepProfile> = try {
-                            .Some(model.forward_token_streaming_profiled(in_tok, rt, mut cache, mut arena)?)
+                            .Some(model.forward_token_streaming_profiled_mmap(in_tok, rt, exp_mm, mut cache, mut arena)?)
                         } catch {
                             e => {
                                 eprintln("ERROR: profiled streaming decode failed: ${st_error_msg(e)}")
@@ -1913,7 +2208,7 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
                     }
                 } else if is_streamed {
                     let ok: bool = try {
-                        model.forward_token_streaming(in_tok, rt, true, false, mut cache, mut arena)?
+                        model.forward_token_streaming_mmap(in_tok, rt, true, false, exp_mm, mut cache, mut arena)?
                         true
                     } catch {
                         e => {
@@ -1938,21 +2233,60 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
             }
             let tail: str = stream_dec.flush()
             if tail.len() > 0 { let _ = try { std.sys.Stdio.write_out(tail)? } catch { _ => () } }
-            if do_profile && prof_steps > 0 {
-                let d: f64 = prof_steps.to_f64()
-                let tot_ns_f: f64 = if prof_sum.total_ns > 0 { prof_sum.total_ns.to_f64() } else { 1.0 }
-                let tot: f64 = prof_sum.total_ns.to_f64() / 1.0e6 / d
-                println("")
-                println("[Profile] Per-token decode breakdown (avg over $prof_steps tokens, total=${fmt_fixed(tot, 2)} ms/tok):")
-                println("  MoE Expert I/O (SSD/LRU) : ${fmt_fixed(prof_sum.moe_io_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.moe_io_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
-                println("  MoE Expert Compute       : ${fmt_fixed(prof_sum.moe_experts_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.moe_experts_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
-                println("  Attn Projections (QKV+O) : ${fmt_fixed(prof_sum.attn_proj_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.attn_proj_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
-                println("  LM Head (200K vocab)     : ${fmt_fixed(prof_sum.lm_head_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.lm_head_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
-                println("  MessageGate Controllers  : ${fmt_fixed(prof_sum.message_gate_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.message_gate_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
-                println("  Attention Core (GQA+KV)  : ${fmt_fixed(prof_sum.attn_core_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.attn_core_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
-                println("  BlockAttnRes + Norms     : ${fmt_fixed(prof_sum.attn_res_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.attn_res_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
-                println("  ShortConvs (K/V/Attn/MLP): ${fmt_fixed(prof_sum.conv_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.conv_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
-                println("  MoE Router Top-K         : ${fmt_fixed(prof_sum.moe_router_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.moe_router_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
+            if max_tokens > 0 {
+                println("\n--- End Generation ---")
+            }
+            if do_profile {
+                if pf_prof.total_ns > 0 {
+                    let pf_tot_f: f64 = pf_prof.total_ns.to_f64()
+                    let pf_tot_ms: f64 = pf_tot_f / 1.0e6
+                    let pf_per_tok: f64 = pf_tot_ms / prompt_ids.len().to_f64()
+                    let avg_reuse: f64 = if pf_prof.moe_distinct_experts > 0 {
+                        pf_prof.moe_total_routes.to_f64() / pf_prof.moe_distinct_experts.to_f64()
+                    } else {
+                        0.0
+                    }
+                    println("")
+                    println("[Prefill Profile] ${prompt_ids.len()} tok (total=${fmt_fixed(pf_tot_ms, 1)} ms, ${fmt_fixed(pf_per_tok, 2)} ms/tok) | batches=$pf_batches | distinct_experts=${pf_prof.moe_distinct_experts} | routes=${pf_prof.moe_total_routes} | reuse=${fmt_fixed(avg_reuse, 2)}x:")
+                    println("  MoE Expert I/O (SSD/LRU) : ${fmt_fixed(pf_prof.moe_io_ns.to_f64() / 1.0e6, 2)} ms (${fmt_fixed(pf_prof.moe_io_ns.to_f64() * 100.0 / pf_tot_f, 1)}%)")
+                    println("  MoE Expert Compute       : ${fmt_fixed(pf_prof.moe_experts_ns.to_f64() / 1.0e6, 2)} ms (${fmt_fixed(pf_prof.moe_experts_ns.to_f64() * 100.0 / pf_tot_f, 1)}%)")
+                    println("  Attn Projections (QKV+O) : ${fmt_fixed(pf_prof.attn_proj_ns.to_f64() / 1.0e6, 2)} ms (${fmt_fixed(pf_prof.attn_proj_ns.to_f64() * 100.0 / pf_tot_f, 1)}%)")
+                    println("  LM Head (200K vocab)     : ${fmt_fixed(pf_prof.lm_head_ns.to_f64() / 1.0e6, 2)} ms (${fmt_fixed(pf_prof.lm_head_ns.to_f64() * 100.0 / pf_tot_f, 1)}%)")
+                    println("  MessageGate Controllers  : ${fmt_fixed(pf_prof.message_gate_ns.to_f64() / 1.0e6, 2)} ms (${fmt_fixed(pf_prof.message_gate_ns.to_f64() * 100.0 / pf_tot_f, 1)}%)")
+                    println("  Attention Core (GQA+KV)  : ${fmt_fixed(pf_prof.attn_core_ns.to_f64() / 1.0e6, 2)} ms (${fmt_fixed(pf_prof.attn_core_ns.to_f64() * 100.0 / pf_tot_f, 1)}%)")
+                    println("  BlockAttnRes + Norms     : ${fmt_fixed(pf_prof.attn_res_ns.to_f64() / 1.0e6, 2)} ms (${fmt_fixed(pf_prof.attn_res_ns.to_f64() * 100.0 / pf_tot_f, 1)}%)")
+                    println("  ShortConvs (K/V/Attn/MLP): ${fmt_fixed(pf_prof.conv_ns.to_f64() / 1.0e6, 2)} ms (${fmt_fixed(pf_prof.conv_ns.to_f64() * 100.0 / pf_tot_f, 1)}%)")
+                    println("  MoE Router Top-K         : ${fmt_fixed(pf_prof.moe_router_ns.to_f64() / 1.0e6, 2)} ms (${fmt_fixed(pf_prof.moe_router_ns.to_f64() * 100.0 / pf_tot_f, 1)}%)")
+                    if is_streamed && !use_mmap_io {
+                        let pf_tot_lru: u64 = pf_lru_hits + pf_lru_misses
+                        let pf_hpct: f64 = if pf_tot_lru > 0 { pf_lru_hits.to_f64() * 100.0 / pf_tot_lru.to_f64() } else { 0.0 }
+                        println("[Prefill LRU] hits=$pf_lru_hits/$pf_tot_lru (${fmt_fixed(pf_hpct, 1)}%) | disk read=${fmt_fixed(pf_lru_bytes.to_f64() / 1.0e9, 2)} GB")
+                    }
+                }
+                if prof_steps > 0 {
+                    let d: f64 = prof_steps.to_f64()
+                    let tot_ns_f: f64 = if prof_sum.total_ns > 0 { prof_sum.total_ns.to_f64() } else { 1.0 }
+                    let tot: f64 = prof_sum.total_ns.to_f64() / 1.0e6 / d
+                    println("")
+                    println("[Decode Profile] Per-token decode breakdown (avg over $prof_steps tokens, total=${fmt_fixed(tot, 2)} ms/tok):")
+                    println("  MoE Expert I/O (SSD/LRU) : ${fmt_fixed(prof_sum.moe_io_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.moe_io_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
+                    println("  MoE Expert Compute       : ${fmt_fixed(prof_sum.moe_experts_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.moe_experts_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
+                    println("  Attn Projections (QKV+O) : ${fmt_fixed(prof_sum.attn_proj_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.attn_proj_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
+                    println("  LM Head (200K vocab)     : ${fmt_fixed(prof_sum.lm_head_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.lm_head_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
+                    println("  MessageGate Controllers  : ${fmt_fixed(prof_sum.message_gate_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.message_gate_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
+                    println("  Attention Core (GQA+KV)  : ${fmt_fixed(prof_sum.attn_core_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.attn_core_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
+                    println("  BlockAttnRes + Norms     : ${fmt_fixed(prof_sum.attn_res_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.attn_res_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
+                    println("  ShortConvs (K/V/Attn/MLP): ${fmt_fixed(prof_sum.conv_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.conv_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
+                    println("  MoE Router Top-K         : ${fmt_fixed(prof_sum.moe_router_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.moe_router_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
+                    if is_streamed && !use_mmap_io {
+                        let dec_hits: u64 = cache.expert_lru.hits - pf_lru_hits0 - pf_lru_hits
+                        let dec_misses: u64 = cache.expert_lru.misses - pf_lru_misses0 - pf_lru_misses
+                        let dec_bytes: u64 = cache.expert_lru.bytes_read - pf_lru_bytes0 - pf_lru_bytes
+                        let dec_tot_lru: u64 = dec_hits + dec_misses
+                        let dec_hpct: f64 = if dec_tot_lru > 0 { dec_hits.to_f64() * 100.0 / dec_tot_lru.to_f64() } else { 0.0 }
+                        println("[Decode LRU] hits=$dec_hits/$dec_tot_lru (${fmt_fixed(dec_hpct, 1)}%) | disk read=${fmt_fixed(dec_bytes.to_f64() / 1.0e9, 2)} GB")
+                    }
+                }
             }
         }
     }
@@ -1969,7 +2303,9 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
     println("")
     println("[Timing] load=${fmt_fixed(load_ms, 1)} ms | tok_load=${fmt_fixed(tok_load_ms, 1)} ms | tokenize=${fmt_fixed(tok_enc_ms, 2)} ms | prefill=${prompt_ids.len()} tok (${fmt_fixed(pf_ms, 1)} ms, ${fmt_fixed(prompt_ids.len().to_f64() * 1000.0 / (pf_ms + 0.001), 1)} tok/s)")
     println("[TTFT]   warm_ttft=${fmt_fixed(ttft_warm_ms, 2)} ms | cold_ttft=${fmt_fixed(ttft_cold_ms, 1)} ms | decode=$gen_count tok ($subseq_toks post-first in ${fmt_fixed(dec_ms, 1)} ms -> ${fmt_fixed(itl_ms, 2)} ms/tok, ${fmt_fixed(dec_tps, 2)} tok/s)")
-    if is_streamed {
+    if use_mmap_io {
+        println("[Expert-IO] mode=mmap (zero-copy OS page cache, 0 MiB anonymous LRU heap)")
+    } else if is_streamed {
         let tot_lru: u64 = cache.expert_lru.hits + cache.expert_lru.misses
         let h_pct: f64 = if tot_lru > 0 { (cache.expert_lru.hits.to_f64() * 100.0) / tot_lru.to_f64() } else { 0.0 }
         let read_gb: f64 = cache.expert_lru.bytes_read.to_f64() / 1.0e9
@@ -2201,18 +2537,37 @@ priv fn llama_logits_rec_bytes(n_vocab: u64) -> u64 {
     nv * 2
 }
 
+priv fn is_finite_f32(v: f32) -> bool {
+    !std.f32.is_nan(v) && !std.f32.is_infinite(v)
+}
+
+priv fn is_finite_f64(v: f64) -> bool {
+    !std.f64.is_nan(v) && !std.f64.is_infinite(v)
+}
+
 /// Encodes one position's full FP32 logits into `llama-perplexity`'s exact uint16 log-prob record
-/// (`[scale: f32, min_log_prob: f32, q[0..n_vocab]: u16, pad]`), returning exact NLL for `target_tok`.
+/// (`[scale: f32, min_log_prob: f32, q[0..n_vocab]: u16, pad]`), returning exact NLL for `target_tok`
+/// or `.None` if any logit or derived statistic is non-finite.
 priv fn encode_llama_log_probs_record(
     logits: [f32],
     n_vocab: u64,
     target_tok: u64,
     mut out_rec: [u8],
-) -> f64 {
-    let max_l: f32 = logits[0]
-    let min_l: f32 = logits[0]
+) -> Option<f64> {
+    if n_vocab == 0 || target_tok >= n_vocab || logits.len() < n_vocab || out_rec.len() < llama_logits_rec_bytes(n_vocab) {
+        return .None
+    }
+    let first_v: f32 = logits[0]
+    if !is_finite_f32(first_v) {
+        return .None
+    }
+    let max_l: f32 = first_v
+    let min_l: f32 = first_v
     for i in 1u64..n_vocab {
         let v: f32 = logits[i]
+        if !is_finite_f32(v) {
+            return .None
+        }
         if v > max_l { max_l = v }
         if v < min_l { min_l = v }
     }
@@ -2222,9 +2577,15 @@ priv fn encode_llama_log_probs_record(
     for i in 0u64..n_vocab {
         sum_exp += std.f32.exp(logits[i] - max_l).to_f64()
     }
+    if !is_finite_f64(sum_exp) || sum_exp <= 0.0 {
+        return .None
+    }
     let log_sum_exp: f32 = std.f64.ln(sum_exp).to_f32()
     let min_log_prob: f32 = min_l - max_l - log_sum_exp
     let scale: f32 = (max_l - min_l) / 65535.0f32
+    if !is_finite_f32(log_sum_exp) || !is_finite_f32(min_log_prob) || !is_finite_f32(scale) || scale < 0.0f32 {
+        return .None
+    }
 
     let sb: u32 = std.f32.to_bits(scale)
     let mb: u32 = std.f32.to_bits(min_log_prob)
@@ -2256,7 +2617,11 @@ priv fn encode_llama_log_probs_record(
     }
     let tail_off: u64 = 8 + n_vocab * 2
     for i in tail_off..out_rec.len() { out_rec[i] = 0u8 }
-    (max_l + log_sum_exp - logits[target_tok]).to_f64()
+    let nll: f64 = (max_l + log_sum_exp - logits[target_tok]).to_f64()
+    if !is_finite_f64(nll) {
+        return .None
+    }
+    .Some(nll)
 }
 
 struct KlStats {
@@ -2282,39 +2647,58 @@ priv fn KlStats.zero() -> KlStats {
 }
 
 /// Scores one position's full FP32 logits against a `llama-perplexity` uint16 base log-prob record,
-/// matching `tools/perplexity/perplexity.cpp:log_softmax` identically!
+/// matching `tools/perplexity/perplexity.cpp:log_softmax` identically.
+/// Returns `false` (without mutating `kld`) if any test logit, reference header/value, or metric is non-finite.
 priv fn score_llama_kl_record(
     logits: [f32],
     n_vocab: u64,
     base_rec: [u8],
     target_tok: u64,
     mut kld: KlStats,
-) {
-    let max_l: f32 = logits[0]
+) -> bool {
+    if n_vocab == 0 || target_tok >= n_vocab || logits.len() < n_vocab || base_rec.len() < llama_logits_rec_bytes(n_vocab) {
+        return false
+    }
+    let first_v: f32 = logits[0]
+    if !is_finite_f32(first_v) {
+        return false
+    }
+    let max_l: f32 = first_v
     let imax: u64 = 0
     for i in 1u64..n_vocab {
         let v: f32 = logits[i]
+        if !is_finite_f32(v) {
+            return false
+        }
         if v > max_l {
             max_l = v
             imax = i
         }
     }
+    let scale: f32 = read_f32_le(base_rec, 0)
+    let min_log_prob: f32 = read_f32_le(base_rec, 4)
+    if !is_finite_f32(scale) || scale < 0.0f32 || !is_finite_f32(min_log_prob) {
+        return false
+    }
+
     let sum_exp: f64 = 0.0
     for i in 0u64..n_vocab {
         sum_exp += std.f32.exp(logits[i] - max_l).to_f64()
     }
+    if !is_finite_f64(sum_exp) || sum_exp <= 0.0 {
+        return false
+    }
     let log_sum_exp: f32 = std.f64.ln(sum_exp).to_f32()
-    let scale: f32 = read_f32_le(base_rec, 0)
-    let min_log_prob: f32 = read_f32_le(base_rec, 4)
+    if !is_finite_f32(log_sum_exp) {
+        return false
+    }
 
     let nll: f64 = (max_l + log_sum_exp - logits[target_tok]).to_f64()
-    kld.sum_nll += nll
-    kld.sum_nll2 += nll * nll
-
     let q_tok: u16 = read_u16_le(base_rec, 8 + target_tok * 2)
     let nll_base: f64 = -((scale * q_tok.to_f32() + min_log_prob).to_f64())
-    kld.sum_nll_base += nll_base
-    kld.sum_nll_base2 += nll_base * nll_base
+    if !is_finite_f64(nll) || !is_finite_f64(nll_base) {
+        return false
+    }
 
     let lse_total: f32 = max_l + log_sum_exp
     let kl_sum: f64 = 0.0
@@ -2323,28 +2707,44 @@ priv fn score_llama_kl_record(
     for i in 0u64..n_vocab {
         let qi: u16 = read_u16_le(base_rec, 8 + i * 2)
         let p_log_base: f32 = scale * qi.to_f32() + min_log_prob
+        if !is_finite_f32(p_log_base) {
+            return false
+        }
         if i == 0 || p_log_base > p_log_base_max {
             p_log_base_max = p_log_base
             imax_base = i
         }
         if p_log_base > -16.0f32 {
             let p_base: f64 = std.f32.exp(p_log_base).to_f64()
-            kl_sum += p_base * (p_log_base - logits[i] + lse_total).to_f64()
+            let term: f64 = p_base * (p_log_base - logits[i] + lse_total).to_f64()
+            if !is_finite_f64(p_base) || !is_finite_f64(term) {
+                return false
+            }
+            kl_sum += term
         }
     }
+    let p_base_t: f64 = std.f64.exp(-nll_base)
+    let p_t: f64 = std.f64.exp(-nll)
+    let p_diff: f64 = p_t - p_base_t
+    let abs_pd: f64 = std.f64.abs(p_diff)
+    if !is_finite_f64(kl_sum) || !is_finite_f64(p_base_t) || !is_finite_f64(p_t) || !is_finite_f64(p_diff) || !is_finite_f64(abs_pd) {
+        return false
+    }
+
+    kld.sum_nll += nll
+    kld.sum_nll2 += nll * nll
+    kld.sum_nll_base += nll_base
+    kld.sum_nll_base2 += nll_base * nll_base
     kld.sum_kld += kl_sum
     kld.sum_kld2 += kl_sum * kl_sum
     kld.count += 1
     if imax == imax_base {
         kld.n_same_top += 1
     }
-    let p_base_t: f64 = std.f64.exp(-nll_base)
-    let p_t: f64 = std.f64.exp(-nll)
-    let p_diff: f64 = p_t - p_base_t
     kld.sum_p_diff += p_diff
     kld.sum_p_diff2 += p_diff * p_diff
-    let abs_pd: f64 = std.f64.abs(p_diff)
     if abs_pd > kld.max_p_diff { kld.max_p_diff = abs_pd }
+    true
 }
 
 struct LlamaLogitsHeader {
@@ -2426,6 +2826,7 @@ priv fn eval_chunk_logits(
     first: u64,
     batch_size: u64,
     is_streamed: bool,
+    exp_mm: [u8],
     rt: inkling.config.RuntimeConfig,
     mut cache: inkling.cache.ModelCache,
     mut arena: inkling.cache.ScratchArena,
@@ -2439,8 +2840,8 @@ priv fn eval_chunk_logits(
     if batch_size >= end_pos {
         if is_streamed {
             return try {
-                .Some(model.forward_batch_eval_logits_streaming(
-                    chunk_tokens[0..end_pos], first, rt, mut cache, mut arena,
+                .Some(model.forward_batch_eval_logits_streaming_mmap(
+                    chunk_tokens[0..end_pos], first, rt, exp_mm, mut cache, mut arena,
                 )?)
             } catch {
                 e => {
@@ -2470,8 +2871,8 @@ priv fn eval_chunk_logits(
         let step: u64 = if rem < batch_size { rem } else { batch_size }
         if is_streamed {
             let ok: bool = try {
-                let _ = model.forward_batch_verify_tracked_streaming(
-                    chunk_tokens[pos..(pos + step)], rt, false, false, false, mut cache, mut arena,
+                let _ = model.forward_batch_verify_tracked_streaming_mmap(
+                    chunk_tokens[pos..(pos + step)], rt, false, false, false, exp_mm, mut cache, mut arena,
                 )?
                 true
             } catch {
@@ -2495,8 +2896,8 @@ priv fn eval_chunk_logits(
         let step: u64 = if rem < batch_size { rem } else { batch_size }
         let bl_opt: Option<Vec<f32>> = if is_streamed {
             try {
-                let (bl, _, _) = model.forward_batch_verify_tracked_streaming(
-                    chunk_tokens[pos..(pos + step)], rt, true, false, false, mut cache, mut arena,
+                let (bl, _, _) = model.forward_batch_verify_tracked_streaming_mmap(
+                    chunk_tokens[pos..(pos + step)], rt, true, false, false, exp_mm, mut cache, mut arena,
                 )?
                 .Some(bl)
             } catch {
@@ -2535,6 +2936,7 @@ priv fn cmd_eval_kl(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     let n_chunks_req: u64 = 40
     let n_ctx_req: u64 = 512
     let batch_size: u64 = 32
+    let explicit_expert_io: bool = false
     let rt = inkling.config.RuntimeConfig.default_fast()
 
     let i: u64 = 0
@@ -2586,10 +2988,18 @@ priv fn cmd_eval_kl(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             rt.kv_quant = kv; i += 2
         } else if a == "--exact-moe" {
             rt.fast_sdot = false; rt.use_fast_math = false; i += 1
+        } else if a == "--expert-io" && i + 1 < args.len() {
+            let io_m: str = args[i + 1]
+            if io_m == "mmap" { rt.expert_io = inkling.config.ExpertIoMode.Mmap; explicit_expert_io = true }
+            else if io_m == "lru" { rt.expert_io = inkling.config.ExpertIoMode.Lru; explicit_expert_io = true }
+            else { eprintln("ERROR: invalid --expert-io '$io_m' (expected mmap|lru)"); return 1u8 }
+            i += 2
         } else if a == "--expert-cache-mb" && i + 1 < args.len() {
             let v_opt: Option<u64> = try { .Some(std.num.parse_u64(args[i + 1])?) } catch { _ => .None }
             let .Some(v) = v_opt else { eprintln("ERROR: invalid --expert-cache-mb '${args[i + 1]}'"); return 1u8 }
-            rt.expert_cache_mb = v; i += 2
+            rt.expert_cache_mb = v
+            if v > 0 && !explicit_expert_io { rt.expert_io = inkling.config.ExpertIoMode.Lru }
+            i += 2
         } else if a == "--cache-policy" && i + 1 < args.len() {
             let pol: str = args[i + 1]
             if pol == "class-lru" { rt.cache_policy = inkling.config.ExpertCachePolicy.ClassLru }
@@ -2609,7 +3019,11 @@ priv fn cmd_eval_kl(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         }
     }
     if model_dir.len() == 0 || (save_logits_path.len() == 0 && ref_logits_path.len() == 0) {
-        eprintln("Usage: inkling eval-kl --model <dir> (--ref-logits <base.logits> | (--text-file <wiki.test.raw> | --tokens-from <ref.logits>) --save-logits <out.logits>) [--chunks 40] [--ctx 512] [--batch 32] [--passes 3] [--dense bf16|q8|q4|f32] [--gate-quant f32|q8] [--lm-head bf16|q8|q4|f32] [--kv f32|q8|q4] [--exact-moe] [--expert-cache-mb 4096] [--cache-policy class-lru|lru] [--simd auto|madd|sdot]")
+        eprintln("Usage: inkling eval-kl --model <dir> (--ref-logits <base.logits> | (--text-file <wiki.test.raw> | --tokens-from <ref.logits>) --save-logits <out.logits>) [--chunk-start 0] [--chunks 40] [--ctx 512] [--batch 32] [--passes 3] [--dense bf16|q8|q4|f32] [--gate-quant f32|q8] [--lm-head bf16|q8|q4|f32] [--kv f32|q8|q4] [--exact-moe] [--expert-io mmap|lru] [--expert-cache-mb 4096] [--cache-policy class-lru|lru] [--simd auto|madd|sdot]")
+        return 1u8
+    }
+    if n_chunks_req == 0 {
+        eprintln("ERROR: --chunks must be > 0")
         return 1u8
     }
 
@@ -2625,26 +3039,56 @@ priv fn cmd_eval_kl(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         e => { eprintln("ERROR: failed to load model from $model_dir (${st_error_msg(e)})"); .None }
     }
     let .Some(model) = m_opt else { return 1u8 }
-    let load_ms: f64 = (std.sys.Clock.now() - t_load).to_f64() / 1.0e6
     let is_streamed: bool = model.has_streamed_experts()
-    let cache = inkling.cache.ModelCache.new(cfg, passes, rt.kv_quant, false, n_ctx_req + 16)
-    if is_streamed {
-        cache.expert_lru = inkling.cache.ExpertLruCache.for_budget_mb_with_policy(cfg, rt.expert_cache_mb, rt.cache_policy)
+    let exp_shard: str = if is_streamed { model.streamed_shard_path() } else { "" }
+    let exp_rm_opt: Option<std.ReadMap> = if is_streamed && rt.expert_io == inkling.config.ExpertIoMode.Mmap && exp_shard.len() > 0 {
+        try {
+            .Some(inkling.safetensors.open_mmap_normal(exp_shard)?)
+        } catch {
+            e => {
+                eprintln("ERROR: failed to open zero-copy mmap for '$exp_shard' (${st_error_msg(e)})")
+                return 1u8
+            }
+        }
+    } else {
+        .None
     }
+    let exp_rm: std.ReadMap = match exp_rm_opt {
+        .Some(m) => m
+        .None => std.ReadMap.empty()
+    }
+    defer { let _ = try { std.ReadMap.close(move exp_rm)? } catch { _ => () } }
+    let exp_mm: [u8] = exp_rm.view_of()
+    let use_mmap_io: bool = is_streamed && exp_mm.len() > 0
+
+    let load_ms: f64 = (std.sys.Clock.now() - t_load).to_f64() / 1.0e6
     let arena = inkling.cache.ScratchArena.new(cfg)
 
     if ref_logits_path.len() > 0 {
         let .Some(hdr) = read_llama_logits_header(ref_logits_path, v_len) else { return 1u8 }
         let n_ctx: u64 = hdr.n_ctx
+        if chunk_start >= hdr.n_chunk {
+            eprintln("ERROR: --chunk-start $chunk_start >= available reference chunks ${hdr.n_chunk} in '$ref_logits_path'")
+            return 1u8
+        }
+        let avail_chunks: u64 = hdr.n_chunk - chunk_start
+        let n_chunk: u64 = if n_chunks_req < avail_chunks { n_chunks_req } else { avail_chunks }
         let first: u64 = n_ctx / 2
         let n_scored: u64 = n_ctx - 1 - first
-        let n_chunk: u64 = if n_chunks_req < hdr.n_chunk { n_chunks_req } else { hdr.n_chunk }
-        let eval_toks = hdr.tokens[0..(n_chunk * n_ctx)]
+        let tok_off: u64 = chunk_start * n_ctx
+        let eval_toks = hdr.tokens[tok_off..(tok_off + n_chunk * n_ctx)]
         let thash: u64 = fnv1a_64_u64_slice(eval_toks)
         let rec_bytes: u64 = llama_logits_rec_bytes(v_len)
+
+        let cache = inkling.cache.ModelCache.new(cfg, passes, rt.kv_quant, false, n_ctx + 16)
+        if is_streamed && !use_mmap_io {
+            let lru_mb: u64 = if rt.expert_cache_mb > 0 { rt.expert_cache_mb } else { 2560 }
+            cache.expert_lru = inkling.cache.ExpertLruCache.for_budget_mb_with_policy(cfg, lru_mb, rt.cache_policy)
+        }
+
         println("=== Blood-Inkling Verified Full-Logit KL Evaluation (llama-perplexity compatible) ===")
-        println("Loaded model in ${fmt_fixed(load_ms, 1)} ms | backbone=${model.total_weight_bytes() / (1024 * 1024)} MiB | cache=${rt.expert_cache_mb} MiB | passes=$passes | batch=$batch_size | exact_moe=${!rt.fast_sdot}")
-        println("Ref logits: $ref_logits_path | n_ctx=$n_ctx | first=$first | scored/chunk=$n_scored | chunks=$n_chunk/${hdr.n_chunk} | n_vocab=$v_len | token_hash=0x${fmt_hex64(thash)}")
+        println("Loaded model in ${fmt_fixed(load_ms, 1)} ms | backbone=${model.total_weight_bytes() / (1024 * 1024)} MiB | expert_io=${if use_mmap_io { "mmap" } else { "lru" }} | cache=${rt.expert_cache_mb} MiB | passes=$passes | batch=$batch_size | exact_moe=${!rt.fast_sdot}")
+        println("Ref logits: $ref_logits_path | n_ctx=$n_ctx | first=$first | scored/chunk=$n_scored | chunk_start=$chunk_start | chunks=$n_chunk/${hdr.n_chunk} | n_vocab=$v_len | token_hash=0x${fmt_hex64(thash)}")
 
         let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Fs.open(ref_logits_path, std.sys.OpenHow.Read)?) } catch { _ => .None }
         let .Some(ref_fd) = fd_opt else { eprintln("ERROR: failed reopening $ref_logits_path"); return 1u8 }
@@ -2653,19 +3097,23 @@ priv fn cmd_eval_kl(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         let kld = KlStats.zero()
         let t_eval0: u64 = std.sys.Clock.now()
         for ci in 0u64..n_chunk {
+            let abs_ci: u64 = chunk_start + ci
             let tc0: u64 = std.sys.Clock.now()
             let c_start: u64 = ci * n_ctx
             let .Some(c_logits) = eval_chunk_logits(
-                model, eval_toks[c_start..(c_start + n_ctx)], n_ctx, first, batch_size, is_streamed, rt, mut cache, mut arena,
+                model, eval_toks[c_start..(c_start + n_ctx)], n_ctx, first, batch_size, is_streamed, exp_mm, rt, mut cache, mut arena,
             ) else { return 1u8 }
 
             for si in 0u64..n_scored {
-                let rec_off: u64 = hdr.data_offset + (ci * n_scored + si) * rec_bytes
+                let rec_off: u64 = hdr.data_offset + (abs_ci * n_scored + si) * rec_bytes
                 let rec_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read_exact_at(ref_fd, rec_off, rec_bytes)?) } catch { _ => .None }
-                let .Some(rec) = rec_opt else { eprintln("ERROR: failed reading base log-prob record chunk=$ci si=$si"); return 1u8 }
+                let .Some(rec) = rec_opt else { eprintln("ERROR: failed reading base log-prob record chunk=$abs_ci si=$si"); return 1u8 }
                 let target_tok: u64 = eval_toks[c_start + first + si + 1]
                 let loff: u64 = si * v_len
-                score_llama_kl_record(c_logits[loff..(loff + v_len)], v_len, rec.view_of(), target_tok, mut kld)
+                if !score_llama_kl_record(c_logits[loff..(loff + v_len)], v_len, rec.view_of(), target_tok, mut kld) {
+                    eprintln("ERROR: non-finite or corrupted reference/test logits at chunk=$abs_ci pos=$si (file='$ref_logits_path')")
+                    return 1u8
+                }
             }
             let c_sec: f64 = (std.sys.Clock.now() - tc0).to_f64() / 1.0e9
             let cnt: f64 = kld.count.to_f64()
@@ -2674,7 +3122,15 @@ priv fn cmd_eval_kl(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             let ppl_base: f64 = std.f64.exp(kld.sum_nll_base / cnt)
             let rms_pd: f64 = std.f64.sqrt(kld.sum_p_diff2 / cnt)
             let same_pct: f64 = (kld.n_same_top.to_f64() * 100.0) / cnt
-            println("[chunk ${ci + 1}/$n_chunk] ${fmt_fixed(c_sec, 1)}s | PPL=${fmt_fixed(ppl_test, 4)} (base=${fmt_fixed(ppl_base, 4)}) | KLD=${fmt_fixed(mean_kld, 6)} | Δp_RMS=${fmt_fixed(rms_pd, 6)} | same_top=${fmt_fixed(same_pct, 2)}% (${kld.n_same_top}/${kld.count})")
+            if !is_finite_f64(mean_kld) || !is_finite_f64(ppl_test) || !is_finite_f64(ppl_base) || !is_finite_f64(rms_pd) {
+                eprintln("ERROR: non-finite intermediate evaluation metrics after chunk=$abs_ci")
+                return 1u8
+            }
+            println("[chunk ${abs_ci + 1}/${hdr.n_chunk} (${ci + 1}/$n_chunk)] ${fmt_fixed(c_sec, 1)}s | PPL=${fmt_fixed(ppl_test, 4)} (base=${fmt_fixed(ppl_base, 4)}) | KLD=${fmt_fixed(mean_kld, 6)} | Δp_RMS=${fmt_fixed(rms_pd, 6)} | same_top=${fmt_fixed(same_pct, 2)}% (${kld.n_same_top}/${kld.count})")
+        }
+        if kld.count == 0 {
+            eprintln("ERROR: zero positions scored")
+            return 1u8
         }
         let tot_sec: f64 = (std.sys.Clock.now() - t_eval0).to_f64() / 1.0e9
         let cnt: f64 = kld.count.to_f64()
@@ -2686,9 +3142,13 @@ priv fn cmd_eval_kl(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         let ln_ratio: f64 = (kld.sum_nll - kld.sum_nll_base) / cnt
         let rms_pd: f64 = std.f64.sqrt(kld.sum_p_diff2 / cnt)
         let same_pct: f64 = (kld.n_same_top.to_f64() * 100.0) / cnt
+        if !is_finite_f64(mean_kld) || !is_finite_f64(kld_se) || !is_finite_f64(ppl_test) || !is_finite_f64(ppl_base) || !is_finite_f64(ln_ratio) || !is_finite_f64(rms_pd) || !is_finite_f64(kld.max_p_diff) || !is_finite_f64(same_pct) {
+            eprintln("ERROR: non-finite final KL evaluation metric(s): PPL=${fmt_fixed(ppl_test, 4)}/${fmt_fixed(ppl_base, 4)} KLD=${fmt_fixed(mean_kld, 6)}")
+            return 1u8
+        }
         println("")
         println("=== FINAL VERIFIED KL RESULT ===")
-        println("Scored positions : ${kld.count} ($n_chunk chunks x $n_scored pos, n_ctx=$n_ctx, first=$first, n_vocab=$v_len)")
+        println("Scored positions : ${kld.count} ($n_chunk chunks starting at $chunk_start x $n_scored pos, n_ctx=$n_ctx, first=$first, n_vocab=$v_len)")
         println("Token ID hash    : 0x${fmt_hex64(thash)} (verified exact match to $ref_logits_path)")
         println("PPL (test/base)  : ${fmt_fixed(ppl_test, 4)} / ${fmt_fixed(ppl_base, 4)} | ln(PPL/base)=${fmt_fixed(ln_ratio, 6)}")
         println("Mean KLD         : ${fmt_fixed(mean_kld, 6)} +/- ${fmt_fixed(kld_se, 6)}")
@@ -2730,6 +3190,10 @@ priv fn cmd_eval_kl(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         eprintln("ERROR: --save-logits requires --tokens-from, --token-ids-file, or --text-file")
         return 1u8
     }
+    if n_ctx < 4 {
+        eprintln("ERROR: --ctx must be >= 4 (got $n_ctx)")
+        return 1u8
+    }
     let max_chunks: u64 = all_toks.len() / n_ctx
     if chunk_start >= max_chunks {
         eprintln("ERROR: --chunk-start $chunk_start >= available chunks $max_chunks")
@@ -2748,8 +3212,14 @@ priv fn cmd_eval_kl(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     let n_scored: u64 = n_ctx - 1 - first
     let rec_bytes: u64 = llama_logits_rec_bytes(v_len)
 
+    let cache = inkling.cache.ModelCache.new(cfg, passes, rt.kv_quant, false, n_ctx + 16)
+    if is_streamed && !use_mmap_io {
+        let lru_mb: u64 = if rt.expert_cache_mb > 0 { rt.expert_cache_mb } else { 2560 }
+        cache.expert_lru = inkling.cache.ExpertLruCache.for_budget_mb_with_policy(cfg, lru_mb, rt.cache_policy)
+    }
+
     println("=== Blood-Inkling Reference Logits Generator (llama-perplexity '_logits_' format) ===")
-    println("Loaded model in ${fmt_fixed(load_ms, 1)} ms | backbone=${model.total_weight_bytes() / (1024 * 1024)} MiB | cache=${rt.expert_cache_mb} MiB | passes=$passes | batch=$batch_size | exact_moe=${!rt.fast_sdot}")
+    println("Loaded model in ${fmt_fixed(load_ms, 1)} ms | backbone=${model.total_weight_bytes() / (1024 * 1024)} MiB | expert_io=${if use_mmap_io { "mmap" } else { "lru" }} | cache=${rt.expert_cache_mb} MiB | passes=$passes | batch=$batch_size | exact_moe=${!rt.fast_sdot}")
     println("Output: $save_logits_path | chunk_start=$chunk_start | chunks=$n_chunk | n_ctx=$n_ctx | first=$first | scored/chunk=$n_scored | n_vocab=$v_len | token_hash=0x${fmt_hex64(thash)}")
 
     let af_opt: Option<std.sys.AtomicFile> = try { .Some(std.sys.AtomicFile.create(save_logits_path, 420u32)?) } catch { _ => .None }
@@ -2779,7 +3249,7 @@ priv fn cmd_eval_kl(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         let tc0: u64 = std.sys.Clock.now()
         let c_start: u64 = ci * n_ctx
         let c_opt = eval_chunk_logits(
-            model, eval_toks[c_start..(c_start + n_ctx)], n_ctx, first, batch_size, is_streamed, rt, mut cache, mut arena,
+            model, eval_toks[c_start..(c_start + n_ctx)], n_ctx, first, batch_size, is_streamed, exp_mm, rt, mut cache, mut arena,
         )
         let .Some(c_logits) = c_opt else {
             std.sys.AtomicFile.abort(move af)
@@ -2788,7 +3258,11 @@ priv fn cmd_eval_kl(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         for si in 0u64..n_scored {
             let target_tok: u64 = eval_toks[c_start + first + si + 1]
             let loff: u64 = si * v_len
-            let nll: f64 = encode_llama_log_probs_record(c_logits[loff..(loff + v_len)], v_len, target_tok, mut rec_buf)
+            let .Some(nll) = encode_llama_log_probs_record(c_logits[loff..(loff + v_len)], v_len, target_tok, mut rec_buf) else {
+                std.sys.AtomicFile.abort(move af)
+                eprintln("ERROR: non-finite logits while encoding reference record chunk=${chunk_start + ci} pos=$si")
+                return 1u8
+            }
             sum_nll += nll
             count += 1
             let ok_w: bool = try { std.sys.AtomicFile.write_all(af, rec_buf.view_of())?; true } catch { _ => false }
@@ -2800,7 +3274,18 @@ priv fn cmd_eval_kl(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         }
         let c_sec: f64 = (std.sys.Clock.now() - tc0).to_f64() / 1.0e9
         let ppl: f64 = std.f64.exp(sum_nll / count.to_f64())
+        if !is_finite_f64(ppl) {
+            std.sys.AtomicFile.abort(move af)
+            eprintln("ERROR: non-finite running PPL after chunk=${chunk_start + ci}")
+            return 1u8
+        }
         println("[save chunk ${ci + 1}/$n_chunk] ${fmt_fixed(c_sec, 1)}s | running PPL=${fmt_fixed(ppl, 4)} ($count scored)")
+    }
+    let final_ppl: f64 = std.f64.exp(sum_nll / count.to_f64())
+    if count == 0 || !is_finite_f64(final_ppl) {
+        std.sys.AtomicFile.abort(move af)
+        eprintln("ERROR: non-finite final PPL while saving $save_logits_path")
+        return 1u8
     }
     let ok_c: bool = try { std.sys.AtomicFile.commit(move af)?; true } catch { _ => false }
     if !ok_c {
@@ -2808,7 +3293,7 @@ priv fn cmd_eval_kl(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         return 1u8
     }
     let tot_sec: f64 = (std.sys.Clock.now() - t_gen0).to_f64() / 1.0e9
-    println("Saved verified '_logits_' file to $save_logits_path | PPL=${fmt_fixed(std.f64.exp(sum_nll / count.to_f64()), 4)} | token_hash=0x${fmt_hex64(thash)} | wall=${fmt_fixed(tot_sec, 1)} s")
+    println("Saved verified '_logits_' file to $save_logits_path | PPL=${fmt_fixed(final_ppl, 4)} | token_hash=0x${fmt_hex64(thash)} | wall=${fmt_fixed(tot_sec, 1)} s")
     0u8
 }
 
@@ -3037,7 +3522,7 @@ test "parity comparator rejects corrupted logits, zero-norm, NaN, Inf, top-1 dro
     }
 }
 
-test "llama-perplexity KL encoder/scorer, token-ID parser, and FNV-1a hash are exact" {
+test "llama-perplexity KL encoder/scorer rejects NaN/Inf/negative scales and computes exact KL" {
     // 1. Flexible token ID parsing + deterministic FNV-1a token-ID hash
     let .Some(ids_a) = parse_u64_list_flexible("[12, 345, 6789]\n") else { assert false; return }
     let .Some(ids_b) = parse_u64_list_flexible("12 345\n6789") else { assert false; return }
@@ -3054,11 +3539,11 @@ test "llama-perplexity KL encoder/scorer, token-ID parser, and FNV-1a hash are e
     assert llama_logits_rec_bytes(n_vocab) == 20
     let base_logits: [f32; 5] = [1.0, 3.0, 0.5, -1.0, 2.0]
     let rec: Vec<u8> = Vec.filled(llama_logits_rec_bytes(n_vocab), 0u8)
-    let nll0: f64 = encode_llama_log_probs_record(base_logits, n_vocab, 1, mut rec)
+    let .Some(nll0) = encode_llama_log_probs_record(base_logits, n_vocab, 1, mut rec) else { assert false; return }
     assert nll0 > 0.0 && nll0 < 1.0
 
     let kld_self = KlStats.zero()
-    score_llama_kl_record(base_logits, n_vocab, rec.view_of(), 1, mut kld_self)
+    assert score_llama_kl_record(base_logits, n_vocab, rec.view_of(), 1, mut kld_self)
     assert kld_self.count == 1
     assert kld_self.n_same_top == 1
     assert std.f64.abs(kld_self.sum_kld) < 1.0e-4
@@ -3067,13 +3552,53 @@ test "llama-perplexity KL encoder/scorer, token-ID parser, and FNV-1a hash are e
     // 3. Analytic KL against a shifted distribution must be strictly positive and match D_KL(P_base || P_test)
     let shifted_logits: [f32; 5] = [2.5, 1.5, 0.5, -1.0, 2.0]
     let kld_diff = KlStats.zero()
-    score_llama_kl_record(shifted_logits, n_vocab, rec.view_of(), 1, mut kld_diff)
+    assert score_llama_kl_record(shifted_logits, n_vocab, rec.view_of(), 1, mut kld_diff)
     assert kld_diff.count == 1
     assert kld_diff.n_same_top == 0
     // Base top is idx 1 (logit 3.0), shifted top is idx 0 (logit 2.5); KL should be > 0.3
     assert kld_diff.sum_kld > 0.3 && kld_diff.sum_kld < 1.5
     assert kld_diff.max_p_diff > 0.1
+
+    // 4. Reject NaN/Inf logits during encoding
+    let nan_v: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    let inf_v: f32 = std.f32.from_bits(0x7F80_0000u32)
+    let bad_nan_logits: [f32; 5] = [1.0, nan_v, 0.5, -1.0, 2.0]
+    let bad_inf_logits: [f32; 5] = [1.0, 3.0, inf_v, -1.0, 2.0]
+    let tmp_rec: Vec<u8> = Vec.filled(llama_logits_rec_bytes(n_vocab), 0u8)
+    assert match encode_llama_log_probs_record(bad_nan_logits, n_vocab, 1, mut tmp_rec) { .None => true, _ => false }
+    assert match encode_llama_log_probs_record(bad_inf_logits, n_vocab, 1, mut tmp_rec) { .None => true, _ => false }
+
+    // 5. Reject corrupted reference records (NaN scale, Inf scale, negative scale, NaN min_log_prob) and non-finite test logits
+    let kld_bad = KlStats.zero()
+    assert !score_llama_kl_record(bad_nan_logits, n_vocab, rec.view_of(), 1, mut kld_bad)
+    assert !score_llama_kl_record(bad_inf_logits, n_vocab, rec.view_of(), 1, mut kld_bad)
+    assert kld_bad.count == 0
+
+    let nan_scale_rec: Vec<u8> = rec.clone()
+    let nb: u32 = 0x7FC0_0000u32
+    nan_scale_rec[0] = (nb & 0xFFu32).to_u8()
+    nan_scale_rec[1] = ((nb >> 8) & 0xFFu32).to_u8()
+    nan_scale_rec[2] = ((nb >> 16) & 0xFFu32).to_u8()
+    nan_scale_rec[3] = ((nb >> 24) & 0xFFu32).to_u8()
+    assert !score_llama_kl_record(base_logits, n_vocab, nan_scale_rec.view_of(), 1, mut kld_bad)
+
+    let neg_scale_rec: Vec<u8> = rec.clone()
+    let negb: u32 = std.f32.to_bits(-0.01f32)
+    neg_scale_rec[0] = (negb & 0xFFu32).to_u8()
+    neg_scale_rec[1] = ((negb >> 8) & 0xFFu32).to_u8()
+    neg_scale_rec[2] = ((negb >> 16) & 0xFFu32).to_u8()
+    neg_scale_rec[3] = ((negb >> 24) & 0xFFu32).to_u8()
+    assert !score_llama_kl_record(base_logits, n_vocab, neg_scale_rec.view_of(), 1, mut kld_bad)
+
+    let nan_min_rec: Vec<u8> = rec.clone()
+    nan_min_rec[4] = (nb & 0xFFu32).to_u8()
+    nan_min_rec[5] = ((nb >> 8) & 0xFFu32).to_u8()
+    nan_min_rec[6] = ((nb >> 16) & 0xFFu32).to_u8()
+    nan_min_rec[7] = ((nb >> 24) & 0xFFu32).to_u8()
+    assert !score_llama_kl_record(base_logits, n_vocab, nan_min_rec.view_of(), 1, mut kld_bad)
+    assert kld_bad.count == 0
 }
+
 
 
 

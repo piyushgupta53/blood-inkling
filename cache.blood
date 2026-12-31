@@ -913,6 +913,319 @@ priv fn ExpertLruCache.ensure_expert_impl(
     sid
 }
 
+priv struct WaveMissJob {
+    sid: u64
+    prev_alloc: u64
+    key: u64
+    clock: u64
+    freq_class: u8
+    o0: u64
+    l0: u64
+    o1: u64
+    l1: u64
+    o2: u64
+    l2: u64
+    o3: u64
+    l3: u64
+    w13_w: std.bytes.Bytes
+    w13_s: std.bytes.Bytes
+    w2_w: std.bytes.Bytes
+    w2_s: std.bytes.Bytes
+    ok: bool
+    err_msg: str
+}
+
+/// Ensures an entire wave of distinct experts is resident and pinned in `ExpertLruCache`.
+/// Performs strict byte-budgeted victim selection serially (preserving exact ClassLRU/LRU semantics
+/// and pinning every hit & miss slot), then reads all misses in PARALLEL across worker threads
+/// (1 `open` per worker, ascending file offsets, zero extra buffer allocation past `budget_bytes`).
+pub fn ExpertLruCache.ensure_wave_pinned(
+    mut lru: ExpertLruCache,
+    layer_idx: u64,
+    experts: [u64],
+    w13: inkling.quant.ExpertWeights,
+    w2: inkling.quant.ExpertWeights,
+) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { inkling.safetensors.StError } {
+    let n: u64 = experts.len()
+    let out_slots: Vec<u64> = Vec.filled(n, 0u64)
+    if n == 0 {
+        return out_slots
+    }
+    let n_threads: u64 = std.tasks.Tasks.width()
+    if n == 1 || n_threads <= 1 {
+        for j in 0u64..n {
+            out_slots[j] = lru.ensure_expert_pinned(layer_idx, experts[j], w13, w2)?
+        }
+        return out_slots
+    }
+
+    // Extract shard metadata once for the layer.
+    let p0: str = ""
+    let p1: str = ""
+    let p2: str = ""
+    let p3: str = ""
+    let w13_base: u64 = 0
+    let w13_eb: u64 = 0
+    let s13_base: u64 = 0
+    let s13_eb: u64 = 0
+    let w2_base: u64 = 0
+    let w2_eb: u64 = 0
+    let s2_base: u64 = 0
+    let s2_eb: u64 = 0
+    let is_mx: bool = false
+    match w13 {
+        .DiskStreamed {
+            is_mxfp8, shard_path_w, w_base_off, w_expert_bytes,
+            shard_path_s, s_base_off, s_expert_bytes, ..
+        } => {
+            is_mx = is_mxfp8
+            p0 = shard_path_w
+            w13_base = w_base_off
+            w13_eb = w_expert_bytes
+            p1 = shard_path_s
+            s13_base = s_base_off
+            s13_eb = s_expert_bytes
+        }
+        _ => {}
+    }
+    match w2 {
+        .DiskStreamed {
+            shard_path_w, w_base_off, w_expert_bytes,
+            shard_path_s, s_base_off, s_expert_bytes, ..
+        } => {
+            p2 = shard_path_w
+            w2_base = w_base_off
+            w2_eb = w_expert_bytes
+            p3 = shard_path_s
+            s2_base = s_base_off
+            s2_eb = s_expert_bytes
+        }
+        _ => {}
+    }
+    let same_shard: bool = p0 == p1 && p0 == p2 && p0 == p3 && p0.len() > 0
+    if !same_shard {
+        for j in 0u64..n {
+            out_slots[j] = lru.ensure_expert_pinned(layer_idx, experts[j], w13, w2)?
+        }
+        return out_slots
+    }
+
+    let needed: u64 = streamed_expert_payload_bytes(w13, w2)
+    if lru.budget_bytes > 0 && needed > lru.budget_bytes {
+        fail inkling.safetensors.StError.BadHeader {
+            msg: "expert payload ($needed bytes) exceeds configured LRU budget (${lru.budget_bytes} bytes)"
+        }
+    }
+
+    // Phase 1: Pin all existing hits FIRST so miss eviction in this wave can never evict a wave hit!
+    let is_hit: Vec<bool> = Vec.filled(n, false)
+    let miss_count: u64 = 0
+    for j in 0u64..n {
+        let e: u64 = experts[j]
+        let key: u64 = expert_cache_key(layer_idx, e)
+        if lru.key_to_slot.get_view(key) is .Some(sid) {
+            lru.clock += 1
+            let cls: u8 = lru.record_access_class(layer_idx, e)
+            lru.slots[sid].last_used = lru.clock
+            lru.slots[sid].freq_class = cls
+            lru.slots[sid].pinned = true
+            lru.hits += 1
+            out_slots[j] = sid
+            is_hit[j] = true
+        } else {
+            miss_count += 1
+        }
+    }
+    if miss_count == 0 {
+        return out_slots
+    }
+    if miss_count == 1 {
+        for j in 0u64..n {
+            if !is_hit[j] {
+                out_slots[j] = lru.ensure_expert_pinned(layer_idx, experts[j], w13, w2)?
+            }
+        }
+        return out_slots
+    }
+
+    // Phase 2: Reserve & pin victim/new slots for all misses serially (zero allocation past budget!).
+    let jobs: Vec<WaveMissJob> = Vec.with_capacity<WaveMissJob>(miss_count)
+    for j in 0u64..n {
+        if is_hit[j] { continue }
+        let e: u64 = experts[j]
+        let key: u64 = expert_cache_key(layer_idx, e)
+        let dup_found: bool = false
+        for p in 0u64..jobs.len() {
+            if jobs[p].key == key {
+                out_slots[j] = jobs[p].sid
+                dup_found = true
+                break
+            }
+        }
+        if dup_found { continue }
+        lru.clock += 1
+        let cls: u8 = lru.record_access_class(layer_idx, e)
+        lru.misses += 1
+        let chosen_sid: Option<u64> = .None
+        if lru.budget_bytes > 0 {
+            while lru.allocated_bytes + needed > lru.budget_bytes {
+                let victim_opt = lru.pick_victim(true)
+                let .Some(victim) = victim_opt else {
+                    fail inkling.safetensors.StError.BadHeader {
+                        msg: "no evictable unpinned LRU slots to fit $needed bytes within budget ${lru.budget_bytes} bytes"
+                    }
+                }
+                let _ = lru.key_to_slot.remove(lru.slots[victim].key)
+                if lru.slots[victim].alloc_bytes == needed && lru.allocated_bytes <= lru.budget_bytes {
+                    lru.slots[victim].valid = false
+                    chosen_sid = .Some(victim)
+                    break
+                }
+                lru.allocated_bytes -= lru.slots[victim].alloc_bytes
+                clear_slot_buffers(mut lru.slots[victim])
+            }
+            if chosen_sid is .None {
+                for i in 0u64..lru.slots.len() {
+                    if !lru.slots[i].valid && !lru.slots[i].pinned && lru.slots[i].alloc_bytes == 0 {
+                        chosen_sid = .Some(i)
+                        break
+                    }
+                }
+            }
+            if chosen_sid is .None {
+                let new_id: u64 = lru.slots.len()
+                lru.slots.push(ExpertLruSlot {
+                    valid: false, pinned: false, key: 0, last_used: 0, freq_class: 0,
+                    is_mxfp8: false, alloc_bytes: 0,
+                    w13_w: std.bytes.Bytes.new(), w13_s: std.bytes.Bytes.new(),
+                    w2_w: std.bytes.Bytes.new(), w2_s: std.bytes.Bytes.new(),
+                })
+                chosen_sid = .Some(new_id)
+            }
+        } else {
+            if lru.slots.len() < lru.max_slots {
+                let new_id: u64 = lru.slots.len()
+                lru.slots.push(ExpertLruSlot {
+                    valid: false, pinned: false, key: 0, last_used: 0, freq_class: 0,
+                    is_mxfp8: false, alloc_bytes: 0,
+                    w13_w: std.bytes.Bytes.new(), w13_s: std.bytes.Bytes.new(),
+                    w2_w: std.bytes.Bytes.new(), w2_s: std.bytes.Bytes.new(),
+                })
+                chosen_sid = .Some(new_id)
+            } else {
+                let victim_opt = lru.pick_victim(false)
+                let .Some(victim) = victim_opt else {
+                    fail inkling.safetensors.StError.BadHeader {
+                        msg: "all ${lru.slots.len()} LRU slots are pinned"
+                    }
+                }
+                if lru.slots[victim].valid { let _ = lru.key_to_slot.remove(lru.slots[victim].key) }
+                if lru.slots[victim].alloc_bytes != needed {
+                    lru.allocated_bytes -= lru.slots[victim].alloc_bytes
+                    clear_slot_buffers(mut lru.slots[victim])
+                } else {
+                    lru.slots[victim].valid = false
+                }
+                chosen_sid = .Some(victim)
+            }
+        }
+        let sid: u64 = match chosen_sid { .Some(s) => s, .None => 0 }
+        let prev_alloc: u64 = lru.slots[sid].alloc_bytes
+        if prev_alloc != needed {
+            lru.allocated_bytes = lru.allocated_bytes - prev_alloc + needed
+            lru.slots[sid].alloc_bytes = needed
+        }
+        if lru.allocated_bytes > lru.peak_allocated_bytes {
+            lru.peak_allocated_bytes = lru.allocated_bytes
+        }
+        lru.slots[sid].valid = false
+        lru.slots[sid].pinned = true
+        out_slots[j] = sid
+
+        // Move slot's pre-allocated Bytes buffers into the parallel read job (zero extra allocation!).
+        let bw13 = std.bytes.Bytes.new()
+        let bs13 = std.bytes.Bytes.new()
+        let bw2 = std.bytes.Bytes.new()
+        let bs2 = std.bytes.Bytes.new()
+        std.mem.swap(mut bw13, mut lru.slots[sid].w13_w)
+        std.mem.swap(mut bs13, mut lru.slots[sid].w13_s)
+        std.mem.swap(mut bw2, mut lru.slots[sid].w2_w)
+        std.mem.swap(mut bs2, mut lru.slots[sid].w2_s)
+
+        jobs.push(WaveMissJob {
+            sid, prev_alloc, key, clock: lru.clock, freq_class: cls,
+            o0: w13_base + e * w13_eb, l0: w13_eb,
+            o1: s13_base + e * s13_eb, l1: s13_eb,
+            o2: w2_base + e * w2_eb, l2: w2_eb,
+            o3: s2_base + e * s2_eb, l3: s2_eb,
+            w13_w: bw13, w13_s: bs13, w2_w: bw2, w2_s: bs2,
+            ok: false, err_msg: "",
+        })
+    }
+
+    // Phase 3: Parallel multi-threaded positional pread (1 open per worker, ascending file offsets!).
+    let workers: u64 = if n_threads < 4 { 4 } else { n_threads }
+    let chunk: u64 = (jobs.len() + workers - 1) / workers
+    let shard_p: str = p0.clone()
+    std.tasks.par_for_chunks_mut(mut jobs, chunk) { _, mut sub =>
+        let fd_opt: Option<std.os.Fd> = try {
+            .Some(std.sys.Fs.open(shard_p, std.sys.OpenHow.Read)?)
+        } catch {
+            _ => .None
+        }
+        let .Some(fd) = fd_opt else {
+            for k in 0u64..sub.len() {
+                sub[k].ok = false
+                sub[k].err_msg = "open failed for $shard_p"
+            }
+            return
+        }
+        defer { std.sys.close_quiet(move fd) }
+        for k in 0u64..sub.len() {
+            let r_ok: bool = try {
+                inkling.safetensors.read_fd_range_into(fd, shard_p, sub[k].o0, sub[k].l0, mut sub[k].w13_w)?
+                inkling.safetensors.read_fd_range_into(fd, shard_p, sub[k].o1, sub[k].l1, mut sub[k].w13_s)?
+                inkling.safetensors.read_fd_range_into(fd, shard_p, sub[k].o2, sub[k].l2, mut sub[k].w2_w)?
+                inkling.safetensors.read_fd_range_into(fd, shard_p, sub[k].o3, sub[k].l3, mut sub[k].w2_s)?
+                true
+            } catch {
+                _ => false
+            }
+            sub[k].ok = r_ok
+            if !r_ok {
+                sub[k].err_msg = "parallel pread failed for $shard_p"
+            }
+        }
+    }
+
+    // Phase 4: Move filled buffers back into `lru.slots` and check for any I/O error.
+    let first_err: str = ""
+    for k in 0u64..jobs.len() {
+        let sid: u64 = jobs[k].sid
+        if jobs[k].ok {
+            std.mem.swap(mut lru.slots[sid].w13_w, mut jobs[k].w13_w)
+            std.mem.swap(mut lru.slots[sid].w13_s, mut jobs[k].w13_s)
+            std.mem.swap(mut lru.slots[sid].w2_w, mut jobs[k].w2_w)
+            std.mem.swap(mut lru.slots[sid].w2_s, mut jobs[k].w2_s)
+            lru.slots[sid].valid = true
+            lru.slots[sid].key = jobs[k].key
+            lru.slots[sid].last_used = jobs[k].clock
+            lru.slots[sid].freq_class = jobs[k].freq_class
+            lru.slots[sid].is_mxfp8 = is_mx
+            lru.key_to_slot.insert(jobs[k].key, sid)
+            lru.bytes_read += jobs[k].l0 + jobs[k].l1 + jobs[k].l2 + jobs[k].l3
+        } else {
+            if first_err.len() == 0 { first_err = jobs[k].err_msg.clone() }
+            lru.allocated_bytes -= lru.slots[sid].alloc_bytes
+            clear_slot_buffers(mut lru.slots[sid])
+        }
+    }
+    if first_err.len() > 0 {
+        fail inkling.safetensors.StError.Io { msg: first_err }
+    }
+    out_slots
+}
+
 /// One MoE layer visit's top-k routing decision recorded when `--trace-routing` is enabled.
 pub struct RoutingTraceRow {
     pub step: u64
@@ -1564,5 +1877,69 @@ test "ExpertLruCache strictly enforces byte budget across mixed NVFP4 and MXFP8 
         assert clru.peak_allocated_bytes <= 200
     }
 }
+
+test "ExpertLruCache.ensure_wave_pinned loads multi-expert waves accurately within strict byte budget" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let f_nv: str = "/wave_nvfp4.bin"
+        // 8 experts, each: w13=50B, s13=10B, w2=30B, s2=10B -> 100 B/expert.
+        let payload: Vec<u8> = Vec.filled(1000, 0u8)
+        for e in 0u64..8u64 {
+            for j in 0u64..50u64 { payload[e * 50 + j] = (0x10 + e).to_u8() }
+            for j in 0u64..10u64 { payload[400 + e * 10 + j] = (0x30 + e).to_u8() }
+            for j in 0u64..30u64 { payload[500 + e * 30 + j] = (0x50 + e).to_u8() }
+            for j in 0u64..10u64 { payload[800 + e * 10 + j] = (0x70 + e).to_u8() }
+        }
+        std.sys.Fs.write(f_nv, payload)?
+
+        let nv_w13 = inkling.quant.ExpertWeights.DiskStreamed {
+            num_experts: 8, rows: 10, cols: 10, interleaved: true, is_mxfp8: false,
+            shard_path_w: f_nv.clone(), w_base_off: 0, w_expert_bytes: 50,
+            shard_path_s: f_nv.clone(), s_base_off: 400, s_expert_bytes: 10,
+            global_scale: Vec.filled(8, 1.0f32),
+        }
+        let nv_w2 = inkling.quant.ExpertWeights.DiskStreamed {
+            num_experts: 8, rows: 6, cols: 10, interleaved: false, is_mxfp8: false,
+            shard_path_w: f_nv.clone(), w_base_off: 500, w_expert_bytes: 30,
+            shard_path_s: f_nv.clone(), s_base_off: 800, s_expert_bytes: 10,
+            global_scale: Vec.filled(8, 1.0f32),
+        }
+
+        // Budget = 400 B -> holds 4 experts.
+        let lru = ExpertLruCache.with_budget_bytes(400, 4)
+        let wave1: Vec<u64> = [0u64, 2u64, 4u64, 2u64]
+        let s1: Vec<u64> = lru.ensure_wave_pinned(0, wave1.view_of(), nv_w13, nv_w2)?
+        assert s1.len() == 4
+        assert s1[1] == s1[3] // dedup duplicate expert 2 in same wave
+        assert lru.misses == 3 && lru.hits == 0
+        assert lru.allocated_bytes == 300
+        assert lru.slots[s1[0]].w13_w.view_of()[0] == 0x10u8
+        assert lru.slots[s1[1]].w13_s.view_of()[0] == 0x32u8
+        assert lru.slots[s1[2]].w2_w.view_of()[0] == 0x54u8
+        assert lru.slots[s1[2]].w2_s.view_of()[0] == 0x74u8
+        lru.unpin_all()
+
+        // Second wave: 2 hits (0, 4) + 2 misses (5, 6) -> fills to exact 400 B budget, evicts 2 on next wave!
+        let wave2: Vec<u64> = [0u64, 4u64, 5u64, 6u64]
+        let s2: Vec<u64> = lru.ensure_wave_pinned(0, wave2.view_of(), nv_w13, nv_w2)?
+        assert lru.hits == 2 && lru.misses == 5
+        assert lru.allocated_bytes == 400 && lru.peak_allocated_bytes <= 400
+        assert lru.slots[s2[0]].w13_w.view_of()[0] == 0x10u8
+        assert lru.slots[s2[1]].w13_w.view_of()[0] == 0x14u8
+        assert lru.slots[s2[2]].w13_w.view_of()[0] == 0x15u8
+        assert lru.slots[s2[3]].w13_w.view_of()[0] == 0x16u8
+        lru.unpin_all()
+
+        // Third wave: 4 fresh misses (1, 3, 7, 2) evicting all 4 previous slots within 400 B budget.
+        let wave3: Vec<u64> = [1u64, 3u64, 7u64, 2u64]
+        let s3: Vec<u64> = lru.ensure_wave_pinned(0, wave3.view_of(), nv_w13, nv_w2)?
+        assert lru.allocated_bytes == 400 && lru.peak_allocated_bytes <= 400
+        assert lru.slots[s3[0]].w13_w.view_of()[0] == 0x11u8
+        assert lru.slots[s3[1]].w13_w.view_of()[0] == 0x13u8
+        assert lru.slots[s3[2]].w13_w.view_of()[0] == 0x17u8
+        assert lru.slots[s3[3]].w13_w.view_of()[0] == 0x12u8
+        lru.unpin_all()
+    }
+}
+
 
 
