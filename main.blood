@@ -1568,6 +1568,7 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
     let trace_routing_path: str = ""
     let probe_passes_path: str = ""
     let dump_top1_path: str = ""
+    let dump_logits_path: str = ""
     let do_profile: bool = false
     let explicit_expert_io: bool = false
     let rt = inkling.config.RuntimeConfig.default_fast()
@@ -1699,6 +1700,9 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
             i += 2
         } else if a == "--dump-top1" && i + 1 < args.len() {
             dump_top1_path = args[i + 1].clone()
+            i += 2
+        } else if a == "--dump-logits" && i + 1 < args.len() {
+            dump_logits_path = args[i + 1].clone()
             i += 2
         } else if a == "--preset" && i + 1 < args.len() {
             let p_name: str = args[i + 1]
@@ -1909,7 +1913,8 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
     let want_trace: bool = trace_routing_path.len() > 0
     let want_probe: bool = probe_passes_path.len() > 0
     let want_top1: bool = dump_top1_path.len() > 0
-    if want_top1 || token_ids_file.len() > 0 {
+    let want_logits: bool = dump_logits_path.len() > 0
+    if want_top1 || want_logits || token_ids_file.len() > 0 {
         let thash: u64 = fnv1a_64_u64_slice(prompt_ids.view_of())
         println("[Input]  tokens=${prompt_ids.len()} | FNV-1a token_hash=0x${fmt_hex64(thash)}")
     }
@@ -1925,6 +1930,8 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
     if want_top1 {
         top1_csv.push_str("step,input_tok,pred_top1,top1_logit,top2_logit,margin,top1_prob\n")
     }
+    let logits_raw = std.bytes.Bytes.new()
+    let logits_rows: u64 = 0
     let arena = inkling.cache.ScratchArena.new(cfg)
     let rng = inkling.tokenizer.Rng.new(rt.seed)
 
@@ -1992,6 +1999,18 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
                 if is_last {
                     for v in 0u64..v_len { arena.logits[v] = bl[v] }
                 }
+            } else if step == 1 {
+                let ok: bool = try {
+                    model.forward_token_streaming_mmap(prompt_ids[p_idx], rt, is_last, false, exp_mm, mut cache, mut arena)?
+                    true
+                } catch {
+                    e => {
+                        eprintln("ERROR: streaming 1-token prefill failed at pos=$p_idx: ${st_error_msg(e)}")
+                        false
+                    }
+                }
+                if !ok { return 1u8 }
+                pf_batches += 1
             } else if is_last {
                 let bl_opt: Option<Vec<f32>> = try {
                     .Some(model.forward_batch_eval_logits_streaming_mmap(
@@ -2074,6 +2093,12 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
     let pf_lru_misses: u64 = cache.expert_lru.misses - pf_lru_misses0
     let pf_lru_bytes: u64 = cache.expert_lru.bytes_read - pf_lru_bytes0
     let pf_ms: f64 = (std.sys.Clock.now() - t_pf).to_f64() / 1.0e6
+    if want_logits {
+        for li in 0u64..cfg.unpadded_vocab_size {
+            push_u32_le(mut logits_raw, std.f32.to_bits(arena.logits[li]))
+        }
+        logits_rows += 1
+    }
 
     let next_tok: u64 = inkling.tokenizer.sample_token(arena.logits.view_of(), rt.temperature, rt.top_k, rt.top_p, mut rng)
     let stream_dec = inkling.tokenizer.StreamDecoder.new()
@@ -2234,6 +2259,12 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
                     let m12: f64 = (l1 - l2).to_f64()
                     top1_csv.push_str("$dec_pos,$in_tok,$p1,${fmt_fixed(l1.to_f64(), 4)},${fmt_fixed(l2.to_f64(), 4)},${fmt_fixed(m12, 4)},${fmt_fixed(pr1.to_f64(), 6)}\n")
                 }
+                if want_logits {
+                    for li in 0u64..cfg.unpadded_vocab_size {
+                        push_u32_le(mut logits_raw, std.f32.to_bits(arena.logits[li]))
+                    }
+                    logits_rows += 1
+                }
                 next_tok = inkling.tokenizer.sample_token(arena.logits.view_of(), rt.temperature, rt.top_k, rt.top_p, mut rng)
                 if next_tok == cfg.eos_token_id { break }
                 let piece: str = stream_dec.push_token(tok, next_tok)
@@ -2280,7 +2311,7 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
                     println("[Decode Profile] Per-token decode breakdown (avg over $prof_steps tokens, total=${fmt_fixed(tot, 2)} ms/tok):")
                     if prof_sum.moe_overlapped_waves > 0 {
                         println("  MoE Experts (Elapsed)    : ${fmt_fixed(prof_sum.moe_wall_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.moe_wall_ns.to_f64() * 100.0 / tot_ns_f, 1)}%) [overlapped_waves=${prof_sum.moe_overlapped_waves}]")
-                        println("    MoE Exposed I/O Stall  : ${fmt_fixed(prof_sum.moe_exposed_io_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.moe_exposed_io_ns.to_f64() * 100.0 / tot_ns_f, 1)}% of step; wall - max_worker_comp)")
+                        println("    MoE Exposed I/O+Sync   : ${fmt_fixed(prof_sum.moe_exposed_io_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.moe_exposed_io_ns.to_f64() * 100.0 / tot_ns_f, 1)}% of step; upper bound = wall - max_worker_comp, incl. sync/reduce)")
                         println("    MoE Max Worker I/O     : ${fmt_fixed(prof_sum.moe_max_worker_io_ns.to_f64() / 1.0e6 / d, 2)} ms (sum across threads=${fmt_fixed(prof_sum.moe_sum_worker_io_ns.to_f64() / 1.0e6 / d, 2)} ms)")
                         println("    MoE Max Worker Compute : ${fmt_fixed(prof_sum.moe_max_worker_comp_ns.to_f64() / 1.0e6 / d, 2)} ms (sum across threads=${fmt_fixed(prof_sum.moe_sum_worker_comp_ns.to_f64() / 1.0e6 / d, 2)} ms)")
                     } else {
@@ -2365,11 +2396,19 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
         }
         println("[Top1]   wrote top-1 logit stats to $dump_top1_path")
     }
+    if want_logits {
+        let ok_w: bool = try { std.sys.Fs.write(dump_logits_path, std.bytes.Bytes.into_vec(move logits_raw))?; true } catch { _ => false }
+        if !ok_w {
+            eprintln("ERROR: failed writing raw f32 logits to $dump_logits_path")
+            return 1u8
+        }
+        println("[Logits] wrote $logits_rows rows x ${cfg.unpadded_vocab_size} unrounded f32 logits to $dump_logits_path")
+    }
     0u8
 }
 
 // ============================================================================
-// Subcommand 4: `tokenize <tokenizer.json> [--chat <effort> | --decode <csv> | --stream-decode <csv> | --decode-token <id>] <arg>`
+// Subcommand 4: `tokenize <tokenizer.json> [--file <path> | --chat <effort> | --decode <csv> | --stream-decode <csv> | --decode-token <id>] <arg>`
 // ============================================================================
 
 priv fn parse_csv_u64(s: str) -> Option<Vec<u64>> {
@@ -2393,7 +2432,7 @@ priv fn parse_csv_u64(s: str) -> Option<Vec<u64>> {
 
 priv fn cmd_tokenize(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     if args.len() < 2 {
-        eprintln("Usage: inkling tokenize <tokenizer.json> [--chat <effort> <text> | --decode <id,id,...> | --stream-decode <id,id,...> | --decode-token <id> | <text>]")
+        eprintln("Usage: inkling tokenize <tokenizer.json> [--file <path> | --chat <effort> <text> | --decode <id,id,...> | --stream-decode <id,id,...> | --decode-token <id> | <text>]")
         return 1u8
     }
     let tok_path: str = args[0]
@@ -2442,7 +2481,16 @@ priv fn cmd_tokenize(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         println(tok.decode_token(tid))
         return 0u8
     }
-    let text: str = if args.len() >= 4 && args[1] == "--chat" {
+    let text: str = if args.len() >= 3 && args[1] == "--file" {
+        try {
+            std.sys.Fs.read_text(args[2])?
+        } catch {
+            _ => {
+                eprintln("ERROR: could not read text file '${args[2]}'")
+                return 1u8
+            }
+        }
+    } else if args.len() >= 4 && args[1] == "--chat" {
         try {
             inkling.tokenizer.format_inkling2_prompt(args[3], args[2])?
         } catch {

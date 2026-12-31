@@ -21,6 +21,10 @@ on:
         options:
           - "macos-26"
           - "macos-15"
+      same_host_ab_sha:
+        description: "Optional base commit SHA to run 3 interleaved same-host mini4q4/stream A/B rounds against HEAD"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -177,6 +181,45 @@ jobs:
               /usr/bin/time -l ./target/inkling bench stream 2>&1
             } | tee -a "$REPORT"
           fi
+
+      - name: Repeated Same-Host Interleaved A/B (base SHA vs HEAD on identical Apple Silicon runner)
+        if: github.event_name == 'workflow_dispatch' && inputs.same_host_ab_sha != ''
+        env:
+          BASE_SHA: ${{ inputs.same_host_ab_sha }}
+        run: |
+          echo "=== Building base commit ${BASE_SHA} in detached worktree on SAME host ==="
+          git fetch --depth 50 origin main || git fetch origin
+          git worktree add --detach /tmp/wt_base "$BASE_SHA"
+          (cd /tmp/wt_base && chmod +x build_macos.sh && ./build_macos.sh native)
+          cp /tmp/wt_base/target/inkling /tmp/inkling_base
+          git worktree remove --force /tmp/wt_base
+          REPORT="reports/github_macos_arm64_report.txt"
+          {
+            echo ""
+            echo "=== SAME-HOST INTERLEAVED A/B: BASE=${BASE_SHA} vs HEAD=$(git rev-parse --short HEAD) (3 rounds) ==="
+            for round in 1 2 3; do
+              if [[ $((round % 2)) -eq 1 ]]; then
+                ORDER="base head"
+              else
+                ORDER="head base"
+              fi
+              for who in $ORDER; do
+                if [[ "$who" == "base" ]]; then
+                  BIN="/tmp/inkling_base"
+                  TAG="BASE(${BASE_SHA})"
+                else
+                  BIN="./target/inkling"
+                  TAG="HEAD($(git rev-parse --short HEAD))"
+                fi
+                echo ""
+                echo "--- Round ${round} | ${TAG} | mini4q4 ---"
+                "$BIN" bench mini4q4 | grep -E "STREAM Read|Decode 1-tok|Profile 4-tok|MoE Experts:|Attn Projs:|LM Head:|MessageGate:|Attn Core:|ShortConvs:"
+                echo "--- Round ${round} | ${TAG} | stream ---"
+                "$BIN" bench stream | grep -E "SSD-Stream 1-tok"
+              done
+            done
+          } | tee -a "$REPORT"
+          rm -f /tmp/inkling_base
 
       - name: Publish Markdown summary to GitHub Step Summary
         if: always()

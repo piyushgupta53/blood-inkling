@@ -59,7 +59,7 @@ Usage: ./scripts/cloud_mac_profile.sh [options]
   --compare-llama           Build pinned mainline llama.cpp & run matched llama-completion CPU + supplementary llama-bench
   --llama-gguf PATH         Path to pre-downloaded Inkling-2-Mini-NVFP4.gguf (optional with --compare-llama)
   --llama-rev SHA           Pinned llama.cpp git commit SHA (default: 328e4c9272cb1a4b40138141914390856acd61bf)
-  --prompt-file PATH        Shared raw prompt text file for matched end-to-end runs (default: built-in ~128-tok passage)
+  --prompt-file PATH        Shared raw prompt text file for matched end-to-end runs (default: built-in ~264-tok passage)
   --skip-download           Run parity + ARM64 codegen + quick smoke benchmarks only (no HF download)
   --model-repo REPO         Hugging Face repo ID (default: thinkingmachines/Inkling-2-Mini)
   --model-dir DIR           Use an already-downloaded checkpoint directory
@@ -334,16 +334,15 @@ if [[ -n "$MODEL_DIR" && -f "${MODEL_DIR}/config.json" ]]; then
     if [[ -n "$PROMPT_FILE_ARG" ]]; then
         cp "$PROMPT_FILE_ARG" "$PROMPT_FILE"
     else
-        cat > "$PROMPT_FILE" <<'PROMPT_EOF'
- = Robert Boulter =
+        printf '%s' \
+' = Robert Boulter =
 
- Robert Boulter is an English film , television and theatre actor . He had a guest @-@ starring role on the television series The Bill in 2000 . This was followed by a starring role in the play Herons written by Simon Stephens , which was performed in 2001 at the Royal Court Theatre . He had a guest role in the television series Judge John Deed in 2002 . In 2004 Boulter landed a role as " Craig " in the episode " Teddy 's Story " of the television series The Long Firm ; he starred alongside actors Mark Strong and Derek Jacobi . He was cast in the 2005 theatre productions of the Philip Ridley play Mercury Fur , which was performed at the Drum Theatre in Plymouth and the Menier Chocolate Factory in London . He was directed by John Tiffany and starred alongside Ben Whishaw , Shane Zaza , Harry Kent , Fraser Ayres , Sophie Stanton and Dominic Hall .
+ Robert Boulter is an English film , television and theatre actor . He had a guest @-@ starring role on the television series The Bill in 2000 . This was followed by a starring role in the play Herons written by Simon Stephens , which was performed in 2001 at the Royal Court Theatre . He had a guest role in the television series Judge John Deed in 2002 . In 2004 Boulter landed a role as " Craig " in the episode " Teddy '\''s Story " of the television series The Long Firm ; he starred alongside actors Mark Strong and Derek Jacobi . He was cast in the 2005 theatre productions of the Philip Ridley play Mercury Fur , which was performed at the Drum Theatre in Plymouth and the Menier Chocolate Factory in London . He was directed by John Tiffany and starred alongside Ben Whishaw , Shane Zaza , Harry Kent , Fraser Ayres , Sophie Stanton and Dominic Hall .
 
- In 2006 , Boulter starred alongside Whishaw in the play Citizenship written by Mark Ravenhill . He appeared on a 2006 episode of the television
-PROMPT_EOF
+ In 2006 , Boulter starred alongside Whishaw in the play Citizenship written by Mark Ravenhill . He appeared on a 2006 episode of the television' > "$PROMPT_FILE"
     fi
 
-    BLOOD_IDS="$(./target/inkling tokenize "${MODEL_DIR}/tokenizer.json" "$(cat "$PROMPT_FILE")" | tr -d ' \r\n')"
+    BLOOD_IDS="$(./target/inkling tokenize "${MODEL_DIR}/tokenizer.json" --file "$PROMPT_FILE" | tr -d ' \r\n')"
     if [[ -z "$BLOOD_IDS" ]]; then
         echo "ERROR: failed to tokenize shared prompt with ${MODEL_DIR}/tokenizer.json" >&2
         exit 1
