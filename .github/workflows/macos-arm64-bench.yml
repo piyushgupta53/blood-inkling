@@ -108,10 +108,20 @@ jobs:
           rm -rf /tmp/bad_parity && cp -r tests/fixtures/tiny_parity /tmp/bad_parity
           python3 -c "p='/tmp/bad_parity/ref_logits_p3.bin'; n=len(open(p,'rb').read()); open(p,'wb').write(b'\x00'*n)"
           ./target/inkling parity /tmp/bad_parity; RC6=$?
+          rm -rf /tmp/bad_parity && cp -r tests/fixtures/tiny_parity /tmp/bad_parity
+          python3 -c "p='/tmp/bad_parity/ref_logits_p3.bin'; open(p,'ab').write(b'\x00')"
+          ./target/inkling parity /tmp/bad_parity; RC7=$?
           rm -rf /tmp/bad_parity
           set -e
-          echo "Negative exit codes (all must be non-zero): RC1=$RC1 RC2=$RC2 RC3=$RC3 RC4=$RC4 RC5=$RC5 RC6=$RC6"
-          test "$RC1" -ne 0 && test "$RC2" -ne 0 && test "$RC3" -ne 0 && test "$RC4" -ne 0 && test "$RC5" -ne 0 && test "$RC6" -ne 0
+          echo "Negative exit codes (all 7 must be non-zero): RC1=$RC1 RC2=$RC2 RC3=$RC3 RC4=$RC4 RC5=$RC5 RC6=$RC6 RC7=$RC7"
+          for pair in "RC1:$RC1" "RC2:$RC2" "RC3:$RC3" "RC4:$RC4" "RC5:$RC5" "RC6:$RC6" "RC7:$RC7"; do
+            name="${pair%%:*}"
+            rc="${pair##*:}"
+            if [[ "$rc" -eq 0 ]]; then
+              echo "ERROR: negative check ${name} unexpectedly returned exit code 0!" >&2
+              exit 1
+            fi
+          done
 
       - name: Audit emitted ARM64 NEON SIMD instructions (sdot / udot / usdot / tbl / fmla)
         id: simd
@@ -242,9 +252,20 @@ jobs:
           rm -rf /tmp/bad_parity && cp -r tests/fixtures/tiny_parity /tmp/bad_parity
           python3 -c "p='/tmp/bad_parity/ref_logits_p3.bin'; n=len(open(p,'rb').read()); open(p,'wb').write(b'\x00'*n)"
           ./target/inkling parity /tmp/bad_parity; RC6=$?
+          rm -rf /tmp/bad_parity && cp -r tests/fixtures/tiny_parity /tmp/bad_parity
+          python3 -c "p='/tmp/bad_parity/ref_logits_p3.bin'; open(p,'ab').write(b'\x00')"
+          ./target/inkling parity /tmp/bad_parity; RC7=$?
           rm -rf /tmp/bad_parity
           set -e
-          test "$RC1" -ne 0 && test "$RC2" -ne 0 && test "$RC3" -ne 0 && test "$RC4" -ne 0 && test "$RC5" -ne 0 && test "$RC6" -ne 0
+          echo "Negative exit codes (all 7 must be non-zero): RC1=$RC1 RC2=$RC2 RC3=$RC3 RC4=$RC4 RC5=$RC5 RC6=$RC6 RC7=$RC7"
+          for pair in "RC1:$RC1" "RC2:$RC2" "RC3:$RC3" "RC4:$RC4" "RC5:$RC5" "RC6:$RC6" "RC7:$RC7"; do
+            name="${pair%%:*}"
+            rc="${pair##*:}"
+            if [[ "$rc" -eq 0 ]]; then
+              echo "ERROR: negative check ${name} unexpectedly returned exit code 0!" >&2
+              exit 1
+            fi
+          done
           ./target/inkling bench tiny
 
   linux-arm64:
@@ -304,8 +325,19 @@ jobs:
           rm -rf /tmp/bad_parity && cp -r tests/fixtures/tiny_parity /tmp/bad_parity
           python3 -c "p='/tmp/bad_parity/ref_logits_p3.bin'; n=len(open(p,'rb').read()); open(p,'wb').write(b'\x00'*n)"
           ./target/inkling parity /tmp/bad_parity; RC6=$?
+          rm -rf /tmp/bad_parity && cp -r tests/fixtures/tiny_parity /tmp/bad_parity
+          python3 -c "p='/tmp/bad_parity/ref_logits_p3.bin'; open(p,'ab').write(b'\x00')"
+          ./target/inkling parity /tmp/bad_parity; RC7=$?
           rm -rf /tmp/bad_parity
           set -e
-          test "$RC1" -ne 0 && test "$RC2" -ne 0 && test "$RC3" -ne 0 && test "$RC4" -ne 0 && test "$RC5" -ne 0 && test "$RC6" -ne 0
+          echo "Negative exit codes (all 7 must be non-zero): RC1=$RC1 RC2=$RC2 RC3=$RC3 RC4=$RC4 RC5=$RC5 RC6=$RC6 RC7=$RC7"
+          for pair in "RC1:$RC1" "RC2:$RC2" "RC3:$RC3" "RC4:$RC4" "RC5:$RC5" "RC6:$RC6" "RC7:$RC7"; do
+            name="${pair%%:*}"
+            rc="${pair##*:}"
+            if [[ "$rc" -eq 0 ]]; then
+              echo "ERROR: negative check ${name} unexpectedly returned exit code 0!" >&2
+              exit 1
+            fi
+          done
           ./target/inkling bench tiny
           ./target/inkling bench mini4q4

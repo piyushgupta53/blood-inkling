@@ -22,6 +22,29 @@ from pathlib import Path
 from typing import Any
 
 
+def verify_blood_threads(blood_bin: str, env: dict[str, str], expected_threads: int) -> int:
+    """Invoke `<blood_bin> info` under `env` and assert effective PoolTasks width matches `expected_threads`."""
+    proc = subprocess.run(
+        [blood_bin, "info"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=True,
+    )
+    m = re.search(r"Host Threads\s*:\s*(\d+)\s+worker threads", proc.stdout)
+    if not m:
+        raise RuntimeError(f"Could not parse Host Threads from `{blood_bin} info`:\n{proc.stdout}")
+    actual = int(m.group(1))
+    if actual != expected_threads:
+        raise RuntimeError(
+            f"Thread count mismatch: requested BLOOD_THREADS={expected_threads}, "
+            f"but `{blood_bin} info` reported {actual} worker threads"
+        )
+    print(f"[verify] Blood PoolTasks verified: {actual} worker threads (BLOOD_THREADS={env.get('BLOOD_THREADS')})", flush=True)
+    return actual
+
+
 def evict_page_cache(paths: list[str]) -> int:
     """Advise the Linux kernel to drop cached pages for the given files (no root needed)."""
     total = 0
@@ -418,7 +441,9 @@ def main() -> int:
     blood_globs = [f"{args.blood_model}/*.safetensors"]
     llama_globs = [args.llama_gguf]
     blood_env = os.environ.copy()
-    blood_env["BLOOD_NUM_THREADS"] = str(args.threads)
+    blood_env.pop("BLOOD_NUM_THREADS", None)
+    blood_env["BLOOD_THREADS"] = str(args.threads)
+    verify_blood_threads(args.blood_bin, blood_env, args.threads)
 
     results: list[dict[str, Any]] = []
 

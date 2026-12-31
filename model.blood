@@ -86,6 +86,13 @@ pub struct StepProfile {
     pub moe_router_ns: u64
     pub moe_io_ns: u64
     pub moe_experts_ns: u64
+    pub moe_wall_ns: u64
+    pub moe_exposed_io_ns: u64
+    pub moe_max_worker_io_ns: u64
+    pub moe_max_worker_comp_ns: u64
+    pub moe_sum_worker_io_ns: u64
+    pub moe_sum_worker_comp_ns: u64
+    pub moe_overlapped_waves: u64
     pub lm_head_ns: u64
     pub total_ns: u64
     pub moe_distinct_experts: u64
@@ -102,6 +109,13 @@ pub fn StepProfile.zero() -> StepProfile {
         moe_router_ns: 0,
         moe_io_ns: 0,
         moe_experts_ns: 0,
+        moe_wall_ns: 0,
+        moe_exposed_io_ns: 0,
+        moe_max_worker_io_ns: 0,
+        moe_max_worker_comp_ns: 0,
+        moe_sum_worker_io_ns: 0,
+        moe_sum_worker_comp_ns: 0,
+        moe_overlapped_waves: 0,
         lm_head_ns: 0,
         total_ns: 0,
         moe_distinct_experts: 0,
@@ -118,6 +132,13 @@ pub fn StepProfile.add_from(mut dst: StepProfile, other: StepProfile) {
     dst.moe_router_ns += other.moe_router_ns
     dst.moe_io_ns += other.moe_io_ns
     dst.moe_experts_ns += other.moe_experts_ns
+    dst.moe_wall_ns += other.moe_wall_ns
+    dst.moe_exposed_io_ns += other.moe_exposed_io_ns
+    dst.moe_max_worker_io_ns += other.moe_max_worker_io_ns
+    dst.moe_max_worker_comp_ns += other.moe_max_worker_comp_ns
+    dst.moe_sum_worker_io_ns += other.moe_sum_worker_io_ns
+    dst.moe_sum_worker_comp_ns += other.moe_sum_worker_comp_ns
+    dst.moe_overlapped_waves += other.moe_overlapped_waves
     dst.lm_head_ns += other.lm_head_ns
     dst.total_ns += other.total_ns
     dst.moe_distinct_experts += other.moe_distinct_experts
@@ -1524,7 +1545,7 @@ priv fn run_layer_token_streaming_profiled(
         m, layer, kv_slot, conv_slot, pos, n_blocks_in, has_messages, msg_base, rt, mut cache, mut arena, mut prof,
     )
     let cfg = m.cfg
-    let (io_ns, comp_ns) = inkling.kernels.moe_experts_token_streamed_timed_ex(
+    let tm = inkling.kernels.moe_experts_token_streamed_timed_ex(
         layer.layer_idx,
         arena.mlp_in.view_of(), arena.x_q16, layer.experts_w13, layer.experts_w2, m.tables,
         arena.router_indices.view_of(), arena.router_weights.view_of(),
@@ -1534,8 +1555,15 @@ priv fn run_layer_token_streaming_profiled(
         mut arena.moe_act, mut arena.act_q16, mut arena.moe_exp_outs, mut arena.moe_bal, mut arena.moe_out,
         mut cache.expert_lru,
     )?
-    prof.moe_io_ns += io_ns
-    prof.moe_experts_ns += comp_ns
+    prof.moe_io_ns += tm.exposed_io_ns
+    prof.moe_experts_ns += if tm.wall_ns >= tm.exposed_io_ns { tm.wall_ns - tm.exposed_io_ns } else { 0u64 }
+    prof.moe_wall_ns += tm.wall_ns
+    prof.moe_exposed_io_ns += tm.exposed_io_ns
+    prof.moe_max_worker_io_ns += tm.max_worker_io_ns
+    prof.moe_max_worker_comp_ns += tm.max_worker_comp_ns
+    prof.moe_sum_worker_io_ns += tm.sum_worker_io_ns
+    prof.moe_sum_worker_comp_ns += tm.sum_worker_comp_ns
+    prof.moe_overlapped_waves += tm.overlapped_waves
     run_layer_token_profiled_post_moe(m, layer, conv_slot, mut cache, mut arena, mut prof)
     n_blocks
 }

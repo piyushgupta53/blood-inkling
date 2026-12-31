@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bench_head_to_head import run_benchmark_case  # noqa: E402
+from bench_head_to_head import run_benchmark_case, verify_blood_threads  # noqa: E402
 
 
 def read_meminfo_mib() -> dict[str, float]:
@@ -56,7 +56,10 @@ def main() -> int:
     blood_globs = [os.path.join(args.blood_model, "*.safetensors")]
     llama_globs = [args.llama_gguf]
     blood_env = os.environ.copy()
-    blood_env["BLOOD_NUM_THREADS"] = str(args.threads)
+    blood_env.pop("BLOOD_NUM_THREADS", None)
+    blood_env["BLOOD_THREADS"] = str(args.threads)
+    if any(t.startswith("blood") for t in targets):
+        verify_blood_threads(args.blood_bin, blood_env, args.threads)
 
     def blood_cmd(extra: list[str]) -> list[str]:
         return [

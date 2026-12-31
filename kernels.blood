@@ -7066,10 +7066,12 @@ priv fn moe_experts_balanced_streamed(
         }
     }
 
-    // Phase 2: Parallel Down-projection accumulating all `n_exp` experts directly into `out[0..hidden]`!
+    // Phase 2: Parallel Down-projection accumulating all `n_exp` experts directly into `out[0..hidden]`
+    // in exact canonical `0..n_exp` `+` order (bit-for-bit invariant across worker counts and cache states!).
     let raw_ch: u64 = (hidden + n_threads * 4 - 1) / (n_threads * 4)
     let aligned_ch: u64 = ((raw_ch + 3) / 4) * 4
-    let chunk_h: u64 = if aligned_ch < 16 { 16 } else if aligned_ch > hidden { hidden } else { aligned_ch }
+    let capped_ch: u64 = if aligned_ch > 256 { 256 } else { aligned_ch }
+    let chunk_h: u64 = if capped_ch < 16 { 16 } else if capped_ch > hidden { hidden } else { capped_ch }
     let act_v = bal.act_all.view_of()
     let ae8_v = bal.ae8_all.view_of()
     let ao8_v = bal.ao8_all.view_of()
@@ -7079,7 +7081,10 @@ priv fn moe_experts_balanced_streamed(
 
     std.tasks.par_for_chunks_mut(mut out[0..hidden], chunk_h) { ci, mut dst =>
         let r0: u64 = ci * chunk_h
+        let dlen: u64 = dst.len()
+        let tmp_d: [f32; 256] = [0.0; 256]
         for k_idx in 0u64..n_exp {
+            for zi in 0u64..dlen { tmp_d[zi] = 0.0 }
             let w2_w = if lay.mmap_ok {
                 let o2: u64 = lay.w2_base + exp_ids[k_idx] * lay.w2_eb
                 mmap_bytes[o2..(o2 + lay.w2_eb)]
@@ -7101,59 +7106,78 @@ priv fn moe_experts_balanced_streamed(
                         moe_down_nvfp4_arm_sdot_range(
                             w2_w, w2_s, 0, 0, half_i, ng_i, gs2w, tables.e4m3,
                             ae8_v[q_off..(q_off + half_i)], ao8_v[q_off..(q_off + half_i)],
-                            asc_v[s_off..(s_off + ng_i)], r0, mut dst,
+                            asc_v[s_off..(s_off + ng_i)], r0, mut tmp_d[0..dlen],
                         )
                     } else {
                         moe_down_nvfp4_usdot_range(
                             w2_w, w2_s, 0, 0, half_i, ng_i, gs2w, tables.e4m3,
                             ae16_v[q_off..(q_off + half_i)], ao16_v[q_off..(q_off + half_i)],
-                            asc_v[s_off..(s_off + ng_i)], r0, mut dst,
+                            asc_v[s_off..(s_off + ng_i)], r0, mut tmp_d[0..dlen],
                         )
                     }
                 } else {
                     let a_off: u64 = k_idx * inter
                     moe_down_nvfp4_f32_range(
                         w2_w, w2_s, 0, 0, half_i, ng_i, gs2w, tables.e4m3,
-                        act_v[a_off..(a_off + inter)], r0, mut dst,
+                        act_v[a_off..(a_off + inter)], r0, mut tmp_d[0..dlen],
                     )
                 }
             } else {
                 let a_off: u64 = k_idx * inter
                 moe_down_mxfp8_range(
                     w2_w, w2_s, 0, 0, inter, ng32_i, wts[k_idx], tables,
-                    act_v[a_off..(a_off + inter)], r0, mut dst,
+                    act_v[a_off..(a_off + inter)], r0, mut tmp_d[0..dlen],
                 )
             }
+            for zi in 0u64..dlen { dst[zi] += tmp_d[zi] }
         }
     }
 }
 
+/// Detailed timing breakdown for streamed single-token MoE execution, explicitly distinguishing
+/// elapsed wave wall time, exposed I/O stalls, and worker I/O vs compute time under overlap.
+pub struct StreamedMoETiming {
+    pub wall_ns: u64
+    pub exposed_io_ns: u64
+    pub max_worker_io_ns: u64
+    pub max_worker_comp_ns: u64
+    pub sum_worker_io_ns: u64
+    pub sum_worker_comp_ns: u64
+    pub overlapped_waves: u64
+}
+
 priv struct DecodeHitTask {
+    wave_j: u64
     slot_id: u64
     g13: f32
     g2: f32
     wt: f32
+    out_e: Vec<f32>
 }
 
 priv struct DecodeMissTask {
+    wave_j: u64
     orig_job_idx: u64
     job: inkling.cache.WaveMissJob
     g13: f32
     g2: f32
     wt: f32
+    out_e: Vec<f32>
 }
 
 priv struct DecodeWorkerBucket {
     misses: Vec<DecodeMissTask>
     hits: Vec<DecodeHitTask>
-    out_acc: Vec<f32>
     io_ns: u64
+    comp_ns: u64
 }
 
 /// Builds `min(n_threads, wave_len)` per-thread worker buckets for single-barrier overlapped
 /// `ClassLRU` decode: distributes all misses round-robin for full `QD = min(n_misses, n_threads)`
 /// parallel `pread`s (1 `open` per I/O worker + immediate L2-hot compute after each read), then
-/// greedily schedules RAM-resident hits onto I/O-free / least-loaded threads.
+/// greedily schedules RAM-resident hits onto I/O-free / least-loaded threads. Each task computes
+/// into its own `out_e[0..hidden]` tagged with `wave_j` so final reduction runs in canonical
+/// `0..wave_len` top-k order (bit-for-bit invariant across cache states and worker counts).
 priv fn build_decode_worker_buckets(
     mut prep_jobs: Vec<inkling.cache.WaveMissJob>,
     prep_is_hit: [bool],
@@ -7171,19 +7195,21 @@ priv fn build_decode_worker_buckets(
         buckets.push(DecodeWorkerBucket {
             misses: [],
             hits: [],
-            out_acc: Vec.filled(hidden, 0.0f32),
             io_ns: 0,
+            comp_ns: 0,
         })
     }
     let load: [u64; 16] = [0; 16]
     let n_misses: u64 = prep_jobs.len()
     for k in 0u64..n_misses {
         let sid: u64 = prep_jobs[k].sid
+        let wj: u64 = 0
         let g13: f32 = 1.0
         let g2: f32 = 1.0
         let wt: f32 = 0.0
         for j in 0u64..wave_len {
             if !prep_is_hit[j] && slot_ids[j] == sid {
+                wj = j
                 g13 = g13_arr[j]
                 g2 = g2_arr[j]
                 wt = wts_arr[j]
@@ -7193,7 +7219,10 @@ priv fn build_decode_worker_buckets(
         let w: u64 = k % n_workers
         let empty_j = inkling.cache.WaveMissJob.empty()
         std.mem.swap(mut empty_j, mut prep_jobs[k])
-        buckets[w].misses.push(DecodeMissTask { orig_job_idx: k, job: empty_j, g13, g2, wt })
+        buckets[w].misses.push(DecodeMissTask {
+            wave_j: wj, orig_job_idx: k, job: empty_j, g13, g2, wt,
+            out_e: Vec.filled(hidden, 0.0f32),
+        })
         load[w] += 3
     }
     for j in 0u64..wave_len {
@@ -7207,7 +7236,8 @@ priv fn build_decode_worker_buckets(
                 }
             }
             buckets[best_w].hits.push(DecodeHitTask {
-                slot_id: slot_ids[j], g13: g13_arr[j], g2: g2_arr[j], wt: wts_arr[j],
+                wave_j: j, slot_id: slot_ids[j], g13: g13_arr[j], g2: g2_arr[j], wt: wts_arr[j],
+                out_e: Vec.filled(hidden, 0.0f32),
             })
             load[best_w] += 1
         }
@@ -7481,9 +7511,10 @@ pub fn moe_experts_token_streamed_ex(
                 n_threads, mut exp_outs, mut bal, mut out,
             )
         } else if n_threads > 1 && distinct_1to1 {
-            // SINGLE-BARRIER TRUE I/O-COMPUTE OVERLAP + L2-HOT MISS COMPUTE:
+            // SINGLE-BARRIER TRUE I/O-COMPUTE OVERLAP + L2-HOT MISS COMPUTE + CANONICAL ORDER REDUCTION:
             // Each worker opens the shard at most once, runs QD=min(misses,threads) parallel preads,
-            // immediately computes each miss while hot in L2/L3 cache, and computes assigned RAM hits!
+            // computes each miss/hit into its own `out_e`, and reduces after the barrier in exact
+            // canonical `0..wave_len` top-k order (bit-exact across cache states & worker counts!).
             let buckets = build_decode_worker_buckets(
                 mut prep.jobs, prep.is_hit.view_of(), slot_ids[0..wave_len],
                 g13_arr[0..wave_len], g2_arr[0..wave_len], wts_arr[0..wave_len],
@@ -7492,7 +7523,6 @@ pub fn moe_experts_token_streamed_ex(
             let shard_p: str = prep.shard_path.clone()
             let slots_v = lru.slots.view_of()
             std.tasks.par_for_chunks_mut(mut buckets, 1) { _, mut sub =>
-                let tmp_e: Vec<f32> = Vec.filled(hidden, 0.0f32)
                 if sub[0].misses.len() > 0 {
                     let fd_opt: Option<std.os.Fd> = try {
                         .Some(std.sys.Fs.open(shard_p, std.sys.OpenHow.Read)?)
@@ -7510,46 +7540,54 @@ pub fn moe_experts_token_streamed_ex(
                     for m in 0u64..sub[0].misses.len() {
                         inkling.cache.read_wave_miss_job_fd(fd, mut sub[0].misses[m].job, shard_p)
                         if sub[0].misses[m].job.ok {
+                            let mg13: f32 = sub[0].misses[m].g13
+                            let mg2: f32 = sub[0].misses[m].g2
+                            let mwt: f32 = sub[0].misses[m].wt
+                            let out_buf: Vec<f32> = []
+                            std.mem.swap(mut out_buf, mut sub[0].misses[m].out_e)
                             if use_arm_sdot {
                                 run_single_expert_arm_from_slices(
                                     x, xe8, xo8, xs,
                                     sub[0].misses[m].job.w13_w.view_of(), sub[0].misses[m].job.w13_s.view_of(),
                                     sub[0].misses[m].job.w2_w.view_of(), sub[0].misses[m].job.w2_s.view_of(),
-                                    lay.is_mxfp8, lay.interleaved,
-                                    sub[0].misses[m].g13, sub[0].misses[m].g2, sub[0].misses[m].wt,
-                                    tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math, mut tmp_e,
+                                    lay.is_mxfp8, lay.interleaved, mg13, mg2, mwt,
+                                    tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math,
+                                    mut out_buf,
                                 )
                             } else {
                                 run_single_expert_from_slices(
                                     x, xe16, xo16, xs,
                                     sub[0].misses[m].job.w13_w.view_of(), sub[0].misses[m].job.w13_s.view_of(),
                                     sub[0].misses[m].job.w2_w.view_of(), sub[0].misses[m].job.w2_s.view_of(),
-                                    lay.is_mxfp8, lay.interleaved,
-                                    sub[0].misses[m].g13, sub[0].misses[m].g2, sub[0].misses[m].wt,
-                                    tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math, mut tmp_e,
+                                    lay.is_mxfp8, lay.interleaved, mg13, mg2, mwt,
+                                    tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math,
+                                    mut out_buf,
                                 )
                             }
-                            for d in 0u64..hidden { sub[0].out_acc[d] += tmp_e[d] }
+                            std.mem.swap(mut sub[0].misses[m].out_e, mut out_buf)
                         }
                     }
                 }
                 for hi in 0u64..sub[0].hits.len() {
+                    let hsid: u64 = sub[0].hits[hi].slot_id
+                    let hg13: f32 = sub[0].hits[hi].g13
+                    let hg2: f32 = sub[0].hits[hi].g2
+                    let hwt: f32 = sub[0].hits[hi].wt
                     if use_arm_sdot {
                         run_single_expert_arm_from_slot(
                             x, xe8, xo8, xs,
-                            slots_v[sub[0].hits[hi].slot_id], lay.interleaved,
-                            sub[0].hits[hi].g13, sub[0].hits[hi].g2, sub[0].hits[hi].wt,
-                            tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math, mut tmp_e,
+                            slots_v[hsid], lay.interleaved, hg13, hg2, hwt,
+                            tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math,
+                            mut sub[0].hits[hi].out_e,
                         )
                     } else {
                         run_single_expert_from_slot(
                             x, xe16, xo16, xs,
-                            slots_v[sub[0].hits[hi].slot_id], lay.interleaved,
-                            sub[0].hits[hi].g13, sub[0].hits[hi].g2, sub[0].hits[hi].wt,
-                            tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math, mut tmp_e,
+                            slots_v[hsid], lay.interleaved, hg13, hg2, hwt,
+                            tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math,
+                            mut sub[0].hits[hi].out_e,
                         )
                     }
-                    for d in 0u64..hidden { sub[0].out_acc[d] += tmp_e[d] }
                 }
             }
             for w in 0u64..buckets.len() {
@@ -7566,8 +7604,21 @@ pub fn moe_experts_token_streamed_ex(
                     fail e
                 }
             }
+            // Reduce in exact canonical `0..wave_len` top-k order (bit-exact across cache residency & worker counts!).
+            let ordered_outs: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(wave_len)
+            for _ in 0u64..wave_len { ordered_outs.push([]) }
             for w in 0u64..buckets.len() {
-                for d in 0u64..hidden { out[d] += buckets[w].out_acc[d] }
+                for m in 0u64..buckets[w].misses.len() {
+                    let wj: u64 = buckets[w].misses[m].wave_j
+                    std.mem.swap(mut ordered_outs[wj], mut buckets[w].misses[m].out_e)
+                }
+                for hi in 0u64..buckets[w].hits.len() {
+                    let wj: u64 = buckets[w].hits[hi].wave_j
+                    std.mem.swap(mut ordered_outs[wj], mut buckets[w].hits[hi].out_e)
+                }
+            }
+            for j in 0u64..wave_len {
+                for d in 0u64..hidden { out[d] += ordered_outs[j][d] }
             }
         } else {
             // Single-threaded or duplicate-miss fallback: load misses then dispatch wave.
@@ -7614,7 +7665,8 @@ pub fn moe_experts_token_streamed_ex(
     }
 }
 
-/// Timed variant of `moe_experts_token_streamed_ex` returning `(io_ns, compute_ns)`.
+/// Timed variant of `moe_experts_token_streamed_ex` returning `StreamedMoETiming` with distinct
+/// elapsed wall time, exposed I/O stall time, and max/total worker I/O and compute times.
 pub fn moe_experts_token_streamed_timed_ex(
     layer_idx: u64,
     x: [f32],
@@ -7639,14 +7691,18 @@ pub fn moe_experts_token_streamed_timed_ex(
     mut bal: inkling.quant.MoeBalancedScratch,
     mut out: [f32],
     mut lru: inkling.cache.ExpertLruCache,
-) -> (u64, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { inkling.safetensors.StError } {
+) -> StreamedMoETiming needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { inkling.safetensors.StError } {
     if !w13.is_streamed() {
         let tc0: u64 = std.sys.Clock.now()
         moe_experts_token(
             x, x_q16, w13, w2, tables, indices, weights, top_k, hidden, inter,
             gate_cap, up_cap, fast_sdot, use_arm_sdot, fast_math, mut act_buf, mut act_q16, mut exp_outs, mut bal, mut out,
         )
-        return (0u64, std.sys.Clock.now() - tc0)
+        let dt: u64 = std.sys.Clock.now() - tc0
+        return StreamedMoETiming {
+            wall_ns: dt, exposed_io_ns: 0, max_worker_io_ns: 0, max_worker_comp_ns: dt,
+            sum_worker_io_ns: 0, sum_worker_comp_ns: dt, overlapped_waves: 0,
+        }
     }
     let lay = inspect_streamed_layout(w13, w2, mmap_bytes.len())
     if lay.mmap_ok {
@@ -7656,10 +7712,19 @@ pub fn moe_experts_token_streamed_timed_ex(
             gate_cap, up_cap, fast_sdot, use_arm_sdot, fast_math, mmap_bytes,
             mut act_buf, mut act_q16, mut exp_outs, mut bal, mut out, mut lru,
         )?
-        return (0u64, std.sys.Clock.now() - tc0)
+        let dt: u64 = std.sys.Clock.now() - tc0
+        return StreamedMoETiming {
+            wall_ns: dt, exposed_io_ns: 0, max_worker_io_ns: 0, max_worker_comp_ns: dt,
+            sum_worker_io_ns: 0, sum_worker_comp_ns: dt, overlapped_waves: 0,
+        }
     }
-    let io_ns: u64 = 0
-    let comp_ns: u64 = 0
+    let wall_ns: u64 = 0
+    let exposed_io_ns: u64 = 0
+    let max_worker_io_ns: u64 = 0
+    let max_worker_comp_ns: u64 = 0
+    let sum_worker_io_ns: u64 = 0
+    let sum_worker_comp_ns: u64 = 0
+    let overlapped_waves: u64 = 0
     for d in 0u64..hidden { out[d] = 0.0 }
     let max_want: u64 = if top_k < 16 { top_k } else { 16 }
     let wave_cap: u64 = lru.max_wave_for(w13, w2, max_want)
@@ -7706,7 +7771,7 @@ pub fn moe_experts_token_streamed_timed_ex(
 
         if n_misses == 0 {
             let tc0: u64 = std.sys.Clock.now()
-            io_ns += tc0 - tio0
+            let prep_dt: u64 = tc0 - tio0
             let slots_v = lru.slots.view_of()
             dispatch_ready_streamed_experts(
                 x, xe16, xo16, xe8, xo8, xs, lay, mmap_bytes, slots_v,
@@ -7715,7 +7780,13 @@ pub fn moe_experts_token_streamed_timed_ex(
                 tables, hidden, inter, gate_cap, up_cap, fast_sdot, use_arm_sdot, fast_math,
                 n_threads, mut exp_outs, mut bal, mut out,
             )
-            comp_ns += std.sys.Clock.now() - tc0
+            let comp_dt: u64 = std.sys.Clock.now() - tc0
+            wall_ns += prep_dt + comp_dt
+            exposed_io_ns += prep_dt
+            max_worker_io_ns += prep_dt
+            max_worker_comp_ns += comp_dt
+            sum_worker_io_ns += prep_dt
+            sum_worker_comp_ns += comp_dt
         } else if n_threads > 1 && distinct_1to1 {
             let buckets = build_decode_worker_buckets(
                 mut prep.jobs, prep.is_hit.view_of(), slot_ids[0..wave_len],
@@ -7725,8 +7796,8 @@ pub fn moe_experts_token_streamed_timed_ex(
             let shard_p: str = prep.shard_path.clone()
             let slots_v = lru.slots.view_of()
             std.tasks.par_for_chunks_mut(mut buckets, 1) { _, mut sub =>
-                let tmp_e: Vec<f32> = Vec.filled(hidden, 0.0f32)
                 let w_io: u64 = 0
+                let w_comp: u64 = 0
                 if sub[0].misses.len() > 0 {
                     let topen0: u64 = std.sys.Clock.now()
                     let fd_opt: Option<std.os.Fd> = try {
@@ -7741,6 +7812,7 @@ pub fn moe_experts_token_streamed_timed_ex(
                             sub[0].misses[m].job.err_msg = "open failed for $shard_p"
                         }
                         sub[0].io_ns = w_io
+                        sub[0].comp_ns = w_comp
                         return
                     }
                     defer { std.sys.close_quiet(move fd) }
@@ -7749,48 +7821,61 @@ pub fn moe_experts_token_streamed_timed_ex(
                         inkling.cache.read_wave_miss_job_fd(fd, mut sub[0].misses[m].job, shard_p)
                         w_io += std.sys.Clock.now() - tr0
                         if sub[0].misses[m].job.ok {
+                            let tc_m0: u64 = std.sys.Clock.now()
+                            let mg13: f32 = sub[0].misses[m].g13
+                            let mg2: f32 = sub[0].misses[m].g2
+                            let mwt: f32 = sub[0].misses[m].wt
+                            let out_buf: Vec<f32> = []
+                            std.mem.swap(mut out_buf, mut sub[0].misses[m].out_e)
                             if use_arm_sdot {
                                 run_single_expert_arm_from_slices(
                                     x, xe8, xo8, xs,
                                     sub[0].misses[m].job.w13_w.view_of(), sub[0].misses[m].job.w13_s.view_of(),
                                     sub[0].misses[m].job.w2_w.view_of(), sub[0].misses[m].job.w2_s.view_of(),
-                                    lay.is_mxfp8, lay.interleaved,
-                                    sub[0].misses[m].g13, sub[0].misses[m].g2, sub[0].misses[m].wt,
-                                    tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math, mut tmp_e,
+                                    lay.is_mxfp8, lay.interleaved, mg13, mg2, mwt,
+                                    tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math,
+                                    mut out_buf,
                                 )
                             } else {
                                 run_single_expert_from_slices(
                                     x, xe16, xo16, xs,
                                     sub[0].misses[m].job.w13_w.view_of(), sub[0].misses[m].job.w13_s.view_of(),
                                     sub[0].misses[m].job.w2_w.view_of(), sub[0].misses[m].job.w2_s.view_of(),
-                                    lay.is_mxfp8, lay.interleaved,
-                                    sub[0].misses[m].g13, sub[0].misses[m].g2, sub[0].misses[m].wt,
-                                    tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math, mut tmp_e,
+                                    lay.is_mxfp8, lay.interleaved, mg13, mg2, mwt,
+                                    tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math,
+                                    mut out_buf,
                                 )
                             }
-                            for d in 0u64..hidden { sub[0].out_acc[d] += tmp_e[d] }
+                            std.mem.swap(mut sub[0].misses[m].out_e, mut out_buf)
+                            w_comp += std.sys.Clock.now() - tc_m0
                         }
                     }
                 }
-                sub[0].io_ns = w_io
                 for hi in 0u64..sub[0].hits.len() {
+                    let tc_h0: u64 = std.sys.Clock.now()
+                    let hsid: u64 = sub[0].hits[hi].slot_id
+                    let hg13: f32 = sub[0].hits[hi].g13
+                    let hg2: f32 = sub[0].hits[hi].g2
+                    let hwt: f32 = sub[0].hits[hi].wt
                     if use_arm_sdot {
                         run_single_expert_arm_from_slot(
                             x, xe8, xo8, xs,
-                            slots_v[sub[0].hits[hi].slot_id], lay.interleaved,
-                            sub[0].hits[hi].g13, sub[0].hits[hi].g2, sub[0].hits[hi].wt,
-                            tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math, mut tmp_e,
+                            slots_v[hsid], lay.interleaved, hg13, hg2, hwt,
+                            tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math,
+                            mut sub[0].hits[hi].out_e,
                         )
                     } else {
                         run_single_expert_from_slot(
                             x, xe16, xo16, xs,
-                            slots_v[sub[0].hits[hi].slot_id], lay.interleaved,
-                            sub[0].hits[hi].g13, sub[0].hits[hi].g2, sub[0].hits[hi].wt,
-                            tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math, mut tmp_e,
+                            slots_v[hsid], lay.interleaved, hg13, hg2, hwt,
+                            tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math,
+                            mut sub[0].hits[hi].out_e,
                         )
                     }
-                    for d in 0u64..hidden { sub[0].out_acc[d] += tmp_e[d] }
+                    w_comp += std.sys.Clock.now() - tc_h0
                 }
+                sub[0].io_ns = w_io
+                sub[0].comp_ns = w_comp
             }
             for w in 0u64..buckets.len() {
                 for m in 0u64..buckets[w].misses.len() {
@@ -7806,17 +7891,42 @@ pub fn moe_experts_token_streamed_timed_ex(
                     fail e
                 }
             }
+            let ordered_outs: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(wave_len)
+            for _ in 0u64..wave_len { ordered_outs.push([]) }
             for w in 0u64..buckets.len() {
-                for d in 0u64..hidden { out[d] += buckets[w].out_acc[d] }
+                for m in 0u64..buckets[w].misses.len() {
+                    let wj: u64 = buckets[w].misses[m].wave_j
+                    std.mem.swap(mut ordered_outs[wj], mut buckets[w].misses[m].out_e)
+                }
+                for hi in 0u64..buckets[w].hits.len() {
+                    let wj: u64 = buckets[w].hits[hi].wave_j
+                    std.mem.swap(mut ordered_outs[wj], mut buckets[w].hits[hi].out_e)
+                }
+            }
+            for j in 0u64..wave_len {
+                for d in 0u64..hidden { out[d] += ordered_outs[j][d] }
             }
             let wave_wall: u64 = std.sys.Clock.now() - tio0
             let max_io: u64 = 0
+            let max_comp: u64 = 0
+            let sum_io: u64 = 0
+            let sum_comp: u64 = 0
             for w in 0u64..buckets.len() {
-                if buckets[w].io_ns > max_io { max_io = buckets[w].io_ns }
+                let bio: u64 = buckets[w].io_ns
+                let bcomp: u64 = buckets[w].comp_ns
+                if bio > max_io { max_io = bio }
+                if bcomp > max_comp { max_comp = bcomp }
+                sum_io += bio
+                sum_comp += bcomp
             }
-            let io_part: u64 = if max_io < wave_wall { max_io } else { wave_wall }
-            io_ns += io_part
-            comp_ns += wave_wall - io_part
+            let exposed: u64 = if wave_wall > max_comp { wave_wall - max_comp } else { 0u64 }
+            wall_ns += wave_wall
+            exposed_io_ns += exposed
+            max_worker_io_ns += max_io
+            max_worker_comp_ns += max_comp
+            sum_worker_io_ns += sum_io
+            sum_worker_comp_ns += sum_comp
+            overlapped_waves += 1
         } else {
             let workers: u64 = if n_threads < 4 { 4 } else { n_threads }
             let chunk: u64 = (prep.jobs.len() + workers - 1) / workers
@@ -7848,7 +7958,7 @@ pub fn moe_experts_token_streamed_timed_ex(
                 }
             }
             let tc0: u64 = std.sys.Clock.now()
-            io_ns += tc0 - tio0
+            let io_dt: u64 = tc0 - tio0
             let slots_v2 = lru.slots.view_of()
             dispatch_ready_streamed_experts(
                 x, xe16, xo16, xe8, xo8, xs, lay, mmap_bytes, slots_v2,
@@ -7857,12 +7967,26 @@ pub fn moe_experts_token_streamed_timed_ex(
                 tables, hidden, inter, gate_cap, up_cap, fast_sdot, use_arm_sdot, fast_math,
                 n_threads, mut exp_outs, mut bal, mut out,
             )
-            comp_ns += std.sys.Clock.now() - tc0
+            let comp_dt: u64 = std.sys.Clock.now() - tc0
+            wall_ns += io_dt + comp_dt
+            exposed_io_ns += io_dt
+            max_worker_io_ns += io_dt
+            max_worker_comp_ns += comp_dt
+            sum_worker_io_ns += io_dt
+            sum_worker_comp_ns += comp_dt
         }
         lru.unpin_all()
         base += wave_len
     }
-    (io_ns, comp_ns)
+    StreamedMoETiming {
+        wall_ns,
+        exposed_io_ns,
+        max_worker_io_ns,
+        max_worker_comp_ns,
+        sum_worker_io_ns,
+        sum_worker_comp_ns,
+        overlapped_waves,
+    }
 }
 
 /// Worker executing a wave of experts across coalesced multi-token batches (AVX2 `i16x16.madd` + coalesced MXFP8!).
@@ -11568,6 +11692,8 @@ test "overlapped ClassLRU decode and balanced streamed MoE match in-RAM across N
         moe_experts_token(x.view_of(), xq16, ram_mx_w13, ram_mx_w2, tables, idx3, wt3, 3, hidden, inter, 4.0, 25.0, true, false, false, mut act_buf, mut aq16, mut exp_outs, mut bal, mut ref_mx3)
         let budget: u64 = (mep13 + mes13 + mep2 + mes2) * 5
         let lru = inkling.cache.ExpertLruCache.with_budget_bytes(budget, 5)
+        lru.configure_policy(inkling.config.ExpertCachePolicy.ClassLru, 4, n_exp)
+        assert lru.policy == inkling.config.ExpertCachePolicy.ClassLru
         moe_experts_token_streamed_ex(0, x.view_of(), xq16, disk_nv_w13, disk_nv_w2, tables, idx3, wt3, 3, hidden, inter, 4.0, 25.0, true, false, false, nv_bytes_vec.view_of(), mut act_buf, mut aq16, mut exp_outs, mut bal, mut mm_nv3_x, mut lru)?
         moe_experts_token_streamed_ex(0, x.view_of(), xq16, disk_nv_w13, disk_nv_w2, tables, idx3, wt3, 3, hidden, inter, 4.0, 25.0, true, true, false, nv_bytes_vec.view_of(), mut act_buf, mut aq16, mut exp_outs, mut bal, mut mm_nv3_a, mut lru)?
         moe_experts_token_streamed_ex(1, x.view_of(), xq16, disk_mx_w13, disk_mx_w2, tables, idx3, wt3, 3, hidden, inter, 4.0, 25.0, true, false, false, mx_bytes_vec.view_of(), mut act_buf, mut aq16, mut exp_outs, mut bal, mut mm_mx3_x, mut lru)?
@@ -11579,7 +11705,9 @@ test "overlapped ClassLRU decode and balanced streamed MoE match in-RAM across N
             assert std.f32.abs(ref_mx3[d] - mm_mx3_a[d]) < 1.0e-5
         }
 
-        // 2. Overlapped ClassLRU decode: warm 2 experts, then query 4 experts (2 hits + 2 misses -> DecodeOverlapItem path!).
+        // 2. Overlapped ClassLRU decode: warm 2 experts, then query 4 experts (2 hits + 2 misses -> DecodeWorkerBucket),
+        // then repeat the exact same 4 experts as 4 hits + 0 misses and verify BIT-EXACT (0.0 diff) invariance across
+        // cache residency AND against 1-worker Deterministic execution!
         let warm2: [u64; 2] = [0, 1]
         let warm2_w: [f32; 2] = [0.5, 0.5]
         let idx4: [u64; 4] = [0, 2, 1, 3]
@@ -11587,8 +11715,11 @@ test "overlapped ClassLRU decode and balanced streamed MoE match in-RAM across N
         let ref_nv4: Vec<f32> = Vec.filled(hidden, 0.0f32)
         let ref_mx4: Vec<f32> = Vec.filled(hidden, 0.0f32)
         let ov_nv4_x: Vec<f32> = Vec.filled(hidden, 0.0f32)
+        let ov_nv4_x_allhit: Vec<f32> = Vec.filled(hidden, 0.0f32)
+        let ov_nv4_x_det1: Vec<f32> = Vec.filled(hidden, 0.0f32)
         let ov_nv4_a: Vec<f32> = Vec.filled(hidden, 0.0f32)
         let ov_mx4_x: Vec<f32> = Vec.filled(hidden, 0.0f32)
+        let ov_mx4_x_allhit: Vec<f32> = Vec.filled(hidden, 0.0f32)
         let ov_mx4_t: Vec<f32> = Vec.filled(hidden, 0.0f32)
         moe_experts_token(x.view_of(), xq16, ram_nv_w13, ram_nv_w2, tables, idx4, wt4, 4, hidden, inter, 4.0, 25.0, true, false, false, mut act_buf, mut aq16, mut exp_outs, mut bal, mut ref_nv4)
         moe_experts_token(x.view_of(), xq16, ram_mx_w13, ram_mx_w2, tables, idx4, wt4, 4, hidden, inter, 4.0, 25.0, true, false, false, mut act_buf, mut aq16, mut exp_outs, mut bal, mut ref_mx4)
@@ -11596,21 +11727,39 @@ test "overlapped ClassLRU decode and balanced streamed MoE match in-RAM across N
         let tmp_out: Vec<f32> = Vec.filled(hidden, 0.0f32)
         moe_experts_token_streamed_ex(0, x.view_of(), xq16, disk_nv_w13, disk_nv_w2, tables, warm2, warm2_w, 2, hidden, inter, 4.0, 25.0, true, false, false, empty_mm, mut act_buf, mut aq16, mut exp_outs, mut bal, mut tmp_out, mut lru)?
         moe_experts_token_streamed_ex(0, x.view_of(), xq16, disk_nv_w13, disk_nv_w2, tables, idx4, wt4, 4, hidden, inter, 4.0, 25.0, true, false, false, empty_mm, mut act_buf, mut aq16, mut exp_outs, mut bal, mut ov_nv4_x, mut lru)?
-        assert lru.hits >= 2 && lru.misses >= 4
+        // Immediately repeat idx4 (now 4/4 cache hits!) -> MUST be bit-for-bit identical (0.0 diff)!
+        moe_experts_token_streamed_ex(0, x.view_of(), xq16, disk_nv_w13, disk_nv_w2, tables, idx4, wt4, 4, hidden, inter, 4.0, 25.0, true, false, false, empty_mm, mut act_buf, mut aq16, mut exp_outs, mut bal, mut ov_nv4_x_allhit, mut lru)?
+        provide { std.tasks.Tasks.Deterministic } {
+            moe_experts_token_streamed_ex(0, x.view_of(), xq16, disk_nv_w13, disk_nv_w2, tables, idx4, wt4, 4, hidden, inter, 4.0, 25.0, true, false, false, empty_mm, mut act_buf, mut aq16, mut exp_outs, mut bal, mut ov_nv4_x_det1, mut lru)?
+        }
+        assert lru.hits >= 6 && lru.misses >= 4
 
         // Re-test overlapped ARM64 path on layer 2 (warm [0,1], then overlap [0,2,1,3]).
         moe_experts_token_streamed_ex(2, x.view_of(), xq16, disk_nv_w13, disk_nv_w2, tables, warm2, warm2_w, 2, hidden, inter, 4.0, 25.0, true, true, false, empty_mm, mut act_buf, mut aq16, mut exp_outs, mut bal, mut tmp_out, mut lru)?
         moe_experts_token_streamed_ex(2, x.view_of(), xq16, disk_nv_w13, disk_nv_w2, tables, idx4, wt4, 4, hidden, inter, 4.0, 25.0, true, true, false, empty_mm, mut act_buf, mut aq16, mut exp_outs, mut bal, mut ov_nv4_a, mut lru)?
 
-        // Overlapped MXFP8 (both untimed and timed variants: 2 hits + 2 misses).
+        // Overlapped MXFP8 (both untimed 2-hit/2-miss vs 4-hit and timed variants).
         moe_experts_token_streamed_ex(1, x.view_of(), xq16, disk_mx_w13, disk_mx_w2, tables, warm2, warm2_w, 2, hidden, inter, 4.0, 25.0, true, false, false, empty_mm, mut act_buf, mut aq16, mut exp_outs, mut bal, mut tmp_out, mut lru)?
         moe_experts_token_streamed_ex(1, x.view_of(), xq16, disk_mx_w13, disk_mx_w2, tables, idx4, wt4, 4, hidden, inter, 4.0, 25.0, true, false, false, empty_mm, mut act_buf, mut aq16, mut exp_outs, mut bal, mut ov_mx4_x, mut lru)?
-        let (_, _) = moe_experts_token_streamed_timed_ex(3, x.view_of(), xq16, disk_mx_w13, disk_mx_w2, tables, warm2, warm2_w, 2, hidden, inter, 4.0, 25.0, true, false, false, empty_mm, mut act_buf, mut aq16, mut exp_outs, mut bal, mut tmp_out, mut lru)?
-        let (_, _) = moe_experts_token_streamed_timed_ex(3, x.view_of(), xq16, disk_mx_w13, disk_mx_w2, tables, idx4, wt4, 4, hidden, inter, 4.0, 25.0, true, false, false, empty_mm, mut act_buf, mut aq16, mut exp_outs, mut bal, mut ov_mx4_t, mut lru)?
+        moe_experts_token_streamed_ex(1, x.view_of(), xq16, disk_mx_w13, disk_mx_w2, tables, idx4, wt4, 4, hidden, inter, 4.0, 25.0, true, false, false, empty_mm, mut act_buf, mut aq16, mut exp_outs, mut bal, mut ov_mx4_x_allhit, mut lru)?
+        let _ = moe_experts_token_streamed_timed_ex(3, x.view_of(), xq16, disk_mx_w13, disk_mx_w2, tables, warm2, warm2_w, 2, hidden, inter, 4.0, 25.0, true, false, false, empty_mm, mut act_buf, mut aq16, mut exp_outs, mut bal, mut tmp_out, mut lru)?
+        let ov_tm = moe_experts_token_streamed_timed_ex(3, x.view_of(), xq16, disk_mx_w13, disk_mx_w2, tables, idx4, wt4, 4, hidden, inter, 4.0, 25.0, true, false, false, empty_mm, mut act_buf, mut aq16, mut exp_outs, mut bal, mut ov_mx4_t, mut lru)?
+        if std.tasks.Tasks.width() > 1 {
+            assert ov_tm.overlapped_waves >= 1
+        } else {
+            assert ov_tm.overlapped_waves == 0
+        }
+        assert ov_tm.wall_ns >= ov_tm.exposed_io_ns
+        assert ov_tm.sum_worker_comp_ns >= ov_tm.max_worker_comp_ns
+        assert ov_tm.sum_worker_io_ns >= ov_tm.max_worker_io_ns
 
         assert lru.peak_allocated_bytes <= budget
         for s in 0u64..lru.slots.len() { assert !lru.slots[s].pinned }
         for d in 0u64..hidden {
+            assert ov_nv4_x[d] == ov_nv4_x_allhit[d]
+            assert ov_nv4_x[d] == ov_nv4_x_det1[d]
+            assert ov_mx4_x[d] == ov_mx4_x_allhit[d]
+            assert ov_mx4_x[d] == ov_mx4_t[d]
             assert std.f32.abs(ref_nv4[d] - ov_nv4_x[d]) < 1.0e-5
             assert std.f32.abs(ref_nv4[d] - ov_nv4_a[d]) < 1.0e-5
             assert std.f32.abs(ref_mx4[d] - ov_mx4_x[d]) < 1.0e-5

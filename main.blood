@@ -138,8 +138,17 @@ priv fn top5_ids(xs: [f32]) -> [u64; 5] {
     ids
 }
 
-priv fn read_f32_le_file(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let raw: Vec<u8> = std.sys.Fs.read(path)?
+priv fn read_f32_le_file(path: str) -> Vec<f32> needs { std.sys.Fs } fails { inkling.safetensors.StError } {
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        _ => fail inkling.safetensors.StError.Io { msg: "could not read $path" }
+    }
+    if (raw.len() % 4) != 0 {
+        fail inkling.safetensors.StError.BadHeader {
+            msg: "reference float32 file '$path' has byte length ${raw.len()} which is not a multiple of 4"
+        }
+    }
     let n: u64 = raw.len() / 4
     let out: Vec<f32> = Vec.with_capacity<f32>(n)
     for i in 0u64..n {
@@ -2269,8 +2278,15 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
                     let tot: f64 = prof_sum.total_ns.to_f64() / 1.0e6 / d
                     println("")
                     println("[Decode Profile] Per-token decode breakdown (avg over $prof_steps tokens, total=${fmt_fixed(tot, 2)} ms/tok):")
-                    println("  MoE Expert I/O (SSD/LRU) : ${fmt_fixed(prof_sum.moe_io_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.moe_io_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
-                    println("  MoE Expert Compute       : ${fmt_fixed(prof_sum.moe_experts_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.moe_experts_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
+                    if prof_sum.moe_overlapped_waves > 0 {
+                        println("  MoE Experts (Elapsed)    : ${fmt_fixed(prof_sum.moe_wall_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.moe_wall_ns.to_f64() * 100.0 / tot_ns_f, 1)}%) [overlapped_waves=${prof_sum.moe_overlapped_waves}]")
+                        println("    MoE Exposed I/O Stall  : ${fmt_fixed(prof_sum.moe_exposed_io_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.moe_exposed_io_ns.to_f64() * 100.0 / tot_ns_f, 1)}% of step; wall - max_worker_comp)")
+                        println("    MoE Max Worker I/O     : ${fmt_fixed(prof_sum.moe_max_worker_io_ns.to_f64() / 1.0e6 / d, 2)} ms (sum across threads=${fmt_fixed(prof_sum.moe_sum_worker_io_ns.to_f64() / 1.0e6 / d, 2)} ms)")
+                        println("    MoE Max Worker Compute : ${fmt_fixed(prof_sum.moe_max_worker_comp_ns.to_f64() / 1.0e6 / d, 2)} ms (sum across threads=${fmt_fixed(prof_sum.moe_sum_worker_comp_ns.to_f64() / 1.0e6 / d, 2)} ms)")
+                    } else {
+                        println("  MoE Expert I/O (SSD/LRU) : ${fmt_fixed(prof_sum.moe_io_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.moe_io_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
+                        println("  MoE Expert Compute       : ${fmt_fixed(prof_sum.moe_experts_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.moe_experts_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
+                    }
                     println("  Attn Projections (QKV+O) : ${fmt_fixed(prof_sum.attn_proj_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.attn_proj_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
                     println("  LM Head (200K vocab)     : ${fmt_fixed(prof_sum.lm_head_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.lm_head_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")
                     println("  MessageGate Controllers  : ${fmt_fixed(prof_sum.message_gate_ns.to_f64() / 1.0e6 / d, 2)} ms (${fmt_fixed(prof_sum.message_gate_ns.to_f64() * 100.0 / tot_ns_f, 1)}%)")

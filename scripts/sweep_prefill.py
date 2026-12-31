@@ -20,7 +20,7 @@ from typing import Any
 
 # Reuse verified process monitor & parser from bench_head_to_head.py
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bench_head_to_head import run_benchmark_case  # noqa: E402
+from bench_head_to_head import run_benchmark_case, verify_blood_threads  # noqa: E402
 
 
 def extract_generated_text(stdout: str) -> str:
@@ -56,7 +56,9 @@ def main() -> int:
     batches = [int(x.strip()) for x in args.batches.split(",") if x.strip()]
     blood_globs = [os.path.join(args.blood_model, "*.safetensors")]
     blood_env = os.environ.copy()
-    blood_env["BLOOD_NUM_THREADS"] = str(args.threads)
+    blood_env.pop("BLOOD_NUM_THREADS", None)
+    blood_env["BLOOD_THREADS"] = str(args.threads)
+    verify_blood_threads(args.blood_bin, blood_env, args.threads)
 
     prompt_text = Path(args.prompt_file).read_text(encoding="utf-8") if not args.token_ids_file else ""
 
