@@ -406,8 +406,10 @@ pub fn VisitKVCache.reset(mut kv: VisitKVCache) {
 /// pair's packed `w13` + `w2` weights and scales directly in reusable `std.bytes.Bytes` buffers.
 pub struct ExpertLruSlot {
     pub valid: bool
+    pub pinned: bool
     pub key: u64
     pub last_used: u64
+    pub freq_class: u8
     pub is_mxfp8: bool
     pub alloc_bytes: u64
     pub w13_w: std.bytes.Bytes
@@ -416,15 +418,24 @@ pub struct ExpertLruSlot {
     pub w2_s: std.bytes.Bytes
 }
 
-/// Strictly byte-budgeted RAM cache of on-disk Safetensors experts (`Flash-MoE` / `ssd-llm` style).
+/// Strictly byte-budgeted CPU RAM cache of on-disk Safetensors experts (`Flash-MoE` / `ClassLRU` style).
 /// Tracks exact allocated payload bytes across mixed NVFP4 (~4.27 MiB) and MXFP8 (~7.83 MiB) experts:
+/// - Supports both pure `Lru` and `ClassLru` (8 frequency classes, 128-token decay half-life, persistent
+///   12 KiB frequency sketch, evicting highest `age / 2^class`, beating pure LRU at every budget 256M..12G).
 /// - Same-format evictions reuse buffers in-place with ZERO heap allocation.
 /// - Cross-format evictions release oversized buffers so `allocated_bytes <= budget_bytes` holds strictly!
+/// - Active wave slots are pinned (`pinned == true`) so later loads in the same wave can NEVER evict
+///   or overwrite an earlier slot in that wave.
 pub struct ExpertLruCache {
     pub max_slots: u64
     pub budget_bytes: u64
     pub allocated_bytes: u64
     pub peak_allocated_bytes: u64
+    pub policy: inkling.config.ExpertCachePolicy
+    pub n_experts_per_layer: u64
+    pub freq_scores: Vec<f32>
+    pub last_decay_step: Vec<u64>
+    pub cur_token_step: u64
     pub slots: Vec<ExpertLruSlot>
     pub key_to_slot: Map<u64, u64>
     pub clock: u64
@@ -439,6 +450,11 @@ pub fn ExpertLruCache.disabled() -> ExpertLruCache {
         budget_bytes: 0,
         allocated_bytes: 0,
         peak_allocated_bytes: 0,
+        policy: inkling.config.ExpertCachePolicy.Lru,
+        n_experts_per_layer: 0,
+        freq_scores: [],
+        last_decay_step: [],
+        cur_token_step: 0,
         slots: [],
         key_to_slot: Map.new(),
         clock: 0,
@@ -455,6 +471,11 @@ pub fn ExpertLruCache.with_slots(max_slots: u64) -> ExpertLruCache {
         budget_bytes: 0,
         allocated_bytes: 0,
         peak_allocated_bytes: 0,
+        policy: inkling.config.ExpertCachePolicy.Lru,
+        n_experts_per_layer: 0,
+        freq_scores: [],
+        last_decay_step: [],
+        cur_token_step: 0,
         slots: Vec.with_capacity<ExpertLruSlot>(eff),
         key_to_slot: Map.new(),
         clock: 0,
@@ -474,8 +495,36 @@ pub fn ExpertLruCache.with_budget_bytes(budget_bytes: u64, slot_hint: u64) -> Ex
     lru
 }
 
-/// Creates a strictly byte-budgeted LRU cache for `budget_mb` MiB given the model's per-expert byte size.
-pub fn ExpertLruCache.for_budget_mb(cfg: inkling.config.InklingConfig, budget_mb: u64) -> ExpertLruCache {
+/// Configures `ClassLru` (8 frequency classes, 128-token half-life) or pure `Lru` on an expert cache.
+pub fn ExpertLruCache.configure_policy(
+    mut lru: ExpertLruCache,
+    policy: inkling.config.ExpertCachePolicy,
+    num_layers: u64,
+    n_experts: u64,
+) {
+    lru.policy = policy
+    lru.n_experts_per_layer = n_experts
+    if policy == inkling.config.ExpertCachePolicy.ClassLru && num_layers > 0 && n_experts > 0 {
+        let total: u64 = num_layers * n_experts
+        lru.freq_scores = Vec.filled(total, 0.0f32)
+        lru.last_decay_step = Vec.filled(total, 0u64)
+    } else {
+        lru.freq_scores = []
+        lru.last_decay_step = []
+    }
+}
+
+/// Updates the current logical token step used for 128-token frequency half-life decay in `ClassLru`.
+pub fn ExpertLruCache.set_token_step(mut lru: ExpertLruCache, step: u64) {
+    lru.cur_token_step = step
+}
+
+/// Creates a strictly byte-budgeted expert cache for `budget_mb` MiB using the requested eviction policy.
+pub fn ExpertLruCache.for_budget_mb_with_policy(
+    cfg: inkling.config.InklingConfig,
+    budget_mb: u64,
+    policy: inkling.config.ExpertCachePolicy,
+) -> ExpertLruCache {
     if budget_mb == 0 {
         return ExpertLruCache.disabled()
     }
@@ -487,7 +536,14 @@ pub fn ExpertLruCache.for_budget_mb(cfg: inkling.config.InklingConfig, budget_mb
     let budget_bytes: u64 = budget_mb * 1024 * 1024
     let n_slots: u64 = budget_bytes / slot_est
     let hint: u64 = if n_slots == 0 { 1 } else { n_slots }
-    ExpertLruCache.with_budget_bytes(budget_bytes, hint)
+    let lru = ExpertLruCache.with_budget_bytes(budget_bytes, hint)
+    lru.configure_policy(policy, cfg.num_hidden_layers, cfg.n_routed_experts)
+    lru
+}
+
+/// Creates a strictly byte-budgeted LRU cache for `budget_mb` MiB given the model's per-expert byte size.
+pub fn ExpertLruCache.for_budget_mb(cfg: inkling.config.InklingConfig, budget_mb: u64) -> ExpertLruCache {
+    ExpertLruCache.for_budget_mb_with_policy(cfg, budget_mb, inkling.config.ExpertCachePolicy.ClassLru)
 }
 
 @inline(always)
@@ -516,10 +572,46 @@ priv fn streamed_expert_payload_bytes(
     total
 }
 
+/// Returns the maximum number of experts of `(w13, w2)`'s actual format (NVFP4 or MXFP8) that can
+/// safely be pinned concurrently inside `lru` without exceeding `budget_bytes` or `max_slots`.
+pub fn ExpertLruCache.max_wave_for(
+    lru: ExpertLruCache,
+    w13: inkling.quant.ExpertWeights,
+    w2: inkling.quant.ExpertWeights,
+    max_want: u64,
+) -> u64 {
+    if max_want == 0 {
+        return 0
+    }
+    let cap: u64 = if lru.budget_bytes > 0 {
+        let needed: u64 = streamed_expert_payload_bytes(w13, w2)
+        if needed == 0 {
+            max_want
+        } else {
+            let fit: u64 = lru.budget_bytes / needed
+            if fit == 0 { 1 } else { fit }
+        }
+    } else if lru.max_slots == 0 {
+        1
+    } else {
+        lru.max_slots
+    }
+    if max_want < cap { max_want } else { cap }
+}
+
+/// Releases all wave pins on resident LRU slots so subsequent waves can evict them cleanly.
+pub fn ExpertLruCache.unpin_all(mut lru: ExpertLruCache) {
+    for i in 0u64..lru.slots.len() {
+        lru.slots[i].pinned = false
+    }
+}
+
 priv fn clear_slot_buffers(mut slot: ExpertLruSlot) {
     slot.valid = false
+    slot.pinned = false
     slot.key = 0
     slot.last_used = 0
+    slot.freq_class = 0
     slot.is_mxfp8 = false
     slot.alloc_bytes = 0
     slot.w13_w = std.bytes.Bytes.new()
@@ -528,19 +620,113 @@ priv fn clear_slot_buffers(mut slot: ExpertLruSlot) {
     slot.w2_s = std.bytes.Bytes.new()
 }
 
-/// Ensures `(layer_idx, expert_id)` is loaded in the strictly byte-bounded LRU pool, reading ONLY
-/// on a miss via positional `pread` (`read_range_into`). Returns its resident slot index.
-pub fn ExpertLruCache.ensure_expert(
+@inline(always)
+priv fn freq_to_class(score: f32) -> u8 {
+    if score < 1.5 { return 0u8 }
+    if score < 3.0 { return 1u8 }
+    if score < 6.0 { return 2u8 }
+    if score < 12.0 { return 3u8 }
+    if score < 24.0 { return 4u8 }
+    if score < 48.0 { return 5u8 }
+    if score < 96.0 { return 6u8 }
+    7u8
+}
+
+/// Updates the persistent decayed frequency score (`half_life = 128` tokens) for `(layer_idx, expert_id)`
+/// and returns its `ClassLRU` frequency class (`0..7`). Returns `0` when policy is pure `Lru`.
+priv fn ExpertLruCache.record_access_class(mut lru: ExpertLruCache, layer_idx: u64, expert_id: u64) -> u8 {
+    if lru.policy != inkling.config.ExpertCachePolicy.ClassLru || lru.n_experts_per_layer == 0 {
+        return 0u8
+    }
+    let eidx: u64 = layer_idx * lru.n_experts_per_layer + expert_id
+    if eidx >= lru.freq_scores.len() {
+        return 0u8
+    }
+    let cur: u64 = lru.cur_token_step
+    let prev: u64 = lru.last_decay_step[eidx]
+    let f: f32 = lru.freq_scores[eidx]
+    if cur > prev && f > 0.0 {
+        // Exact exponential decay with 128-token half-life: 0.5^(dt/128) = exp(dt * ln(0.5)/128).
+        let dt: f32 = (cur - prev).to_f32()
+        f = f * std.f32.exp(dt * (-0.0054152125f32))
+    }
+    f = f + 1.0
+    lru.freq_scores[eidx] = f
+    lru.last_decay_step[eidx] = cur
+    freq_to_class(f)
+}
+
+/// Selects the best unpinned eviction victim under the configured policy:
+/// - `ClassLru`: maximizes `evict_prio = (clock - last_used + 1) / 2^freq_class`
+/// - `Lru`: minimizes `last_used`
+priv fn ExpertLruCache.pick_victim(lru: ExpertLruCache, require_valid: bool) -> Option<u64> {
+    let victim_opt: Option<u64> = .None
+    if lru.policy == inkling.config.ExpertCachePolicy.ClassLru {
+        let best_prio: f64 = -1.0
+        for i in 0u64..lru.slots.len() {
+            if lru.slots[i].pinned { continue }
+            if require_valid && !lru.slots[i].valid { continue }
+            let age: u64 = if lru.clock >= lru.slots[i].last_used { (lru.clock - lru.slots[i].last_used) + 1 } else { 1 }
+            let cls: u64 = lru.slots[i].freq_class.to_u64()
+            let denom: f64 = (1u64 << (if cls < 8 { cls } else { 7 })).to_f64()
+            let prio: f64 = age.to_f64() / denom
+            if prio > best_prio {
+                best_prio = prio
+                victim_opt = .Some(i)
+            }
+        }
+    } else {
+        let oldest_t: u64 = 18_446_744_073_709_551_615u64
+        for i in 0u64..lru.slots.len() {
+            if lru.slots[i].pinned { continue }
+            if require_valid && !lru.slots[i].valid { continue }
+            if lru.slots[i].last_used < oldest_t {
+                oldest_t = lru.slots[i].last_used
+                victim_opt = .Some(i)
+            }
+        }
+    }
+    victim_opt
+}
+
+/// Internal unpinned helper used by unit tests; production wave loops use `ensure_expert_pinned`.
+priv fn ExpertLruCache.ensure_expert(
     mut lru: ExpertLruCache,
     layer_idx: u64,
     expert_id: u64,
     w13: inkling.quant.ExpertWeights,
     w2: inkling.quant.ExpertWeights,
 ) -> u64 needs { std.sys.Fs } fails { inkling.safetensors.StError } {
+    lru.ensure_expert_impl(layer_idx, expert_id, w13, w2, false)?
+}
+
+/// Ensures `(layer_idx, expert_id)` is loaded AND pins its slot (`pinned = true`) so subsequent
+/// loads in the same parallel execution wave can never evict or overwrite it before `unpin_all()`.
+pub fn ExpertLruCache.ensure_expert_pinned(
+    mut lru: ExpertLruCache,
+    layer_idx: u64,
+    expert_id: u64,
+    w13: inkling.quant.ExpertWeights,
+    w2: inkling.quant.ExpertWeights,
+) -> u64 needs { std.sys.Fs } fails { inkling.safetensors.StError } {
+    lru.ensure_expert_impl(layer_idx, expert_id, w13, w2, true)?
+}
+
+priv fn ExpertLruCache.ensure_expert_impl(
+    mut lru: ExpertLruCache,
+    layer_idx: u64,
+    expert_id: u64,
+    w13: inkling.quant.ExpertWeights,
+    w2: inkling.quant.ExpertWeights,
+    pin: bool,
+) -> u64 needs { std.sys.Fs } fails { inkling.safetensors.StError } {
     let key: u64 = expert_cache_key(layer_idx, expert_id)
     lru.clock += 1
+    let cls: u8 = lru.record_access_class(layer_idx, expert_id)
     if lru.key_to_slot.get_view(key) is .Some(sid) {
         lru.slots[sid].last_used = lru.clock
+        lru.slots[sid].freq_class = cls
+        if pin { lru.slots[sid].pinned = true }
         lru.hits += 1
         return sid
     }
@@ -556,18 +742,15 @@ pub fn ExpertLruCache.ensure_expert(
     let chosen_sid: Option<u64> = .None
 
     if lru.budget_bytes > 0 {
-        // Strict byte-budget mode: evict LRU entries until `allocated_bytes + needed <= budget_bytes`
-        // (reusing an identical-size victim slot in place with zero reallocation whenever possible!).
+        // Strict byte-budget mode: evict unpinned entries until `allocated_bytes + needed <= budget_bytes`
+        // (reusing an identical-size unpinned victim slot in place with zero reallocation whenever possible!).
         while lru.allocated_bytes + needed > lru.budget_bytes {
-            let victim_opt: Option<u64> = .None
-            let oldest_t: u64 = 18_446_744_073_709_551_615u64
-            for i in 0u64..lru.slots.len() {
-                if lru.slots[i].valid && lru.slots[i].last_used < oldest_t {
-                    oldest_t = lru.slots[i].last_used
-                    victim_opt = .Some(i)
+            let victim_opt = lru.pick_victim(true)
+            let .Some(victim) = victim_opt else {
+                fail inkling.safetensors.StError.BadHeader {
+                    msg: "no evictable unpinned LRU slots to fit $needed bytes within budget ${lru.budget_bytes} bytes (allocated=${lru.allocated_bytes})"
                 }
             }
-            let .Some(victim) = victim_opt else { break }
             let _ = lru.key_to_slot.remove(lru.slots[victim].key)
             // If victim has exact same payload size AND fits budget, reuse its buffers in-place (0 allocs!).
             if lru.slots[victim].alloc_bytes == needed && lru.allocated_bytes <= lru.budget_bytes {
@@ -583,7 +766,7 @@ pub fn ExpertLruCache.ensure_expert(
         if chosen_sid is .None {
             // Prefer reusing an empty slot so `lru.slots` stays compact.
             for i in 0u64..lru.slots.len() {
-                if !lru.slots[i].valid && lru.slots[i].alloc_bytes == 0 {
+                if !lru.slots[i].valid && !lru.slots[i].pinned && lru.slots[i].alloc_bytes == 0 {
                     chosen_sid = .Some(i)
                     break
                 }
@@ -593,8 +776,10 @@ pub fn ExpertLruCache.ensure_expert(
             let new_id: u64 = lru.slots.len()
             lru.slots.push(ExpertLruSlot {
                 valid: false,
+                pinned: false,
                 key: 0,
                 last_used: 0,
+                freq_class: 0,
                 is_mxfp8: false,
                 alloc_bytes: 0,
                 w13_w: std.bytes.Bytes.new(),
@@ -610,8 +795,10 @@ pub fn ExpertLruCache.ensure_expert(
             let new_id: u64 = lru.slots.len()
             lru.slots.push(ExpertLruSlot {
                 valid: false,
+                pinned: false,
                 key: 0,
                 last_used: 0,
+                freq_class: 0,
                 is_mxfp8: false,
                 alloc_bytes: 0,
                 w13_w: std.bytes.Bytes.new(),
@@ -621,12 +808,10 @@ pub fn ExpertLruCache.ensure_expert(
             })
             chosen_sid = .Some(new_id)
         } else {
-            let victim: u64 = 0
-            let oldest_t: u64 = lru.slots[0].last_used
-            for i in 1u64..lru.slots.len() {
-                if lru.slots[i].last_used < oldest_t {
-                    oldest_t = lru.slots[i].last_used
-                    victim = i
+            let victim_opt = lru.pick_victim(false)
+            let .Some(victim) = victim_opt else {
+                fail inkling.safetensors.StError.BadHeader {
+                    msg: "all ${lru.slots.len()} LRU slots are pinned; cannot evict for expert $expert_id"
                 }
             }
             if lru.slots[victim].valid {
@@ -649,41 +834,66 @@ pub fn ExpertLruCache.ensure_expert(
 
     let prev_alloc: u64 = lru.slots[sid].alloc_bytes
     let is_mx: bool = false
-    match w13 {
-        .DiskStreamed {
-            is_mxfp8, shard_path_w, w_base_off, w_expert_bytes,
-            shard_path_s, s_base_off, s_expert_bytes, ..
-        } => {
-            is_mx = is_mxfp8
-            inkling.safetensors.read_range_into(
-                shard_path_w, w_base_off + expert_id * w_expert_bytes, w_expert_bytes,
-                mut lru.slots[sid].w13_w,
-            )?
-            inkling.safetensors.read_range_into(
-                shard_path_s, s_base_off + expert_id * s_expert_bytes, s_expert_bytes,
-                mut lru.slots[sid].w13_s,
-            )?
-            lru.bytes_read += w_expert_bytes + s_expert_bytes
+    let read_bytes: u64 = 0
+    try {
+        let p0: str = ""
+        let o0: u64 = 0
+        let l0: u64 = 0
+        let p1: str = ""
+        let o1: u64 = 0
+        let l1: u64 = 0
+        let p2: str = ""
+        let o2: u64 = 0
+        let l2: u64 = 0
+        let p3: str = ""
+        let o3: u64 = 0
+        let l3: u64 = 0
+        match w13 {
+            .DiskStreamed {
+                is_mxfp8, shard_path_w, w_base_off, w_expert_bytes,
+                shard_path_s, s_base_off, s_expert_bytes, ..
+            } => {
+                is_mx = is_mxfp8
+                p0 = shard_path_w
+                o0 = w_base_off + expert_id * w_expert_bytes
+                l0 = w_expert_bytes
+                p1 = shard_path_s
+                o1 = s_base_off + expert_id * s_expert_bytes
+                l1 = s_expert_bytes
+                read_bytes += w_expert_bytes + s_expert_bytes
+            }
+            _ => {}
         }
-        _ => {}
-    }
-    match w2 {
-        .DiskStreamed {
-            shard_path_w, w_base_off, w_expert_bytes,
-            shard_path_s, s_base_off, s_expert_bytes, ..
-        } => {
-            inkling.safetensors.read_range_into(
-                shard_path_w, w_base_off + expert_id * w_expert_bytes, w_expert_bytes,
-                mut lru.slots[sid].w2_w,
-            )?
-            inkling.safetensors.read_range_into(
-                shard_path_s, s_base_off + expert_id * s_expert_bytes, s_expert_bytes,
-                mut lru.slots[sid].w2_s,
-            )?
-            lru.bytes_read += w_expert_bytes + s_expert_bytes
+        match w2 {
+            .DiskStreamed {
+                shard_path_w, w_base_off, w_expert_bytes,
+                shard_path_s, s_base_off, s_expert_bytes, ..
+            } => {
+                p2 = shard_path_w
+                o2 = w_base_off + expert_id * w_expert_bytes
+                l2 = w_expert_bytes
+                p3 = shard_path_s
+                o3 = s_base_off + expert_id * s_expert_bytes
+                l3 = s_expert_bytes
+                read_bytes += w_expert_bytes + s_expert_bytes
+            }
+            _ => {}
         }
-        _ => {}
+        inkling.safetensors.read_4_ranges_into(
+            p0, o0, l0, mut lru.slots[sid].w13_w,
+            p1, o1, l1, mut lru.slots[sid].w13_s,
+            p2, o2, l2, mut lru.slots[sid].w2_w,
+            p3, o3, l3, mut lru.slots[sid].w2_s,
+        )?
+    } catch {
+        e => {
+            // Release slot buffers on I/O failure so a reused victim never leaks zombie bytes out of budget!
+            lru.allocated_bytes -= lru.slots[sid].alloc_bytes
+            clear_slot_buffers(mut lru.slots[sid])
+            fail e
+        }
     }
+    lru.bytes_read += read_bytes
 
     if prev_alloc != needed {
         lru.allocated_bytes = lru.allocated_bytes - prev_alloc + needed
@@ -694,11 +904,38 @@ pub fn ExpertLruCache.ensure_expert(
     }
 
     lru.slots[sid].valid = true
+    lru.slots[sid].pinned = pin
     lru.slots[sid].key = key
     lru.slots[sid].last_used = lru.clock
+    lru.slots[sid].freq_class = cls
     lru.slots[sid].is_mxfp8 = is_mx
     lru.key_to_slot.insert(key, sid)
     sid
+}
+
+/// One MoE layer visit's top-k routing decision recorded when `--trace-routing` is enabled.
+pub struct RoutingTraceRow {
+    pub step: u64
+    pub pass_idx: u64
+    pub visit: u64
+    pub layer_idx: u64
+    pub is_mxfp8: bool
+    pub top_k: u64
+    pub experts: [u64; 8]
+    pub weights: [f32; 8]
+}
+
+/// Per-token hidden-state convergence metrics across loop passes (recorded when `--probe-passes` is enabled).
+pub struct PassProbeRow {
+    pub step: u64
+    pub tok_id: u64
+    pub cos_h12: f32
+    pub cos_h23: f32
+    pub rel_d12: f32
+    pub rel_d23: f32
+    pub norm_h1: f32
+    pub norm_h2: f32
+    pub norm_h3: f32
 }
 
 /// Full 48-visit (or 24-layer shared-KV / variable-loop `24 + 12*(P-1)`) cache for Inkling 2 Mini.
@@ -709,6 +946,10 @@ pub struct ModelCache {
     pub kv_caches: Vec<VisitKVCache>
     pub conv_states: Vec<VisitConvState>
     pub expert_lru: ExpertLruCache
+    pub trace_routing: bool
+    pub routing_trace: Vec<RoutingTraceRow>
+    pub probe_passes: bool
+    pub pass_probes: Vec<PassProbeRow>
 }
 
 pub fn ModelCache.new(
@@ -742,7 +983,41 @@ pub fn ModelCache.new(
         kv_caches,
         conv_states,
         expert_lru: ExpertLruCache.disabled(),
+        trace_routing: false,
+        routing_trace: [],
+        probe_passes: false,
+        pass_probes: [],
     }
+}
+
+/// Records one MoE routing decision into `c.routing_trace` (called only when `c.trace_routing == true`).
+pub fn ModelCache.record_route(
+    mut c: ModelCache,
+    step: u64,
+    pass_idx: u64,
+    visit: u64,
+    layer_idx: u64,
+    is_mxfp8: bool,
+    indices: [u64],
+    weights: [f32],
+) {
+    let k: u64 = if indices.len() < 8 { indices.len() } else { 8 }
+    let exps: [u64; 8] = [0; 8]
+    let wts: [f32; 8] = [0.0; 8]
+    for i in 0u64..k {
+        exps[i] = indices[i]
+        wts[i] = weights[i]
+    }
+    c.routing_trace.push(RoutingTraceRow {
+        step,
+        pass_idx,
+        visit,
+        layer_idx,
+        is_mxfp8,
+        top_k: k,
+        experts: exps,
+        weights: wts,
+    })
 }
 
 /// Returns total live KV cache payload bytes across all allocated visits/layers.
@@ -762,6 +1037,8 @@ pub fn ModelCache.reset(mut c: ModelCache) {
     for i in 0u64..c.conv_states.len() {
         c.conv_states[i].reset()
     }
+    c.routing_trace.clear()
+    c.pass_probes.clear()
 }
 
 /// Delta-slot snapshot of ONLY the `<= batch_len` sliding ring slots about to be overwritten
@@ -1225,6 +1502,67 @@ test "ExpertLruCache strictly enforces byte budget across mixed NVFP4 and MXFP8 
             _ => true
         }
         assert too_big_err
+
+        // Pinned slots must NEVER be evicted; attempting to exceed budget with pinned slots must fail loudly!
+        let pin_lru = ExpertLruCache.with_budget_bytes(300, 3)
+        assert pin_lru.max_wave_for(nv_w13, nv_w2, 4) == 3
+        assert pin_lru.max_wave_for(mx_w13, mx_w2, 4) == 1
+        let s0 = pin_lru.ensure_expert_pinned(0, 0, nv_w13, nv_w2)?
+        let s1 = pin_lru.ensure_expert_pinned(0, 1, nv_w13, nv_w2)?
+        let s2 = pin_lru.ensure_expert_pinned(0, 2, nv_w13, nv_w2)?
+        let pin_overflow_err: bool = try {
+            let _ = pin_lru.ensure_expert_pinned(0, 3, nv_w13, nv_w2)?
+            false
+        } catch {
+            _ => true
+        }
+        assert pin_overflow_err
+        assert pin_lru.slots[s0].valid && pin_lru.slots[s1].valid && pin_lru.slots[s2].valid
+        assert pin_lru.allocated_bytes == 300
+        pin_lru.unpin_all()
+
+        // Truncated file failure on an in-place victim reuse must NOT leak zombie bytes out of budget!
+        let f_trunc: str = "/nvfp4_trunc.bin"
+        std.sys.Fs.write(f_trunc, Vec.filled(10, 0x33u8))?
+        let bad_w13 = inkling.quant.ExpertWeights.DiskStreamed {
+            num_experts: 8, rows: 10, cols: 10, interleaved: true, is_mxfp8: false,
+            shard_path_w: f_trunc.clone(), w_base_off: 0, w_expert_bytes: 50,
+            shard_path_s: f_trunc.clone(), s_base_off: 400, s_expert_bytes: 10,
+            global_scale: Vec.filled(8, 1.0f32),
+        }
+        let io_failed: bool = try {
+            let _ = pin_lru.ensure_expert(2, 0, bad_w13, nv_w2)?
+            false
+        } catch {
+            _ => true
+        }
+        assert io_failed
+        // Evicted victim (100 B) was released cleanly -> 200 B allocated, and loading a valid expert fits cleanly!
+        assert pin_lru.allocated_bytes == 200
+        let _ = pin_lru.ensure_expert(0, 3, nv_w13, nv_w2)?
+        assert pin_lru.allocated_bytes == 300
+        assert pin_lru.peak_allocated_bytes <= 300
+
+        // ClassLRU must protect hot high-class experts over cold one-hit wonders (unlike pure LRU)!
+        let clru = ExpertLruCache.with_budget_bytes(200, 2)
+        clru.configure_policy(inkling.config.ExpertCachePolicy.ClassLru, 2, 8)
+        // Build frequency for expert (0, 0) up into class 4 (>=12 hits)
+        for step in 0u64..15u64 {
+            clru.set_token_step(step)
+            let _ = clru.ensure_expert(0, 0, nv_w13, nv_w2)?
+        }
+        // Now touch cold 1-hit wonder (0, 1) more recently than (0, 0)
+        clru.set_token_step(16)
+        let _ = clru.ensure_expert(0, 1, nv_w13, nv_w2)?
+        // Loading (0, 2) must evict cold (0, 1), NOT hot (0, 0)!
+        clru.set_token_step(17)
+        let _ = clru.ensure_expert(0, 2, nv_w13, nv_w2)?
+        let hits_before: u64 = clru.hits
+        let _ = clru.ensure_expert(0, 0, nv_w13, nv_w2)?
+        assert clru.hits == hits_before + 1
+        assert clru.allocated_bytes == 200
+        assert clru.peak_allocated_bytes <= 200
     }
 }
+
 

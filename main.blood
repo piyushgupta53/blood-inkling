@@ -174,9 +174,9 @@ priv fn parse_test_ids(json_text: str) -> Vec<u64> {
 // Subcommand 1: `parity <ref_dir>` (Strict Numerical Parity vs PyTorch)
 // ============================================================================
 
-/// Compares `got` vs `expected` logits (`[seq_len, v_len]`), ALWAYS failing on NaN/Inf/length mismatch
-/// or negative cosine similarity. When `hard_tol_fail == true`, also enforces
-/// `max_abs <= max_abs_tol && cos_sim >= min_cos && (!require_top1 || top1_ok == seq_len)`.
+/// Compares `got` vs `expected` logits (`[seq_len, v_len]`), ALWAYS failing on NaN/Inf, length
+/// mismatch, degenerate zero-norm outputs, or non-positive cosine similarity. When
+/// `hard_tol_fail == true`, also enforces `max_abs <= max_abs_tol && cos_sim >= min_cos && top1_ok >= min_top1_ok`.
 priv fn compare_logits_and_report(
     label: str,
     got: [f32],
@@ -185,7 +185,7 @@ priv fn compare_logits_and_report(
     v_len: u64,
     max_abs_tol: f32,
     min_cos: f64,
-    require_top1: bool,
+    min_top1_ok: u64,
     hard_tol_fail: bool,
 ) -> bool needs { std.sys.Stdio } {
     let n: u64 = seq_len * v_len
@@ -217,9 +217,13 @@ priv fn compare_logits_and_report(
         eprintln("  [FAIL] $label: detected $non_finite NaN/Inf logits!")
         return false
     }
-    let mean_abs: f64 = sum_abs / n.to_f64()
     let denom: f64 = std.f64.sqrt(norm_g) * std.f64.sqrt(norm_e)
-    let cos_sim: f64 = if denom > 0.0 { dot_ge / denom } else { 0.0 }
+    if norm_g == 0.0 || norm_e == 0.0 || denom <= 0.0 {
+        eprintln("  [FAIL] $label: degenerate zero-norm logits!")
+        return false
+    }
+    let mean_abs: f64 = sum_abs / n.to_f64()
+    let cos_sim: f64 = dot_ge / denom
 
     let top1_ok: u64 = 0
     for t in 0u64..seq_len {
@@ -233,11 +237,11 @@ priv fn compare_logits_and_report(
     let e5 = top5_ids(expected[last_off..(last_off + v_len)])
     let within_tol: bool = max_abs <= max_abs_tol
         && cos_sim >= min_cos
-        && (!require_top1 || top1_ok == seq_len)
+        && top1_ok >= min_top1_ok
     let passed: bool = if hard_tol_fail {
         within_tol
     } else {
-        cos_sim >= 0.0
+        cos_sim > 0.0
     }
     let status: str = if within_tol {
         if hard_tol_fail { "PASS" } else { "QUANT-PASS" }
@@ -247,16 +251,52 @@ priv fn compare_logits_and_report(
         "FAIL"
     }
     println("  [$status] $label:")
-    println("         max_abs=${fmt_sci(max_abs.to_f64())} (tol=${fmt_sci(max_abs_tol.to_f64())})  mean_abs=${fmt_sci(mean_abs)}  cos=${fmt_fixed(cos_sim, 6)}  top1=$top1_ok/$seq_len")
-    println("         last-tok top5 Blood=[${g5[0]}, ${g5[1]}, ${g5[2]}, ${g5[3]}, ${g5[4]}]  PyTorch=[${e5[0]}, ${e5[1]}, ${e5[2]}, ${e5[3]}, ${e5[4]}]")
+    println("         max_abs=${fmt_sci(max_abs.to_f64())} (tol=${fmt_sci(max_abs_tol.to_f64())})  mean_abs=${fmt_sci(mean_abs)}  cos=${fmt_fixed(cos_sim, 6)} (min=${fmt_fixed(min_cos, 4)})  top1=$top1_ok/$seq_len (min=$min_top1_ok)")
+    println("         last-tok top5 Blood=[${g5[0]}, ${g5[1]}, ${g5[2]}, ${g5[3]}, ${g5[4]}]  Ref=[${e5[0]}, ${e5[1]}, ${e5[2]}, ${e5[3]}, ${e5[4]}]")
     passed
 }
 
-priv fn quantize_model_in_memory(src: inkling.model.Inkling2Model, quant_experts: bool, quant_dense: bool) -> inkling.model.Inkling2Model {
+priv fn quant_dense_matrix(dm: inkling.quant.DenseMatrix, target: inkling.config.QuantKind) -> inkling.quant.DenseMatrix {
+    match (dm, target) {
+        (.F32 { rows, cols, data }, .Q8_32) => {
+            if cols % 32 == 0 { inkling.quant.quantize_dense_q8_32(data.view_of(), rows, cols) } else { dm.clone() }
+        }
+        (.F32 { rows, cols, data }, .Q4_32) => {
+            if cols % 32 == 0 { inkling.quant.quantize_dense_q4_32(data.view_of(), rows, cols) } else { dm.clone() }
+        }
+        _ => dm.clone(),
+    }
+}
+
+priv fn quant_msg_gate(
+    g_opt: Option<inkling.model.MessageGateWeights>,
+    gate_q: inkling.config.QuantKind,
+) -> Option<inkling.model.MessageGateWeights> {
+    match g_opt {
+        .Some(g) => .Some(inkling.model.MessageGateWeights {
+            down_proj: quant_dense_matrix(g.down_proj, gate_q),
+            forget_proj: quant_dense_matrix(g.forget_proj, gate_q),
+            gain_proj: quant_dense_matrix(g.gain_proj, gate_q),
+        }),
+        .None => .None,
+    }
+}
+
+priv fn quantize_model_in_memory(
+    src: inkling.model.Inkling2Model,
+    quant_experts: bool,
+    dense_quant: inkling.config.QuantKind,
+    lm_head_quant: inkling.config.QuantKind,
+) -> inkling.model.Inkling2Model {
     let cfg = src.cfg
     let h: u64 = cfg.hidden_size
     let inter: u64 = cfg.intermediate_size
     let n_exp: u64 = cfg.n_routed_experts
+    let gate_q: inkling.config.QuantKind = match dense_quant {
+        .F32 => inkling.config.QuantKind.F32
+        .BF16 => inkling.config.QuantKind.F32
+        _ => if cfg.gate_rank >= 32 && (cfg.gate_rank % 32) == 0 { inkling.config.QuantKind.Q8_32 } else { inkling.config.QuantKind.F32 }
+    }
     let layers: Vec<inkling.model.DecoderLayerWeights> = Vec.with_capacity<inkling.model.DecoderLayerWeights>(src.layers.len())
     for l_idx in 0u64..src.layers.len() {
         let sl = src.layers[l_idx]
@@ -299,14 +339,14 @@ priv fn quantize_model_in_memory(src: inkling.model.Inkling2Model, quant_experts
             k_input_norm: sl.k_input_norm.clone(),
             v_input_norm: sl.v_input_norm.clone(),
             post_attn_norm: sl.post_attn_norm.clone(),
-            q_gate: sl.q_gate.clone(),
-            k_gate: sl.k_gate.clone(),
-            v_gate: sl.v_gate.clone(),
-            mlp_gate: sl.mlp_gate.clone(),
-            qgrs_proj: if quant_dense { quant_dense_to_q8(sl.qgrs_proj) } else { sl.qgrs_proj.clone() },
-            k_proj: if quant_dense { quant_dense_to_q8(sl.k_proj) } else { sl.k_proj.clone() },
-            v_proj: if quant_dense { quant_dense_to_q8(sl.v_proj) } else { sl.v_proj.clone() },
-            o_proj: if quant_dense { quant_dense_to_q8(sl.o_proj) } else { sl.o_proj.clone() },
+            q_gate: quant_msg_gate(sl.q_gate, gate_q),
+            k_gate: quant_msg_gate(sl.k_gate, gate_q),
+            v_gate: quant_msg_gate(sl.v_gate, gate_q),
+            mlp_gate: quant_msg_gate(sl.mlp_gate, gate_q),
+            qgrs_proj: quant_dense_matrix(sl.qgrs_proj, dense_quant),
+            k_proj: quant_dense_matrix(sl.k_proj, dense_quant),
+            v_proj: quant_dense_matrix(sl.v_proj, dense_quant),
+            o_proj: quant_dense_matrix(sl.o_proj, dense_quant),
             q_clip_scale: sl.q_clip_scale.clone(),
             rel_clip_scale: sl.rel_clip_scale.clone(),
             rel_proj_t: sl.rel_proj_t.clone(),
@@ -331,15 +371,205 @@ priv fn quantize_model_in_memory(src: inkling.model.Inkling2Model, quant_experts
         message_queries: src.message_queries.clone(),
         final_res_query: src.final_res_query.clone(),
         final_norm: src.final_norm.clone(),
-        lm_head: if quant_dense { quant_dense_to_q8(src.lm_head) } else { src.lm_head.clone() },
+        lm_head: quant_dense_matrix(src.lm_head, lm_head_quant),
     }
 }
 
-priv fn quant_dense_to_q8(dm: inkling.quant.DenseMatrix) -> inkling.quant.DenseMatrix {
-    match dm {
-        .F32 { rows, cols, data } => inkling.quant.quantize_dense_q8_32(data.view_of(), rows, cols),
-        _ => dm.clone(),
+/// Builds a mixed NVFP4 + MXFP8 `.DiskStreamed` copy of `src` backed by a single binary shard
+/// file at `shard_path`, returning `(stream_model, nvfp4_expert_bytes, mxfp8_expert_bytes)`.
+priv fn build_streamed_parity_model(
+    src: inkling.model.Inkling2Model,
+    shard_path: str,
+) -> (inkling.model.Inkling2Model, u64, u64) needs { std.sys.Fs } fails { inkling.safetensors.StError } {
+    let cfg = src.cfg
+    let h: u64 = cfg.hidden_size
+    let inter: u64 = cfg.intermediate_size
+    let n_exp: u64 = cfg.n_routed_experts
+    let blob = std.bytes.Bytes.new()
+    let nv_bytes: u64 = 0
+    let mx_bytes: u64 = 0
+    let layers: Vec<inkling.model.DecoderLayerWeights> = Vec.with_capacity<inkling.model.DecoderLayerWeights>(src.layers.len())
+
+    for l_idx in 0u64..src.layers.len() {
+        let sl = src.layers[l_idx]
+        let is_mxfp8: bool = l_idx + 2 >= src.layers.len()
+        let (w13_d, w2_d) = match (sl.experts_w13, sl.experts_w2) {
+            (.F32 { data: d13, .. }, .F32 { data: d2, .. }) => {
+                if !is_mxfp8 {
+                    let q13 = inkling.quant.quantize_experts_nvfp4(d13.view_of(), n_exp, 2 * inter, h, false)
+                    let q2 = inkling.quant.quantize_experts_nvfp4(d2.view_of(), n_exp, h, inter, false)
+                    let (op13, ep13, os13, es13, g13) = match q13 {
+                        .NVFP4 { packed, scales, global_scale, .. } => {
+                            let op: u64 = blob.len()
+                            blob.push_bytes(packed.view_of())
+                            let os: u64 = blob.len()
+                            blob.push_bytes(scales.view_of())
+                            (op, packed.len() / n_exp, os, scales.len() / n_exp, global_scale.clone())
+                        }
+                        _ => (0u64, 0u64, 0u64, 0u64, Vec.with_capacity<f32>(0))
+                    }
+                    let (op2, ep2, os2, es2, g2) = match q2 {
+                        .NVFP4 { packed, scales, global_scale, .. } => {
+                            let op: u64 = blob.len()
+                            blob.push_bytes(packed.view_of())
+                            let os: u64 = blob.len()
+                            blob.push_bytes(scales.view_of())
+                            (op, packed.len() / n_exp, os, scales.len() / n_exp, global_scale.clone())
+                        }
+                        _ => (0u64, 0u64, 0u64, 0u64, Vec.with_capacity<f32>(0))
+                    }
+                    nv_bytes = ep13 + es13 + ep2 + es2
+                    (
+                        inkling.quant.ExpertWeights.DiskStreamed {
+                            num_experts: n_exp, rows: 2 * inter, cols: h, interleaved: false, is_mxfp8: false,
+                            shard_path_w: shard_path.clone(), w_base_off: op13, w_expert_bytes: ep13,
+                            shard_path_s: shard_path.clone(), s_base_off: os13, s_expert_bytes: es13,
+                            global_scale: g13,
+                        },
+                        inkling.quant.ExpertWeights.DiskStreamed {
+                            num_experts: n_exp, rows: h, cols: inter, interleaved: false, is_mxfp8: false,
+                            shard_path_w: shard_path.clone(), w_base_off: op2, w_expert_bytes: ep2,
+                            shard_path_s: shard_path.clone(), s_base_off: os2, s_expert_bytes: es2,
+                            global_scale: g2,
+                        },
+                    )
+                } else {
+                    let q13 = inkling.quant.quantize_experts_mxfp8(d13.view_of(), n_exp, 2 * inter, h, false)
+                    let q2 = inkling.quant.quantize_experts_mxfp8(d2.view_of(), n_exp, h, inter, false)
+                    let (op13, ep13, os13, es13) = match q13 {
+                        .MXFP8 { data, scales, .. } => {
+                            let op: u64 = blob.len()
+                            blob.push_bytes(data.view_of())
+                            let os: u64 = blob.len()
+                            blob.push_bytes(scales.view_of())
+                            (op, data.len() / n_exp, os, scales.len() / n_exp)
+                        }
+                        _ => (0u64, 0u64, 0u64, 0u64)
+                    }
+                    let (op2, ep2, os2, es2) = match q2 {
+                        .MXFP8 { data, scales, .. } => {
+                            let op: u64 = blob.len()
+                            blob.push_bytes(data.view_of())
+                            let os: u64 = blob.len()
+                            blob.push_bytes(scales.view_of())
+                            (op, data.len() / n_exp, os, scales.len() / n_exp)
+                        }
+                        _ => (0u64, 0u64, 0u64, 0u64)
+                    }
+                    mx_bytes = ep13 + es13 + ep2 + es2
+                    (
+                        inkling.quant.ExpertWeights.DiskStreamed {
+                            num_experts: n_exp, rows: 2 * inter, cols: h, interleaved: false, is_mxfp8: true,
+                            shard_path_w: shard_path.clone(), w_base_off: op13, w_expert_bytes: ep13,
+                            shard_path_s: shard_path.clone(), s_base_off: os13, s_expert_bytes: es13,
+                            global_scale: [],
+                        },
+                        inkling.quant.ExpertWeights.DiskStreamed {
+                            num_experts: n_exp, rows: h, cols: inter, interleaved: false, is_mxfp8: true,
+                            shard_path_w: shard_path.clone(), w_base_off: op2, w_expert_bytes: ep2,
+                            shard_path_s: shard_path.clone(), s_base_off: os2, s_expert_bytes: es2,
+                            global_scale: [],
+                        },
+                    )
+                }
+            }
+            _ => (sl.experts_w13.clone(), sl.experts_w2.clone()),
+        }
+        layers.push(inkling.model.DecoderLayerWeights {
+            layer_idx: sl.layer_idx,
+            is_sliding: sl.is_sliding,
+            is_loop: sl.is_loop,
+            is_block_boundary: sl.is_block_boundary,
+            rel_extent: sl.rel_extent,
+            attn_res_query: sl.attn_res_query.clone(),
+            mlp_res_query: sl.mlp_res_query.clone(),
+            q_input_norm: sl.q_input_norm.clone(),
+            k_input_norm: sl.k_input_norm.clone(),
+            v_input_norm: sl.v_input_norm.clone(),
+            post_attn_norm: sl.post_attn_norm.clone(),
+            q_gate: sl.q_gate.clone(),
+            k_gate: sl.k_gate.clone(),
+            v_gate: sl.v_gate.clone(),
+            mlp_gate: sl.mlp_gate.clone(),
+            qgrs_proj: sl.qgrs_proj.clone(),
+            k_proj: sl.k_proj.clone(),
+            v_proj: sl.v_proj.clone(),
+            o_proj: sl.o_proj.clone(),
+            q_clip_scale: sl.q_clip_scale.clone(),
+            rel_clip_scale: sl.rel_clip_scale.clone(),
+            rel_proj_t: sl.rel_proj_t.clone(),
+            k_conv_w: sl.k_conv_w.clone(),
+            v_conv_w: sl.v_conv_w.clone(),
+            k_conv_dyn_proj: sl.k_conv_dyn_proj.clone(),
+            v_conv_dyn_proj: sl.v_conv_dyn_proj.clone(),
+            post_attn_conv_w: sl.post_attn_conv_w.clone(),
+            post_mlp_conv_w: sl.post_mlp_conv_w.clone(),
+            router_weight: sl.router_weight.clone(),
+            router_bias: sl.router_bias.clone(),
+            experts_w13: w13_d,
+            experts_w2: w2_d,
+        })
     }
+    std.sys.Fs.write(shard_path, std.bytes.Bytes.into_vec(move blob)) catch {
+        _ => fail inkling.safetensors.StError.Io { msg: "failed writing streamed parity shard $shard_path" }
+    }
+    let sm = inkling.model.Inkling2Model {
+        cfg: cfg.clone(),
+        tables: inkling.quant.QuantTables.build(),
+        embed_tokens: src.embed_tokens.clone(),
+        embed_norm: src.embed_norm.clone(),
+        layers,
+        message_queries: src.message_queries.clone(),
+        final_res_query: src.final_res_query.clone(),
+        final_norm: src.final_norm.clone(),
+        lm_head: src.lm_head.clone(),
+    }
+    (sm, nv_bytes, mx_bytes)
+}
+
+priv fn run_seq_logits(
+    m: inkling.model.Inkling2Model,
+    test_ids: [u64],
+    passes: u64,
+    kv_quant: inkling.config.KvQuant,
+    share_kv: bool,
+    rt: inkling.config.RuntimeConfig,
+    mut arena: inkling.cache.ScratchArena,
+) -> Vec<f32> needs { std.tasks.Tasks } {
+    let seq_len: u64 = test_ids.len()
+    let v_len: u64 = m.cfg.unpadded_vocab_size
+    let cache = inkling.cache.ModelCache.new(m.cfg, passes, kv_quant, share_kv, seq_len + 8)
+    let got: Vec<f32> = Vec.filled(seq_len * v_len, 0.0f32)
+    for t in 0u64..seq_len {
+        m.forward_token(test_ids[t], rt, true, false, mut cache, mut arena)
+        for v in 0u64..v_len { got[t * v_len + v] = arena.logits[v] }
+    }
+    got
+}
+
+priv fn run_batch8_logits(
+    m: inkling.model.Inkling2Model,
+    test_ids: [u64],
+    passes: u64,
+    kv_quant: inkling.config.KvQuant,
+    share_kv: bool,
+    rt: inkling.config.RuntimeConfig,
+    mut arena: inkling.cache.ScratchArena,
+) -> Vec<f32> needs { std.tasks.Tasks } {
+    let seq_len: u64 = test_ids.len()
+    let v_len: u64 = m.cfg.unpadded_vocab_size
+    let cache = inkling.cache.ModelCache.new(m.cfg, passes, kv_quant, share_kv, seq_len + 8)
+    let got: Vec<f32> = Vec.filled(seq_len * v_len, 0.0f32)
+    let pos: u64 = 0
+    while pos < seq_len {
+        let chunk: u64 = if seq_len - pos < 8 { seq_len - pos } else { 8 }
+        let chunk_logits = m.forward_batch_verify(test_ids[pos..(pos + chunk)], rt, true, false, mut cache, mut arena)
+        for t in 0u64..chunk {
+            for v in 0u64..v_len { got[(pos + t) * v_len + v] = chunk_logits[t * v_len + v] }
+        }
+        pos += chunk
+    }
+    got
 }
 
 priv fn cmd_parity(ref_dir: str, strict_quant: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
@@ -392,6 +622,8 @@ priv fn cmd_parity(ref_dir: str, strict_quant: bool) -> u8 needs { std.sys.Stdio
     let rt_exact = inkling.config.RuntimeConfig.exact_f32()
     let arena = inkling.cache.ScratchArena.new(cfg)
     let all_ok: bool = true
+    let q_min_top1_high: u64 = if seq_len >= 2 { seq_len - 1 } else { seq_len }
+    let q_min_top1_q4: u64 = (seq_len * 2) / 3
 
     // 1. Strict exact F32 checks for passes = 1, 2, 3 against PyTorch reference
     let pass_list: [u64; 3] = [1, 2, 3]
@@ -407,15 +639,10 @@ priv fn cmd_parity(ref_dir: str, strict_quant: bool) -> u8 needs { std.sys.Stdio
                 return 1u8
             }
         }
-        let cache = inkling.cache.ModelCache.new(cfg, passes, inkling.config.KvQuant.F32, false, seq_len + 8)
-        let got: Vec<f32> = Vec.filled(seq_len * v_len, 0.0f32)
-        for t in 0u64..seq_len {
-            model.forward_token(test_ids[t], rt_exact, true, false, mut cache, mut arena)
-            for v in 0u64..v_len { got[t * v_len + v] = arena.logits[v] }
-        }
+        let got = run_seq_logits(model, test_ids.view_of(), passes, inkling.config.KvQuant.F32, false, rt_exact, mut arena)
         if !compare_logits_and_report(
             "Exact F32 incremental decode (passes=$passes)",
-            got.view_of(), expected.view_of(), seq_len, v_len, pass_tols[pi], 0.999999, true, true,
+            got.view_of(), expected.view_of(), seq_len, v_len, pass_tols[pi], 0.999999, seq_len, true,
         ) {
             all_ok = false
         }
@@ -430,108 +657,226 @@ priv fn cmd_parity(ref_dir: str, strict_quant: bool) -> u8 needs { std.sys.Stdio
             return 1u8
         }
     }
-    let cache_b = inkling.cache.ModelCache.new(cfg, 3, inkling.config.KvQuant.F32, false, seq_len + 8)
-    let got_b: Vec<f32> = Vec.filled(seq_len * v_len, 0.0f32)
-    let pos: u64 = 0
-    while pos < seq_len {
-        let chunk: u64 = if seq_len - pos < 8 { seq_len - pos } else { 8 }
-        let chunk_logits = model.forward_batch_verify(test_ids[pos..(pos + chunk)], rt_exact, true, false, mut cache_b, mut arena)
-        for t in 0u64..chunk {
-            for v in 0u64..v_len { got_b[(pos + t) * v_len + v] = chunk_logits[t * v_len + v] }
-        }
-        pos += chunk
-    }
+    let got_b = run_batch8_logits(model, test_ids.view_of(), 3, inkling.config.KvQuant.F32, false, rt_exact, mut arena)
     if !compare_logits_and_report(
-        "Coalesced Batch-8 Verify (passes=3)",
-        got_b.view_of(), expected_p3.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, true, true,
+        "Coalesced Batch-8 Verify F32 (passes=3)",
+        got_b.view_of(), expected_p3.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, seq_len, true,
     ) {
         all_ok = false
     }
 
-    // 3. Strict Native NVFP4 + MXFP8 checks against PyTorch dequantized ref_logits_nvfp4_p3.bin
-    let has_nv_ref: bool = try { std.sys.Fs.exists("$ref_dir/ref_logits_nvfp4_p3.bin")? } catch { _ => false }
-    if has_nv_ref {
-        let exp_nv_opt: Option<Vec<f32>> = try { .Some(read_f32_le_file("$ref_dir/ref_logits_nvfp4_p3.bin")?) } catch { _ => .None }
-        let expected_nv = match exp_nv_opt {
-            .Some(v) => v
-            .None => {
-                eprintln("ERROR: could not read $ref_dir/ref_logits_nvfp4_p3.bin")
-                return 1u8
+    // 3. Strict Shared-KV (`--share-kv`) sequential == Batch-8 consistency (verifies zero causal leak!)
+    let rt_shared = inkling.config.RuntimeConfig { share_loop_kv: true, ..rt_exact }
+    let got_sh_seq = run_seq_logits(model, test_ids.view_of(), 3, inkling.config.KvQuant.F32, true, rt_shared, mut arena)
+    let got_sh_bat = run_batch8_logits(model, test_ids.view_of(), 3, inkling.config.KvQuant.F32, true, rt_shared, mut arena)
+    if !compare_logits_and_report(
+        "Shared-KV (--share-kv) Sequential vs Batch-8 consistency",
+        got_sh_bat.view_of(), got_sh_seq.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, seq_len, true,
+    ) {
+        all_ok = false
+    }
+
+    // 4. Mandatory Native NVFP4 + MXFP8 checks against PyTorch dequantized ref_logits_nvfp4_p3.bin
+    // NEVER silently skip a missing NVFP4 reference file!
+    let nv_ref_path: str = "$ref_dir/ref_logits_nvfp4_p3.bin"
+    let exp_nv_opt: Option<Vec<f32>> = try { .Some(read_f32_le_file(nv_ref_path)?) } catch { _ => .None }
+    let expected_nv = match exp_nv_opt {
+        .Some(v) => v
+        .None => {
+            eprintln("ERROR: missing or unreadable required NVFP4+MXFP8 reference $nv_ref_path")
+            return 1u8
+        }
+    }
+    let nv_model = quantize_model_in_memory(model, true, inkling.config.QuantKind.F32, inkling.config.QuantKind.F32)
+
+    let got_nv = run_seq_logits(nv_model, test_ids.view_of(), 3, inkling.config.KvQuant.F32, false, rt_exact, mut arena)
+    if !compare_logits_and_report(
+        "Native NVFP4+MXFP8 Exact F32 vs PyTorch NVFP4+MXFP8",
+        got_nv.view_of(), expected_nv.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, seq_len, true,
+    ) {
+        all_ok = false
+    }
+
+    let rt_usdot = inkling.config.RuntimeConfig { fast_sdot: true, use_arm_sdot: false, use_fast_math: true, ..rt_exact }
+    let rt_arm = inkling.config.RuntimeConfig { fast_sdot: true, use_arm_sdot: true, use_fast_math: true, ..rt_exact }
+    let got_nu = run_seq_logits(nv_model, test_ids.view_of(), 3, inkling.config.KvQuant.F32, false, rt_usdot, mut arena)
+    if !compare_logits_and_report(
+        "Native NVFP4+MXFP8 x86 AVX2 madd vs PyTorch NVFP4+MXFP8",
+        got_nu.view_of(), expected_nv.view_of(), seq_len, v_len, 0.5f32, 0.985, q_min_top1_high, strict_quant,
+    ) {
+        all_ok = false
+    }
+
+    let got_na = run_seq_logits(nv_model, test_ids.view_of(), 3, inkling.config.KvQuant.F32, false, rt_arm, mut arena)
+    if !compare_logits_and_report(
+        "Native NVFP4+MXFP8 ARM64 NEON sdot vs PyTorch NVFP4+MXFP8",
+        got_na.view_of(), expected_nv.view_of(), seq_len, v_len, 0.5f32, 0.985, q_min_top1_high, strict_quant,
+    ) {
+        all_ok = false
+    }
+    if !compare_logits_and_report(
+        "Cross-ISA NVFP4+MXFP8 (ARM64 sdot vs x86 AVX2 madd)",
+        got_na.view_of(), got_nu.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, seq_len, true,
+    ) {
+        all_ok = false
+    }
+
+    // 4b. Coalesced Batch-8 Native NVFP4+MXFP8 SIMD (x86 & ARM64) vs single-token SIMD & PyTorch NVFP4+MXFP8
+    let got_nb_x = run_batch8_logits(nv_model, test_ids.view_of(), 3, inkling.config.KvQuant.F32, false, rt_usdot, mut arena)
+    let got_nb_a = run_batch8_logits(nv_model, test_ids.view_of(), 3, inkling.config.KvQuant.F32, false, rt_arm, mut arena)
+    if !compare_logits_and_report(
+        "Coalesced Batch-8 NVFP4+MXFP8 x86 AVX2 vs single-token AVX2",
+        got_nb_x.view_of(), got_nu.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, seq_len, true,
+    ) {
+        all_ok = false
+    }
+    if !compare_logits_and_report(
+        "Coalesced Batch-8 NVFP4+MXFP8 ARM64 sdot vs single-token ARM64",
+        got_nb_a.view_of(), got_na.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, seq_len, true,
+    ) {
+        all_ok = false
+    }
+
+    // 4c. Full-model SSD-Streamed NVFP4+MXFP8 under tight mixed-format LRU budget (forces MXFP8 wave eviction!)
+    let tmp_dir: str = "/tmp/inkling_parity_stream"
+    let _ = try std.sys.Fs.remove_tree(tmp_dir)
+    let dir_ok: bool = try { std.sys.Fs.make_dir_all(tmp_dir)?; true } catch { _ => false }
+    if !dir_ok {
+        eprintln("ERROR: could not create temp directory $tmp_dir for streaming parity")
+        return 1u8
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+    let shard_path: str = "$tmp_dir/parity_experts.bin"
+    let built_opt: Option<(inkling.model.Inkling2Model, u64, u64)> = try {
+        .Some(build_streamed_parity_model(model, shard_path)?)
+    } catch {
+        e => {
+            eprintln("ERROR: failed building streamed parity model: ${st_error_msg(e)}")
+            .None
+        }
+    }
+    let (stream_model, nv_exp_b, mx_exp_b) = match built_opt {
+        .Some(x) => x
+        .None => return 1u8
+    }
+    // Budget fits 2 NVFP4 experts (`max_slots = 2`) and ONLY 1 MXFP8 expert -> forces wave splitting & eviction!
+    let tight_budget: u64 = nv_exp_b * 2
+    let cache_st1 = inkling.cache.ModelCache.new(cfg, 3, inkling.config.KvQuant.F32, false, seq_len + 8)
+    cache_st1.expert_lru = inkling.cache.ExpertLruCache.with_budget_bytes(tight_budget, 2)
+    let got_st1: Vec<f32> = Vec.filled(seq_len * v_len, 0.0f32)
+    for t in 0u64..seq_len {
+        let ok: bool = try {
+            stream_model.forward_token_streaming(test_ids[t], rt_exact, true, false, mut cache_st1, mut arena)?
+            true
+        } catch {
+            e => {
+                eprintln("ERROR: streamed 1-tok parity failed at t=$t: ${st_error_msg(e)}")
+                false
             }
         }
-        let nv_model = quantize_model_in_memory(model, true, false)
-
-        let cache_nv = inkling.cache.ModelCache.new(cfg, 3, inkling.config.KvQuant.F32, false, seq_len + 8)
-        let got_nv: Vec<f32> = Vec.filled(seq_len * v_len, 0.0f32)
-        for t in 0u64..seq_len {
-            nv_model.forward_token(test_ids[t], rt_exact, true, false, mut cache_nv, mut arena)
-            for v in 0u64..v_len { got_nv[t * v_len + v] = arena.logits[v] }
-        }
-        if !compare_logits_and_report(
-            "Native NVFP4+MXFP8 Exact F32 vs PyTorch NVFP4+MXFP8",
-            got_nv.view_of(), expected_nv.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, true, true,
-        ) {
-            all_ok = false
-        }
-
-        // Quantized SIMD x86_64/AVX2 path (hard-fails on NaN/Inf/neg-cos, and on tol when --strict-quant)
-        let rt_usdot = inkling.config.RuntimeConfig { fast_sdot: true, use_arm_sdot: false, use_fast_math: true, ..rt_exact }
-        let cache_nu = inkling.cache.ModelCache.new(cfg, 3, inkling.config.KvQuant.F32, false, seq_len + 8)
-        let got_nu: Vec<f32> = Vec.filled(seq_len * v_len, 0.0f32)
-        for t in 0u64..seq_len {
-            nv_model.forward_token(test_ids[t], rt_usdot, true, false, mut cache_nu, mut arena)
-            for v in 0u64..v_len { got_nu[t * v_len + v] = arena.logits[v] }
-        }
-        if !compare_logits_and_report(
-            "Native NVFP4+MXFP8 swizzle+usdot SIMD vs PyTorch NVFP4+MXFP8",
-            got_nu.view_of(), expected_nv.view_of(), seq_len, v_len, 0.5f32, 0.985, false, strict_quant,
-        ) {
-            all_ok = false
-        }
-
-        // Quantized ARM64 NEON 128-bit sdot/usdot path
-        let rt_arm = inkling.config.RuntimeConfig { fast_sdot: true, use_arm_sdot: true, use_fast_math: true, ..rt_exact }
-        let cache_na = inkling.cache.ModelCache.new(cfg, 3, inkling.config.KvQuant.F32, false, seq_len + 8)
-        let got_na: Vec<f32> = Vec.filled(seq_len * v_len, 0.0f32)
-        for t in 0u64..seq_len {
-            nv_model.forward_token(test_ids[t], rt_arm, true, false, mut cache_na, mut arena)
-            for v in 0u64..v_len { got_na[t * v_len + v] = arena.logits[v] }
-        }
-        if !compare_logits_and_report(
-            "Native NVFP4+MXFP8 ARM64 NEON usdot vs PyTorch NVFP4+MXFP8",
-            got_na.view_of(), expected_nv.view_of(), seq_len, v_len, 0.5f32, 0.985, false, strict_quant,
-        ) {
-            all_ok = false
-        }
+        if !ok { return 1u8 }
+        for v in 0u64..v_len { got_st1[t * v_len + v] = arena.logits[v] }
     }
-
-    // 4. Q8_32 Dense + Q8 Full-KV accuracy vs FP32 PyTorch
-    let q8_dense_model = quantize_model_in_memory(model, false, true)
-    let rt_q8 = inkling.config.RuntimeConfig { kv_quant: inkling.config.KvQuant.Q8, ..rt_exact }
-    let cache_q8 = inkling.cache.ModelCache.new(cfg, 3, inkling.config.KvQuant.Q8, false, seq_len + 8)
-    let got_q8: Vec<f32> = Vec.filled(seq_len * v_len, 0.0f32)
-    for t in 0u64..seq_len {
-        q8_dense_model.forward_token(test_ids[t], rt_q8, true, false, mut cache_q8, mut arena)
-        for v in 0u64..v_len { got_q8[t * v_len + v] = arena.logits[v] }
+    if cache_st1.expert_lru.peak_allocated_bytes > tight_budget {
+        eprintln("  [FAIL] SSD-Streamed 1-tok LRU exceeded budget (${cache_st1.expert_lru.peak_allocated_bytes} > $tight_budget)")
+        all_ok = false
     }
     if !compare_logits_and_report(
-        "Q8_32 Dense + Q8 Full-KV (F32 experts) vs PyTorch FP32",
-        got_q8.view_of(), expected_p3.view_of(), seq_len, v_len, 0.5f32, 0.995, false, strict_quant,
+        "SSD-Streamed 1-tok NVFP4+MXFP8 (tight budget=${tight_budget}B, mx=${mx_exp_b}B) vs PyTorch",
+        got_st1.view_of(), expected_nv.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, seq_len, true,
     ) {
         all_ok = false
     }
 
-    // 5. Q8_32 Dense (ARM64 sdot) + Q4 Full-KV vs FP32 PyTorch
-    let rt_q4 = inkling.config.RuntimeConfig { kv_quant: inkling.config.KvQuant.Q4, use_arm_sdot: true, ..rt_exact }
-    let cache_q4 = inkling.cache.ModelCache.new(cfg, 3, inkling.config.KvQuant.Q4, false, seq_len + 8)
-    let got_q4: Vec<f32> = Vec.filled(seq_len * v_len, 0.0f32)
-    for t in 0u64..seq_len {
-        q8_dense_model.forward_token(test_ids[t], rt_q4, true, false, mut cache_q4, mut arena)
-        for v in 0u64..v_len { got_q4[t * v_len + v] = arena.logits[v] }
+    let cache_stb = inkling.cache.ModelCache.new(cfg, 3, inkling.config.KvQuant.F32, false, seq_len + 8)
+    cache_stb.expert_lru = inkling.cache.ExpertLruCache.with_budget_bytes(tight_budget, 2)
+    let got_stb: Vec<f32> = Vec.filled(seq_len * v_len, 0.0f32)
+    let sb_pos: u64 = 0
+    while sb_pos < seq_len {
+        let chunk: u64 = if seq_len - sb_pos < 8 { seq_len - sb_pos } else { 8 }
+        let chunk_opt: Option<Vec<f32>> = try {
+            .Some(stream_model.forward_batch_verify_streaming(
+                test_ids[sb_pos..(sb_pos + chunk)], rt_exact, true, false, mut cache_stb, mut arena,
+            )?)
+        } catch {
+            e => {
+                eprintln("ERROR: streamed Batch-8 parity failed at pos=$sb_pos: ${st_error_msg(e)}")
+                .None
+            }
+        }
+        let chunk_logits = match chunk_opt {
+            .Some(v) => v
+            .None => return 1u8
+        }
+        for t in 0u64..chunk {
+            for v in 0u64..v_len { got_stb[(sb_pos + t) * v_len + v] = chunk_logits[t * v_len + v] }
+        }
+        sb_pos += chunk
+    }
+    if cache_stb.expert_lru.peak_allocated_bytes > tight_budget {
+        eprintln("  [FAIL] SSD-Streamed Batch-8 LRU exceeded budget (${cache_stb.expert_lru.peak_allocated_bytes} > $tight_budget)")
+        all_ok = false
     }
     if !compare_logits_and_report(
-        "Q8_32 Dense (ARM64 sdot) + Q4 Full-KV vs PyTorch FP32",
-        got_q4.view_of(), expected_p3.view_of(), seq_len, v_len, 0.5f32, 0.990, false, strict_quant,
+        "SSD-Streamed Batch-8 NVFP4+MXFP8 (tight budget=${tight_budget}B) vs PyTorch",
+        got_stb.view_of(), expected_nv.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, seq_len, true,
+    ) {
+        all_ok = false
+    }
+
+    // 5. Q8_32 Dense + Q8_32 LM Head + Q8 Full-KV (AVX2 & ARM64 sdot) vs PyTorch FP32
+    let q8_dense_model = quantize_model_in_memory(model, false, inkling.config.QuantKind.Q8_32, inkling.config.QuantKind.Q8_32)
+    let rt_q8_x = inkling.config.RuntimeConfig { kv_quant: inkling.config.KvQuant.Q8, use_arm_sdot: false, ..rt_exact }
+    let rt_q8_a = inkling.config.RuntimeConfig { kv_quant: inkling.config.KvQuant.Q8, use_arm_sdot: true, ..rt_exact }
+    let got_q8_x = run_seq_logits(q8_dense_model, test_ids.view_of(), 3, inkling.config.KvQuant.Q8, false, rt_q8_x, mut arena)
+    let got_q8_a = run_seq_logits(q8_dense_model, test_ids.view_of(), 3, inkling.config.KvQuant.Q8, false, rt_q8_a, mut arena)
+    if !compare_logits_and_report(
+        "Q8_32 Dense + Q8 LM Head + Q8 Full-KV (AVX2) vs PyTorch FP32",
+        got_q8_x.view_of(), expected_p3.view_of(), seq_len, v_len, 0.10f32, 0.998, seq_len, strict_quant,
+    ) {
+        all_ok = false
+    }
+    if !compare_logits_and_report(
+        "Cross-ISA Q8_32 Dense + Q8 KV (ARM64 sdot vs x86 AVX2)",
+        got_q8_a.view_of(), got_q8_x.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, seq_len, true,
+    ) {
+        all_ok = false
+    }
+
+    // 6. Q4_32 Dense + Q4_32 LM Head + Q4 Full-KV (AVX2 & ARM64 sdot) vs PyTorch FP32
+    let q4_dense_model = quantize_model_in_memory(model, false, inkling.config.QuantKind.Q4_32, inkling.config.QuantKind.Q4_32)
+    let rt_q4_x = inkling.config.RuntimeConfig { kv_quant: inkling.config.KvQuant.Q4, use_arm_sdot: false, ..rt_exact }
+    let rt_q4_a = inkling.config.RuntimeConfig { kv_quant: inkling.config.KvQuant.Q4, use_arm_sdot: true, ..rt_exact }
+    let got_q4_x = run_seq_logits(q4_dense_model, test_ids.view_of(), 3, inkling.config.KvQuant.Q4, false, rt_q4_x, mut arena)
+    let got_q4_a = run_seq_logits(q4_dense_model, test_ids.view_of(), 3, inkling.config.KvQuant.Q4, false, rt_q4_a, mut arena)
+    if !compare_logits_and_report(
+        "Q4_32 Dense + Q4 LM Head + Q4 Full-KV (AVX2) vs PyTorch FP32",
+        got_q4_x.view_of(), expected_p3.view_of(), seq_len, v_len, 0.50f32, 0.955, q_min_top1_q4, strict_quant,
+    ) {
+        all_ok = false
+    }
+    if !compare_logits_and_report(
+        "Cross-ISA Q4_32 Dense + Q4 KV (ARM64 sdot vs x86 AVX2)",
+        got_q4_a.view_of(), got_q4_x.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, seq_len, true,
+    ) {
+        all_ok = false
+    }
+
+    // 7. Full Production Stack: Q4_32 Dense + Q4 LM Head + Q4 Full-KV + Native NVFP4+MXFP8 (AVX2 & ARM64 sdot)
+    let prod_model = quantize_model_in_memory(model, true, inkling.config.QuantKind.Q4_32, inkling.config.QuantKind.Q4_32)
+    let rt_prod_x = inkling.config.RuntimeConfig { kv_quant: inkling.config.KvQuant.Q4, fast_sdot: true, use_arm_sdot: false, use_fast_math: true, ..rt_exact }
+    let rt_prod_a = inkling.config.RuntimeConfig { kv_quant: inkling.config.KvQuant.Q4, fast_sdot: true, use_arm_sdot: true, use_fast_math: true, ..rt_exact }
+    let got_prod_x = run_seq_logits(prod_model, test_ids.view_of(), 3, inkling.config.KvQuant.Q4, false, rt_prod_x, mut arena)
+    let got_prod_a = run_seq_logits(prod_model, test_ids.view_of(), 3, inkling.config.KvQuant.Q4, false, rt_prod_a, mut arena)
+    if !compare_logits_and_report(
+        "Production Q4_32 + Q4-KV + NVFP4+MXFP8 (AVX2) vs PyTorch NVFP4+MXFP8",
+        got_prod_x.view_of(), expected_nv.view_of(), seq_len, v_len, 0.75f32, 0.945, q_min_top1_q4, strict_quant,
+    ) {
+        all_ok = false
+    }
+    if !compare_logits_and_report(
+        "Cross-ISA Production Q4_32 + NVFP4+MXFP8 (ARM64 sdot vs x86 AVX2)",
+        got_prod_a.view_of(), got_prod_x.view_of(), seq_len, v_len, 5.0e-4f32, 0.999999, seq_len, true,
     ) {
         all_ok = false
     }
@@ -1024,13 +1369,42 @@ priv fn kv_quant_name(k: inkling.config.KvQuant) -> str {
     }
 }
 
+priv fn logits_top1_stats(logits: [f32]) -> (u64, f32, f32, f32) {
+    let best_i: u64 = 0
+    let best_v: f32 = -1.0e30
+    let second_v: f32 = -1.0e30
+    for i in 0u64..logits.len() {
+        let v: f32 = logits[i]
+        if v > best_v {
+            second_v = best_v
+            best_v = v
+            best_i = i
+        } else if v > second_v {
+            second_v = v
+        }
+    }
+    let sum_exp: f64 = 0.0
+    for i in 0u64..logits.len() {
+        let d: f32 = logits[i] - best_v
+        if d > -30.0 {
+            sum_exp += std.f32.exp(d).to_f64()
+        }
+    }
+    let prob1: f32 = if sum_exp > 0.0 { (1.0 / sum_exp).to_f32() } else { 0.0 }
+    (best_i, best_v, second_v, prob1)
+}
+
 priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let t_cold_start: u64 = std.sys.Clock.now()
     let model_dir: str = ""
     let prompt: str = "Explain how looped MoE transformers work in one paragraph."
+    let prompt_file: str = ""
     let effort: str = "high"
     let raw_prompt: bool = false
     let max_tokens: u64 = 64
+    let trace_routing_path: str = ""
+    let probe_passes_path: str = ""
+    let dump_top1_path: str = ""
     let rt = inkling.config.RuntimeConfig.default_fast()
 
     let i: u64 = 0
@@ -1041,6 +1415,9 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
             i += 2
         } else if a == "--prompt" && i + 1 < args.len() {
             prompt = args[i + 1].clone()
+            i += 2
+        } else if a == "--prompt-file" && i + 1 < args.len() {
+            prompt_file = args[i + 1].clone()
             i += 2
         } else if a == "--effort" && i + 1 < args.len() {
             effort = args[i + 1].clone()
@@ -1061,6 +1438,10 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
         } else if a == "--dense" && i + 1 < args.len() {
             let .Some(q) = parse_quant_flag(args[i + 1]) else { eprintln("ERROR: invalid --dense '${args[i + 1]}' (expected f32|bf16|q8|q4)"); return 1u8 }
             rt.dense_quant = q
+            i += 2
+        } else if a == "--gate-quant" && i + 1 < args.len() {
+            let .Some(q) = parse_quant_flag(args[i + 1]) else { eprintln("ERROR: invalid --gate-quant '${args[i + 1]}' (expected f32|q8)"); return 1u8 }
+            rt.gate_quant = q
             i += 2
         } else if a == "--lm-head" && i + 1 < args.len() {
             let .Some(q) = parse_quant_flag(args[i + 1]) else { eprintln("ERROR: invalid --lm-head '${args[i + 1]}' (expected f32|bf16|q8|q4)"); return 1u8 }
@@ -1088,6 +1469,17 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
             let .Some(v) = v_opt else { eprintln("ERROR: invalid --expert-cache-mb '${args[i + 1]}'"); return 1u8 }
             rt.expert_cache_mb = v
             i += 2
+        } else if a == "--cache-policy" && i + 1 < args.len() {
+            let pol: str = args[i + 1]
+            if pol == "class-lru" {
+                rt.cache_policy = inkling.config.ExpertCachePolicy.ClassLru
+            } else if pol == "lru" {
+                rt.cache_policy = inkling.config.ExpertCachePolicy.Lru
+            } else {
+                eprintln("ERROR: invalid --cache-policy '$pol' (expected class-lru|lru)")
+                return 1u8
+            }
+            i += 2
         } else if a == "--temp" && i + 1 < args.len() {
             let v_opt: Option<f32> = try { .Some(std.num.parse_f32(args[i + 1])?) } catch { _ => .None }
             let .Some(v) = v_opt else { eprintln("ERROR: invalid --temp '${args[i + 1]}'"); return 1u8 }
@@ -1108,6 +1500,15 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
             let .Some(v) = v_opt else { eprintln("ERROR: invalid --seed '${args[i + 1]}'"); return 1u8 }
             rt.seed = v
             i += 2
+        } else if a == "--trace-routing" && i + 1 < args.len() {
+            trace_routing_path = args[i + 1].clone()
+            i += 2
+        } else if a == "--probe-passes" && i + 1 < args.len() {
+            probe_passes_path = args[i + 1].clone()
+            i += 2
+        } else if a == "--dump-top1" && i + 1 < args.len() {
+            dump_top1_path = args[i + 1].clone()
+            i += 2
         } else if a == "--share-kv" {
             rt.share_loop_kv = true
             i += 1
@@ -1120,8 +1521,16 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
         }
     }
     if model_dir.len() == 0 {
-        eprintln("Usage: inkling run --model <dir> --prompt <text> [--effort high|medium|low|none|0.0..0.99] [--raw-prompt] [--max-tokens 64] [--passes 3] [--dense q8|q4|bf16|f32] [--lm-head q4|q8|bf16|f32] [--kv q8|q4|f32] [--simd auto|madd|sdot] [--expert-cache-mb 0] [--temp 0.0] [--top-k 40] [--top-p 0.95] [--seed 42] [--share-kv] [--dspark]")
+        eprintln("Usage: inkling run --model <dir> --prompt <text> [--prompt-file <path>] [--effort high|medium|low|none|0.0..0.99] [--raw-prompt] [--max-tokens 64] [--passes 3] [--dense q8|q4|bf16|f32] [--gate-quant q8|f32] [--lm-head q4|q8|bf16|f32] [--kv q8|q4|f32] [--simd auto|madd|sdot] [--expert-cache-mb 0] [--cache-policy class-lru|lru] [--temp 0.0] [--top-k 40] [--top-p 0.95] [--seed 42] [--share-kv] [--dspark] [--trace-routing <csv>] [--probe-passes <csv>] [--dump-top1 <csv>]")
         return 1u8
+    }
+    if prompt_file.len() > 0 {
+        let p_opt: Option<str> = try { .Some(std.sys.Fs.read_text(prompt_file)?) } catch { _ => .None }
+        let .Some(pt) = p_opt else {
+            eprintln("ERROR: could not read --prompt-file '$prompt_file'")
+            return 1u8
+        }
+        prompt = pt
     }
 
     let cfg_text: str = try {
@@ -1200,8 +1609,9 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
     let is_streamed: bool = model.has_streamed_experts()
     let simd_label: str = if rt.use_arm_sdot { "arm64-sdot" } else { "avx2-madd" }
     let kv_label: str = kv_quant_name(rt.kv_quant)
+    let pol_label: str = if rt.cache_policy == inkling.config.ExpertCachePolicy.ClassLru { "ClassLRU" } else { "LRU" }
     if is_streamed {
-        println("Loaded model in ${fmt_fixed(load_ms, 1)} ms + tokenizer in ${fmt_fixed(tok_load_ms, 1)} ms (backbone=${model.total_weight_bytes() / (1024 * 1024)} MiB, SSD-stream LRU=${rt.expert_cache_mb} MiB, kv=$kv_label, simd=$simd_label, passes=$passes)")
+        println("Loaded model in ${fmt_fixed(load_ms, 1)} ms + tokenizer in ${fmt_fixed(tok_load_ms, 1)} ms (backbone=${model.total_weight_bytes() / (1024 * 1024)} MiB, SSD-stream $pol_label=${rt.expert_cache_mb} MiB, kv=$kv_label, simd=$simd_label, passes=$passes)")
     } else {
         println("Loaded model in ${fmt_fixed(load_ms, 1)} ms + tokenizer in ${fmt_fixed(tok_load_ms, 1)} ms (${model.total_weight_bytes() / (1024 * 1024)} MiB, kv=$kv_label, simd=$simd_label, passes=$passes)")
     }
@@ -1233,12 +1643,21 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
 
     let cache = inkling.cache.ModelCache.new(cfg, passes, rt.kv_quant, rt.share_loop_kv, prompt_ids.len() + max_tokens + 16)
     if is_streamed {
-        cache.expert_lru = inkling.cache.ExpertLruCache.for_budget_mb(cfg, rt.expert_cache_mb)
+        cache.expert_lru = inkling.cache.ExpertLruCache.for_budget_mb_with_policy(cfg, rt.expert_cache_mb, rt.cache_policy)
+    }
+    let want_trace: bool = trace_routing_path.len() > 0
+    let want_probe: bool = probe_passes_path.len() > 0
+    let want_top1: bool = dump_top1_path.len() > 0
+    cache.trace_routing = want_trace
+    cache.probe_passes = want_probe
+    let top1_csv = std.bytes.Bytes.new()
+    if want_top1 {
+        top1_csv.push_str("step,input_tok,pred_top1,top1_logit,top2_logit,margin,top1_prob\n")
     }
     let arena = inkling.cache.ScratchArena.new(cfg)
     let rng = inkling.tokenizer.Rng.new(rt.seed)
 
-    // Prefill using coalesced batch chunks, capturing ALL prompt hidden states when DSpark is enabled!
+    // Prefill using coalesced batch chunks (or token-by-token when diagnostic trace/probe/top1 capture is active!)
     let t_pf: u64 = std.sys.Clock.now()
     let cap_dspark: bool = rt.use_speculative
     let pending_captured: Vec<f32> = if cap_dspark {
@@ -1246,35 +1665,62 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
     } else {
         []
     }
-    let p_idx: u64 = 0
-    while p_idx + 1 < prompt_ids.len() {
-        let rem: u64 = prompt_ids.len() - 1 - p_idx
-        let step: u64 = if rem < 8 { rem } else { 8 }
-        if is_streamed {
-            let cap_opt: Option<Vec<f32>> = try {
-                let (_, _, sc) = model.forward_batch_verify_tracked_streaming(
-                    prompt_ids[p_idx..(p_idx + step)], rt, false, cap_dspark, false, mut cache, mut arena,
-                )?
-                .Some(sc)
-            } catch {
-                e => {
-                    eprintln("ERROR: streaming prefill failed: ${st_error_msg(e)}")
-                    .None
+    if want_trace || want_probe || want_top1 {
+        for pi in 0u64..(prompt_ids.len() - 1) {
+            let need_l: bool = want_top1
+            if is_streamed {
+                let ok: bool = try {
+                    model.forward_token_streaming(prompt_ids[pi], rt, need_l, cap_dspark, mut cache, mut arena)?
+                    true
+                } catch {
+                    e => {
+                        eprintln("ERROR: streaming prefill failed at pos=$pi: ${st_error_msg(e)}")
+                        false
+                    }
                 }
+                if !ok { return 1u8 }
+            } else {
+                model.forward_token(prompt_ids[pi], rt, need_l, cap_dspark, mut cache, mut arena)
             }
-            let .Some(sc) = cap_opt else { return 1u8 }
-            if cap_dspark { for ci in 0u64..sc.len() { pending_captured.push(sc[ci]) } }
-        } else {
-            let (_, _, sc) = model.forward_batch_verify_tracked(
-                prompt_ids[p_idx..(p_idx + step)], rt, false, cap_dspark, false, mut cache, mut arena,
-            )
-            if cap_dspark { for ci in 0u64..sc.len() { pending_captured.push(sc[ci]) } }
+            if cap_dspark { for ci in 0u64..arena.captured.len() { pending_captured.push(arena.captured[ci]) } }
+            if want_top1 {
+                let (p1, l1, l2, pr1) = logits_top1_stats(arena.logits.view_of())
+                let m12: f64 = (l1 - l2).to_f64()
+                top1_csv.push_str("$pi,${prompt_ids[pi]},$p1,${fmt_fixed(l1.to_f64(), 4)},${fmt_fixed(l2.to_f64(), 4)},${fmt_fixed(m12, 4)},${fmt_fixed(pr1.to_f64(), 6)}\n")
+            }
         }
-        p_idx += step
+    } else {
+        let p_idx: u64 = 0
+        while p_idx + 1 < prompt_ids.len() {
+            let rem: u64 = prompt_ids.len() - 1 - p_idx
+            let step: u64 = if rem < 8 { rem } else { 8 }
+            if is_streamed {
+                let cap_opt: Option<Vec<f32>> = try {
+                    let (_, _, sc) = model.forward_batch_verify_tracked_streaming(
+                        prompt_ids[p_idx..(p_idx + step)], rt, false, cap_dspark, false, mut cache, mut arena,
+                    )?
+                    .Some(sc)
+                } catch {
+                    e => {
+                        eprintln("ERROR: streaming prefill failed: ${st_error_msg(e)}")
+                        .None
+                    }
+                }
+                let .Some(sc) = cap_opt else { return 1u8 }
+                if cap_dspark { for ci in 0u64..sc.len() { pending_captured.push(sc[ci]) } }
+            } else {
+                let (_, _, sc) = model.forward_batch_verify_tracked(
+                    prompt_ids[p_idx..(p_idx + step)], rt, false, cap_dspark, false, mut cache, mut arena,
+                )
+                if cap_dspark { for ci in 0u64..sc.len() { pending_captured.push(sc[ci]) } }
+            }
+            p_idx += step
+        }
     }
+    let last_pf_pos: u64 = prompt_ids.len() - 1
     if is_streamed {
         let ok: bool = try {
-            model.forward_token_streaming(prompt_ids[prompt_ids.len() - 1], rt, true, cap_dspark, mut cache, mut arena)?
+            model.forward_token_streaming(prompt_ids[last_pf_pos], rt, true, cap_dspark, mut cache, mut arena)?
             true
         } catch {
             e => {
@@ -1284,10 +1730,15 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
         }
         if !ok { return 1u8 }
     } else {
-        model.forward_token(prompt_ids[prompt_ids.len() - 1], rt, true, cap_dspark, mut cache, mut arena)
+        model.forward_token(prompt_ids[last_pf_pos], rt, true, cap_dspark, mut cache, mut arena)
     }
     if cap_dspark {
         for ci in 0u64..arena.captured.len() { pending_captured.push(arena.captured[ci]) }
+    }
+    if want_top1 {
+        let (p1, l1, l2, pr1) = logits_top1_stats(arena.logits.view_of())
+        let m12: f64 = (l1 - l2).to_f64()
+        top1_csv.push_str("$last_pf_pos,${prompt_ids[last_pf_pos]},$p1,${fmt_fixed(l1.to_f64(), 4)},${fmt_fixed(l2.to_f64(), 4)},${fmt_fixed(m12, 4)},${fmt_fixed(pr1.to_f64(), 6)}\n")
     }
     let pf_ms: f64 = (std.sys.Clock.now() - t_pf).to_f64() / 1.0e6
 
@@ -1403,9 +1854,11 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
         .None => {
             while gen_count < max_tokens {
                 if next_tok == cfg.eos_token_id { break }
+                let dec_pos: u64 = cache.seq_len
+                let in_tok: u64 = next_tok
                 if is_streamed {
                     let ok: bool = try {
-                        model.forward_token_streaming(next_tok, rt, true, false, mut cache, mut arena)?
+                        model.forward_token_streaming(in_tok, rt, true, false, mut cache, mut arena)?
                         true
                     } catch {
                         e => {
@@ -1415,7 +1868,12 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
                     }
                     if !ok { return 1u8 }
                 } else {
-                    model.forward_token(next_tok, rt, true, false, mut cache, mut arena)
+                    model.forward_token(in_tok, rt, true, false, mut cache, mut arena)
+                }
+                if want_top1 {
+                    let (p1, l1, l2, pr1) = logits_top1_stats(arena.logits.view_of())
+                    let m12: f64 = (l1 - l2).to_f64()
+                    top1_csv.push_str("$dec_pos,$in_tok,$p1,${fmt_fixed(l1.to_f64(), 4)},${fmt_fixed(l2.to_f64(), 4)},${fmt_fixed(m12, 4)},${fmt_fixed(pr1.to_f64(), 6)}\n")
                 }
                 next_tok = inkling.tokenizer.sample_token(arena.logits.view_of(), rt.temperature, rt.top_k, rt.top_p, mut rng)
                 if next_tok == cfg.eos_token_id { break }
@@ -1446,6 +1904,43 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
         let read_gb: f64 = cache.expert_lru.bytes_read.to_f64() / 1.0e9
         let peak_mb: f64 = cache.expert_lru.peak_allocated_bytes.to_f64() / (1024.0 * 1024.0)
         println("[SSD-LRU] peak=${fmt_fixed(peak_mb, 1)}/${rt.expert_cache_mb} MiB | hits=${cache.expert_lru.hits}/$tot_lru (${fmt_fixed(h_pct, 1)}%) | disk read=${fmt_fixed(read_gb, 2)} GB")
+    }
+    if want_trace {
+        let csv = std.bytes.Bytes.new()
+        csv.push_str("step,pass,visit,layer,is_mxfp8,e0,e1,e2,e3,e4,e5,e6,e7,w0,w1,w2,w3,w4,w5,w6,w7\n")
+        for ri in 0u64..cache.routing_trace.len() {
+            let r = cache.routing_trace[ri]
+            let mx_i: u64 = if r.is_mxfp8 { 1 } else { 0 }
+            csv.push_str("${r.step},${r.pass_idx},${r.visit},${r.layer_idx},$mx_i,${r.experts[0]},${r.experts[1]},${r.experts[2]},${r.experts[3]},${r.experts[4]},${r.experts[5]},${r.experts[6]},${r.experts[7]},${fmt_fixed(r.weights[0].to_f64(), 5)},${fmt_fixed(r.weights[1].to_f64(), 5)},${fmt_fixed(r.weights[2].to_f64(), 5)},${fmt_fixed(r.weights[3].to_f64(), 5)},${fmt_fixed(r.weights[4].to_f64(), 5)},${fmt_fixed(r.weights[5].to_f64(), 5)},${fmt_fixed(r.weights[6].to_f64(), 5)},${fmt_fixed(r.weights[7].to_f64(), 5)}\n")
+        }
+        let ok_w: bool = try { std.sys.Fs.write(trace_routing_path, std.bytes.Bytes.into_vec(move csv))?; true } catch { _ => false }
+        if !ok_w {
+            eprintln("ERROR: failed writing routing trace CSV to $trace_routing_path")
+            return 1u8
+        }
+        println("[Trace]  wrote ${cache.routing_trace.len()} routing rows to $trace_routing_path")
+    }
+    if want_probe {
+        let pcsv = std.bytes.Bytes.new()
+        pcsv.push_str("step,tok_id,cos_h12,cos_h23,rel_d12,rel_d23,norm_h1,norm_h2,norm_h3\n")
+        for pi in 0u64..cache.pass_probes.len() {
+            let r = cache.pass_probes[pi]
+            pcsv.push_str("${r.step},${r.tok_id},${fmt_fixed(r.cos_h12.to_f64(), 6)},${fmt_fixed(r.cos_h23.to_f64(), 6)},${fmt_fixed(r.rel_d12.to_f64(), 6)},${fmt_fixed(r.rel_d23.to_f64(), 6)},${fmt_fixed(r.norm_h1.to_f64(), 4)},${fmt_fixed(r.norm_h2.to_f64(), 4)},${fmt_fixed(r.norm_h3.to_f64(), 4)}\n")
+        }
+        let ok_w: bool = try { std.sys.Fs.write(probe_passes_path, std.bytes.Bytes.into_vec(move pcsv))?; true } catch { _ => false }
+        if !ok_w {
+            eprintln("ERROR: failed writing pass probe CSV to $probe_passes_path")
+            return 1u8
+        }
+        println("[Probe]  wrote ${cache.pass_probes.len()} pass-convergence rows to $probe_passes_path")
+    }
+    if want_top1 {
+        let ok_w: bool = try { std.sys.Fs.write(dump_top1_path, std.bytes.Bytes.into_vec(move top1_csv))?; true } catch { _ => false }
+        if !ok_w {
+            eprintln("ERROR: failed writing top-1 CSV to $dump_top1_path")
+            return 1u8
+        }
+        println("[Top1]   wrote top-1 logit stats to $dump_top1_path")
     }
     0u8
 }
@@ -1727,33 +2222,41 @@ test "single-token decode performs ZERO heap allocations (@budget(max_heap_alloc
     }
 }
 
-test "parity comparator rejects corrupted logits, NaN, Inf, and length mismatches" {
+test "parity comparator rejects corrupted logits, zero-norm, NaN, Inf, top-1 drop, and length mismatches" {
     provide { std.sys.Host } {
         let exp: [f32; 6] = [1.0, 2.0, 3.0, -0.5, 4.0, 0.2]
         let ok_got: [f32; 6] = [1.00001, 1.99999, 3.00002, -0.50001, 3.99998, 0.20001]
-        assert compare_logits_and_report("ok", ok_got, exp, 2, 3, 1.0e-4, 0.999999, true, true)
+        assert compare_logits_and_report("ok", ok_got, exp, 2, 3, 1.0e-4, 0.999999, 2, true)
 
         // Corrupted logit must FAIL when hard_tol_fail=true
         let bad_got: [f32; 6] = [1.0, 2.0, 3.0, -0.5, 0.0, 5.0]
-        assert !compare_logits_and_report("corrupted", bad_got, exp, 2, 3, 1.0e-4, 0.999999, true, true)
+        assert !compare_logits_and_report("corrupted", bad_got, exp, 2, 3, 1.0e-4, 0.999999, 2, true)
+
+        // Top-1 drop below min_top1_ok must FAIL even when max_abs and cos pass!
+        let swapped_top1: [f32; 6] = [1.0, 3.05, 2.95, -0.5, 3.95, 4.05]
+        assert !compare_logits_and_report("top1-drop", swapped_top1, exp, 2, 3, 5.0, 0.5, 1, true)
+
+        // All-zero degenerate logits must FAIL even when hard_tol_fail=false!
+        let zero_got: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        assert !compare_logits_and_report("all-zero", zero_got, exp, 2, 3, 100.0, 0.0, 0, false)
 
         // NaN logit must FAIL even with loose tolerance and hard_tol_fail=false
         let nan_v: f32 = std.f32.from_bits(0x7FC0_0000u32)
         let nan_got: [f32; 6] = [1.0, nan_v, 3.0, -0.5, 4.0, 0.2]
-        assert !compare_logits_and_report("nan", nan_got, exp, 2, 3, 100.0, 0.0, false, false)
+        assert !compare_logits_and_report("nan", nan_got, exp, 2, 3, 100.0, 0.0, 0, false)
 
         // +Inf logit must FAIL even with loose tolerance and hard_tol_fail=false
         let inf_v: f32 = std.f32.from_bits(0x7F80_0000u32)
         let inf_got: [f32; 6] = [1.0, 2.0, inf_v, -0.5, 4.0, 0.2]
-        assert !compare_logits_and_report("inf", inf_got, exp, 2, 3, 100.0, 0.0, false, false)
+        assert !compare_logits_and_report("inf", inf_got, exp, 2, 3, 100.0, 0.0, 0, false)
 
         // Length mismatch must FAIL even when hard_tol_fail=false
         let short_got: [f32; 4] = [1.0, 2.0, 3.0, -0.5]
-        assert !compare_logits_and_report("short", short_got, exp, 2, 3, 100.0, 0.0, false, false)
+        assert !compare_logits_and_report("short", short_got, exp, 2, 3, 100.0, 0.0, 0, false)
 
         // Anti-correlated logits must FAIL even when hard_tol_fail=false
         let neg_got: [f32; 6] = [-1.0, -2.0, -3.0, 0.5, -4.0, -0.2]
-        assert !compare_logits_and_report("neg-cos", neg_got, exp, 2, 3, 100.0, 0.9, false, false)
+        assert !compare_logits_and_report("neg-cos", neg_got, exp, 2, 3, 100.0, 0.9, 0, false)
 
         // Verify summarize_samples median/p95/min/max
         let samp: [f64; 5] = [50.0, 10.0, 30.0, 20.0, 40.0]

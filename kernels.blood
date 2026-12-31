@@ -6524,7 +6524,8 @@ pub fn moe_experts_token_streamed(
     for d in 0u64..hidden { out[d] = 0.0 }
     let interleaved: bool = match w13 { .DiskStreamed { interleaved, .. } => interleaved, _ => false }
     let is_mxfp8: bool = match w13 { .DiskStreamed { is_mxfp8, .. } => is_mxfp8, _ => false }
-    let wave_cap: u64 = if lru.max_slots == 0 { 1 } else if lru.max_slots < top_k { lru.max_slots } else { top_k }
+    let max_want: u64 = if top_k < 16 { top_k } else { 16 }
+    let wave_cap: u64 = lru.max_wave_for(w13, w2, max_want)
     let xe16 = x_q16.even_q16.view_of()
     let xo16 = x_q16.odd_q16.view_of()
     let xe8 = x_q16.even_q.view_of()
@@ -6537,12 +6538,19 @@ pub fn moe_experts_token_streamed(
         let slot_ids: [u64; 16] = [0; 16]
         let g13_arr: [f32; 16] = [1.0; 16]
         let g2_arr: [f32; 16] = [1.0; 16]
-        for j in 0u64..wave_len {
-            let e: u64 = indices[base + j]
-            slot_ids[j] = lru.ensure_expert(layer_idx, e, w13, w2)?
-            if !is_mxfp8 {
-                g13_arr[j] = match w13 { .DiskStreamed { global_scale, .. } => global_scale[e], _ => 1.0 }
-                g2_arr[j] = match w2 { .DiskStreamed { global_scale, .. } => global_scale[e], _ => 1.0 }
+        try {
+            for j in 0u64..wave_len {
+                let e: u64 = indices[base + j]
+                slot_ids[j] = lru.ensure_expert_pinned(layer_idx, e, w13, w2)?
+                if !is_mxfp8 {
+                    g13_arr[j] = match w13 { .DiskStreamed { global_scale, .. } => global_scale[e], _ => 1.0 }
+                    g2_arr[j] = match w2 { .DiskStreamed { global_scale, .. } => global_scale[e], _ => 1.0 }
+                }
+            }
+        } catch {
+            e => {
+                lru.unpin_all()
+                fail e
             }
         }
         let n_threads: u64 = std.tasks.Tasks.width()
@@ -6588,6 +6596,7 @@ pub fn moe_experts_token_streamed(
                 for d in 0u64..hidden { out[d] += exp_outs[d] }
             }
         }
+        lru.unpin_all()
         base += wave_len
     }
 }
@@ -7029,7 +7038,7 @@ pub fn moe_experts_coalesced_batch_streamed(
 
     let n_hit: u64 = hit_experts.len()
     if n_hit == 0 { return }
-    let wave_cap: u64 = if lru.max_slots == 0 { 1 } else if lru.max_slots < n_hit { lru.max_slots } else { n_hit }
+    let wave_cap: u64 = lru.max_wave_for(w13, w2, n_hit)
     let n_threads: u64 = std.tasks.Tasks.width()
 
     let base: u64 = 0
@@ -7039,17 +7048,24 @@ pub fn moe_experts_coalesced_batch_streamed(
         let wave_slots: Vec<u64> = Vec.with_capacity<u64>(wave_len)
         let wave_g13: Vec<f32> = Vec.with_capacity<f32>(wave_len)
         let wave_g2: Vec<f32> = Vec.with_capacity<f32>(wave_len)
-        for j in 0u64..wave_len {
-            let e: u64 = hit_experts[base + j]
-            let sid: u64 = lru.ensure_expert(layer_idx, e, w13, w2)?
-            wave_exps.push(e)
-            wave_slots.push(sid)
-            if !is_mxfp8 {
-                wave_g13.push(match w13 { .DiskStreamed { global_scale, .. } => global_scale[e], _ => 1.0 })
-                wave_g2.push(match w2 { .DiskStreamed { global_scale, .. } => global_scale[e], _ => 1.0 })
-            } else {
-                wave_g13.push(1.0)
-                wave_g2.push(1.0)
+        try {
+            for j in 0u64..wave_len {
+                let e: u64 = hit_experts[base + j]
+                let sid: u64 = lru.ensure_expert_pinned(layer_idx, e, w13, w2)?
+                wave_exps.push(e)
+                wave_slots.push(sid)
+                if !is_mxfp8 {
+                    wave_g13.push(match w13 { .DiskStreamed { global_scale, .. } => global_scale[e], _ => 1.0 })
+                    wave_g2.push(match w2 { .DiskStreamed { global_scale, .. } => global_scale[e], _ => 1.0 })
+                } else {
+                    wave_g13.push(1.0)
+                    wave_g2.push(1.0)
+                }
+            }
+        } catch {
+            e => {
+                lru.unpin_all()
+                fail e
             }
         }
         let n_workers: u64 = if n_threads < wave_len { n_threads } else { wave_len }
@@ -7075,6 +7091,7 @@ pub fn moe_experts_coalesced_batch_streamed(
                 tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math, mut out,
             )
         }
+        lru.unpin_all()
         base += wave_len
     }
 }
@@ -9195,6 +9212,267 @@ test "4-row cache-line-packed Q8/Q4 dense and NVFP4 MoE match unpacked bit-close
         for i in 0u64..(6 * h) {
             assert std.f32.abs(b_u[i] - b_p_madd[i]) < 1.0e-4
             assert std.f32.abs(b_u[i] - b_p_arm[i]) < 1.0e-4
+        }
+    }
+}
+
+test "mixed NVFP4+MXFP8 tight byte-budget streaming matches in-RAM bit-exact without wave corruption" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let tables = inkling.quant.QuantTables.build()
+        let n_exp: u64 = 6
+        let hidden: u64 = 64
+        let inter: u64 = 64
+        let top_k: u64 = 4
+
+        let w13_nv_src: Vec<f32> = Vec.with_capacity<f32>(n_exp * 2 * inter * hidden)
+        let w2_nv_src: Vec<f32> = Vec.with_capacity<f32>(n_exp * hidden * inter)
+        let w13_mx_src: Vec<f32> = Vec.with_capacity<f32>(n_exp * 2 * inter * hidden)
+        let w2_mx_src: Vec<f32> = Vec.with_capacity<f32>(n_exp * hidden * inter)
+        for i in 0u64..(n_exp * 2 * inter * hidden) {
+            w13_nv_src.push(std.f32.sin((i % 103).to_f32() * 0.13) * 0.55)
+            w13_mx_src.push(std.f32.cos((i % 89).to_f32() * 0.17) * 0.62)
+        }
+        for i in 0u64..(n_exp * hidden * inter) {
+            w2_nv_src.push(std.f32.cos((i % 97).to_f32() * 0.15) * 0.48)
+            w2_mx_src.push(std.f32.sin((i % 79).to_f32() * 0.19) * 0.52)
+        }
+        let ram_nv_w13 = inkling.quant.quantize_experts_nvfp4(w13_nv_src.view_of(), n_exp, 2 * inter, hidden, true)
+        let ram_nv_w2 = inkling.quant.quantize_experts_nvfp4(w2_nv_src.view_of(), n_exp, hidden, inter, false)
+        let ram_mx_w13 = inkling.quant.quantize_experts_mxfp8(w13_mx_src.view_of(), n_exp, 2 * inter, hidden, true)
+        let ram_mx_w2 = inkling.quant.quantize_experts_mxfp8(w2_mx_src.view_of(), n_exp, hidden, inter, false)
+
+        let shard_nv: str = "/mixed_nvfp4.bin"
+        let blob_nv = std.bytes.Bytes.new()
+        let (op13, ep13, os13, es13, g13) = match ram_nv_w13 {
+            .NVFP4 { packed, scales, global_scale, .. } => {
+                let op: u64 = blob_nv.len()
+                blob_nv.push_bytes(packed.view_of())
+                let os: u64 = blob_nv.len()
+                blob_nv.push_bytes(scales.view_of())
+                (op, packed.len() / n_exp, os, scales.len() / n_exp, global_scale.clone())
+            }
+            _ => (0u64, 0u64, 0u64, 0u64, Vec.with_capacity<f32>(0))
+        }
+        let (op2, ep2, os2, es2, g2) = match ram_nv_w2 {
+            .NVFP4 { packed, scales, global_scale, .. } => {
+                let op: u64 = blob_nv.len()
+                blob_nv.push_bytes(packed.view_of())
+                let os: u64 = blob_nv.len()
+                blob_nv.push_bytes(scales.view_of())
+                (op, packed.len() / n_exp, os, scales.len() / n_exp, global_scale.clone())
+            }
+            _ => (0u64, 0u64, 0u64, 0u64, Vec.with_capacity<f32>(0))
+        }
+        std.sys.Fs.write(shard_nv, std.bytes.Bytes.into_vec(move blob_nv))?
+
+        let shard_mx: str = "/mixed_mxfp8.bin"
+        let blob_mx = std.bytes.Bytes.new()
+        let (mp13, mep13, ms13, mes13) = match ram_mx_w13 {
+            .MXFP8 { data, scales, .. } => {
+                let op: u64 = blob_mx.len()
+                blob_mx.push_bytes(data.view_of())
+                let os: u64 = blob_mx.len()
+                blob_mx.push_bytes(scales.view_of())
+                (op, data.len() / n_exp, os, scales.len() / n_exp)
+            }
+            _ => (0u64, 0u64, 0u64, 0u64)
+        }
+        let (mp2, mep2, ms2, mes2) = match ram_mx_w2 {
+            .MXFP8 { data, scales, .. } => {
+                let op: u64 = blob_mx.len()
+                blob_mx.push_bytes(data.view_of())
+                let os: u64 = blob_mx.len()
+                blob_mx.push_bytes(scales.view_of())
+                (op, data.len() / n_exp, os, scales.len() / n_exp)
+            }
+            _ => (0u64, 0u64, 0u64, 0u64)
+        }
+        std.sys.Fs.write(shard_mx, std.bytes.Bytes.into_vec(move blob_mx))?
+
+        let disk_nv_w13 = inkling.quant.ExpertWeights.DiskStreamed {
+            num_experts: n_exp, rows: 2 * inter, cols: hidden, interleaved: true, is_mxfp8: false,
+            shard_path_w: shard_nv.clone(), w_base_off: op13, w_expert_bytes: ep13,
+            shard_path_s: shard_nv.clone(), s_base_off: os13, s_expert_bytes: es13,
+            global_scale: g13,
+        }
+        let disk_nv_w2 = inkling.quant.ExpertWeights.DiskStreamed {
+            num_experts: n_exp, rows: hidden, cols: inter, interleaved: false, is_mxfp8: false,
+            shard_path_w: shard_nv.clone(), w_base_off: op2, w_expert_bytes: ep2,
+            shard_path_s: shard_nv.clone(), s_base_off: os2, s_expert_bytes: es2,
+            global_scale: g2,
+        }
+        let disk_mx_w13 = inkling.quant.ExpertWeights.DiskStreamed {
+            num_experts: n_exp, rows: 2 * inter, cols: hidden, interleaved: true, is_mxfp8: true,
+            shard_path_w: shard_mx.clone(), w_base_off: mp13, w_expert_bytes: mep13,
+            shard_path_s: shard_mx.clone(), s_base_off: ms13, s_expert_bytes: mes13,
+            global_scale: [],
+        }
+        let disk_mx_w2 = inkling.quant.ExpertWeights.DiskStreamed {
+            num_experts: n_exp, rows: hidden, cols: inter, interleaved: false, is_mxfp8: true,
+            shard_path_w: shard_mx.clone(), w_base_off: mp2, w_expert_bytes: mep2,
+            shard_path_s: shard_mx.clone(), s_base_off: ms2, s_expert_bytes: mes2,
+            global_scale: [],
+        }
+
+        // Budget fits 4 NVFP4 experts (`nv_bytes * 4`) -> `max_slots = 4`, but fits ONLY 2 MXFP8 experts!
+        // Previously, `wave_cap = lru.max_slots = 4` loaded 4 MXFP8 experts in one wave, evicting slots 0 & 1 before execution!
+        let nv_bytes: u64 = ep13 + es13 + ep2 + es2
+        let mx_bytes: u64 = mep13 + mes13 + mep2 + mes2
+        let budget: u64 = nv_bytes * 4
+        assert budget / mx_bytes == 2
+
+        let x: Vec<f32> = Vec.with_capacity<f32>(hidden)
+        for i in 0u64..hidden { x.push(std.f32.sin(i.to_f32() * 0.23) * 1.1) }
+        let xq16 = inkling.quant.QuantActQ8.with_len(hidden, 16)
+        inkling.quant.quantize_act_q8_full(x.view_of(), mut xq16)
+
+        let idx4: [u64; 4] = [0, 3, 5, 1]
+        let wt4: [f32; 4] = [0.35, 0.25, 0.25, 0.15]
+        let act_buf: Vec<f32> = Vec.filled(inter, 0.0f32)
+        let act_q16 = inkling.quant.QuantActQ8.with_len(inter, 16)
+        let exp_outs: Vec<f32> = Vec.filled(top_k * hidden, 0.0f32)
+        let bal_t = inkling.quant.MoeBalancedScratch.new(top_k, inter)
+
+        let out_nv_ram: Vec<f32> = Vec.filled(hidden, 0.0f32)
+        let out_mx_ram: Vec<f32> = Vec.filled(hidden, 0.0f32)
+        let out_nv_dsk: Vec<f32> = Vec.filled(hidden, 0.0f32)
+        let out_mx_dsk_x: Vec<f32> = Vec.filled(hidden, 0.0f32)
+        let out_mx_dsk_a: Vec<f32> = Vec.filled(hidden, 0.0f32)
+
+        moe_experts_token(x.view_of(), xq16, ram_nv_w13, ram_nv_w2, tables, idx4, wt4, top_k, hidden, inter, 4.0, 25.0, true, false, false, mut act_buf, mut act_q16, mut exp_outs, mut bal_t, mut out_nv_ram)
+        moe_experts_token(x.view_of(), xq16, ram_mx_w13, ram_mx_w2, tables, idx4, wt4, top_k, hidden, inter, 4.0, 25.0, true, false, false, mut act_buf, mut act_q16, mut exp_outs, mut bal_t, mut out_mx_ram)
+
+        let lru = inkling.cache.ExpertLruCache.with_budget_bytes(budget, 4)
+        // Pre-warm all 4 NVFP4 slots, then immediately run 4 MXFP8 experts on both x86 and ARM64 paths!
+        moe_experts_token_streamed(0, x.view_of(), xq16, disk_nv_w13, disk_nv_w2, tables, idx4, wt4, top_k, hidden, inter, 4.0, 25.0, true, false, false, mut act_buf, mut act_q16, mut exp_outs, mut bal_t, mut out_nv_dsk, mut lru)?
+        moe_experts_token_streamed(1, x.view_of(), xq16, disk_mx_w13, disk_mx_w2, tables, idx4, wt4, top_k, hidden, inter, 4.0, 25.0, true, false, false, mut act_buf, mut act_q16, mut exp_outs, mut bal_t, mut out_mx_dsk_x, mut lru)?
+        moe_experts_token_streamed(1, x.view_of(), xq16, disk_mx_w13, disk_mx_w2, tables, idx4, wt4, top_k, hidden, inter, 4.0, 25.0, true, true, false, mut act_buf, mut act_q16, mut exp_outs, mut bal_t, mut out_mx_dsk_a, mut lru)?
+        assert lru.peak_allocated_bytes <= budget
+        for s in 0u64..lru.slots.len() { assert !lru.slots[s].pinned }
+        for d in 0u64..hidden {
+            assert std.f32.abs(out_nv_ram[d] - out_nv_dsk[d]) < 1.0e-5
+            assert std.f32.abs(out_mx_ram[d] - out_mx_dsk_x[d]) < 1.0e-5
+            assert std.f32.abs(out_mx_ram[d] - out_mx_dsk_a[d]) < 1.0e-5
+        }
+
+        // Coalesced Batch-4 hitting 6 distinct MXFP8 experts under the exact same tight NVFP4-sized budget!
+        let xs4: Vec<f32> = Vec.with_capacity<f32>(4 * hidden)
+        for t in 0u64..4u64 {
+            for d in 0u64..hidden { xs4.push(std.f32.cos((t * 19 + d).to_f32() * 0.17) * 0.85) }
+        }
+        let b_idx: [u64; 8] = [0, 1, 2, 3, 4, 5, 0, 4]
+        let b_wt: [f32; 8] = [0.6, 0.4, 0.7, 0.3, 0.55, 0.45, 0.8, 0.2]
+        let b_mx_ram: Vec<f32> = Vec.filled(4 * hidden, 0.0f32)
+        let b_mx_dsk_x: Vec<f32> = Vec.filled(4 * hidden, 0.0f32)
+        let b_mx_dsk_a: Vec<f32> = Vec.filled(4 * hidden, 0.0f32)
+        moe_experts_coalesced_batch(xs4.view_of(), 4, n_exp, 2, b_idx, b_wt, ram_mx_w13, ram_mx_w2, tables, hidden, inter, 4.0, 25.0, true, false, false, mut b_mx_ram)
+        moe_experts_coalesced_batch_streamed(1, xs4.view_of(), 4, n_exp, 2, b_idx, b_wt, disk_mx_w13, disk_mx_w2, tables, hidden, inter, 4.0, 25.0, true, false, false, mut b_mx_dsk_x, mut lru)?
+        moe_experts_coalesced_batch_streamed(1, xs4.view_of(), 4, n_exp, 2, b_idx, b_wt, disk_mx_w13, disk_mx_w2, tables, hidden, inter, 4.0, 25.0, true, true, false, mut b_mx_dsk_a, mut lru)?
+        assert lru.peak_allocated_bytes <= budget
+        for s in 0u64..lru.slots.len() { assert !lru.slots[s].pinned }
+        for i in 0u64..(4 * hidden) {
+            assert std.f32.abs(b_mx_ram[i] - b_mx_dsk_x[i]) < 1.0e-5
+            assert std.f32.abs(b_mx_ram[i] - b_mx_dsk_a[i]) < 1.0e-5
+        }
+    }
+}
+
+test "parallel Rank-64 Q8_32 fused_message_gate_qkv_3x matches exact F32 and ARM64 sdot" {
+    provide { std.tasks.PoolTasks } {
+        let h: u64 = 128
+        let r: u64 = 64
+        let q_in: Vec<f32> = Vec.with_capacity<f32>(h)
+        let k_in: Vec<f32> = Vec.with_capacity<f32>(h)
+        let v_in: Vec<f32> = Vec.with_capacity<f32>(h)
+        let msgs: Vec<f32> = Vec.with_capacity<f32>(3 * h)
+        for i in 0u64..h {
+            q_in.push(std.f32.sin(i.to_f32() * 0.13) * 0.9)
+            k_in.push(std.f32.cos(i.to_f32() * 0.17) * 0.8)
+            v_in.push(std.f32.sin(i.to_f32() * 0.21 + 0.5) * 0.7)
+        }
+        for i in 0u64..(3 * h) { msgs.push(std.f32.cos(i.to_f32() * 0.11 + 0.3) * 0.85) }
+
+        let d0: Vec<f32> = Vec.with_capacity<f32>(r * 2 * h)
+        let d1: Vec<f32> = Vec.with_capacity<f32>(r * 2 * h)
+        let d2: Vec<f32> = Vec.with_capacity<f32>(r * 2 * h)
+        let f0: Vec<f32> = Vec.with_capacity<f32>(h * r)
+        let f1: Vec<f32> = Vec.with_capacity<f32>(h * r)
+        let f2: Vec<f32> = Vec.with_capacity<f32>(h * r)
+        let g0: Vec<f32> = Vec.with_capacity<f32>(h * r)
+        let g1: Vec<f32> = Vec.with_capacity<f32>(h * r)
+        let g2: Vec<f32> = Vec.with_capacity<f32>(h * r)
+        for i in 0u64..(r * 2 * h) {
+            d0.push(std.f32.sin((i % 71).to_f32() * 0.11) * 0.06)
+            d1.push(std.f32.cos((i % 67).to_f32() * 0.13) * 0.06)
+            d2.push(std.f32.sin((i % 59).to_f32() * 0.17) * 0.06)
+        }
+        for i in 0u64..(h * r) {
+            f0.push(std.f32.cos((i % 53).to_f32() * 0.15) * 0.12)
+            f1.push(std.f32.sin((i % 47).to_f32() * 0.19) * 0.12)
+            f2.push(std.f32.cos((i % 43).to_f32() * 0.23) * 0.12)
+            g0.push(std.f32.sin((i % 61).to_f32() * 0.13) * 0.12)
+            g1.push(std.f32.cos((i % 73).to_f32() * 0.17) * 0.12)
+            g2.push(std.f32.sin((i % 79).to_f32() * 0.11) * 0.12)
+        }
+        let qd_f = inkling.quant.DenseMatrix.F32 { rows: r, cols: 2 * h, data: d0.clone() }
+        let qf_f = inkling.quant.DenseMatrix.F32 { rows: h, cols: r, data: f0.clone() }
+        let qg_f = inkling.quant.DenseMatrix.F32 { rows: h, cols: r, data: g0.clone() }
+        let kd_f = inkling.quant.DenseMatrix.F32 { rows: r, cols: 2 * h, data: d1.clone() }
+        let kf_f = inkling.quant.DenseMatrix.F32 { rows: h, cols: r, data: f1.clone() }
+        let kg_f = inkling.quant.DenseMatrix.F32 { rows: h, cols: r, data: g1.clone() }
+        let vd_f = inkling.quant.DenseMatrix.F32 { rows: r, cols: 2 * h, data: d2.clone() }
+        let vf_f = inkling.quant.DenseMatrix.F32 { rows: h, cols: r, data: f2.clone() }
+        let vg_f = inkling.quant.DenseMatrix.F32 { rows: h, cols: r, data: g2.clone() }
+
+        let qd_q = inkling.quant.quantize_dense_q8_32(d0.view_of(), r, 2 * h)
+        let qf_q = inkling.quant.quantize_dense_q8_32(f0.view_of(), h, r)
+        let qg_q = inkling.quant.quantize_dense_q8_32(g0.view_of(), h, r)
+        let kd_q = inkling.quant.quantize_dense_q8_32(d1.view_of(), r, 2 * h)
+        let kf_q = inkling.quant.quantize_dense_q8_32(f1.view_of(), h, r)
+        let kg_q = inkling.quant.quantize_dense_q8_32(g1.view_of(), h, r)
+        let vd_q = inkling.quant.quantize_dense_q8_32(d2.view_of(), r, 2 * h)
+        let vf_q = inkling.quant.quantize_dense_q8_32(f2.view_of(), h, r)
+        let vg_q = inkling.quant.quantize_dense_q8_32(g2.view_of(), h, r)
+
+        let cat1: Vec<f32> = Vec.filled(2 * h, 0.0f32)
+        let z1: Vec<f32> = Vec.filled(r, 0.0f32)
+        let ref_3: Vec<f32> = Vec.filled(3 * h, 0.0f32)
+        let ref_q8: Vec<f32> = Vec.filled(3 * h, 0.0f32)
+        let cat3: Vec<f32> = Vec.filled(6 * h, 0.0f32)
+        let out_f32: Vec<f32> = Vec.filled(3 * h, 0.0f32)
+        let out_q8_x: Vec<f32> = Vec.filled(3 * h, 0.0f32)
+        let out_q8_a: Vec<f32> = Vec.filled(3 * h, 0.0f32)
+
+        // Full-attention case (`same_h = false`)
+        fused_message_gate(q_in.view_of(), msgs[0..h], qd_f, qf_f, qg_f, h, r, 1.0e-6, false, false, mut cat1, mut z1, mut ref_3[0..h])
+        fused_message_gate(k_in.view_of(), msgs[h..(2 * h)], kd_f, kf_f, kg_f, h, r, 1.0e-6, false, false, mut cat1, mut z1, mut ref_3[h..(2 * h)])
+        fused_message_gate(v_in.view_of(), msgs[(2 * h)..(3 * h)], vd_f, vf_f, vg_f, h, r, 1.0e-6, false, false, mut cat1, mut z1, mut ref_3[(2 * h)..(3 * h)])
+        fused_message_gate(q_in.view_of(), msgs[0..h], qd_q, qf_q, qg_q, h, r, 1.0e-6, false, false, mut cat1, mut z1, mut ref_q8[0..h])
+        fused_message_gate(k_in.view_of(), msgs[h..(2 * h)], kd_q, kf_q, kg_q, h, r, 1.0e-6, false, false, mut cat1, mut z1, mut ref_q8[h..(2 * h)])
+        fused_message_gate(v_in.view_of(), msgs[(2 * h)..(3 * h)], vd_q, vf_q, vg_q, h, r, 1.0e-6, false, false, mut cat1, mut z1, mut ref_q8[(2 * h)..(3 * h)])
+        fused_message_gate_qkv_3x(q_in.view_of(), k_in.view_of(), v_in.view_of(), false, msgs.view_of(), qd_f, qf_f, qg_f, kd_f, kf_f, kg_f, vd_f, vf_f, vg_f, h, r, 1.0e-6, false, false, mut cat3, mut out_f32)
+        fused_message_gate_qkv_3x(q_in.view_of(), k_in.view_of(), v_in.view_of(), false, msgs.view_of(), qd_q, qf_q, qg_q, kd_q, kf_q, kg_q, vd_q, vf_q, vg_q, h, r, 1.0e-6, false, false, mut cat3, mut out_q8_x)
+        fused_message_gate_qkv_3x(q_in.view_of(), k_in.view_of(), v_in.view_of(), false, msgs.view_of(), qd_q, qf_q, qg_q, kd_q, kf_q, kg_q, vd_q, vf_q, vg_q, h, r, 1.0e-6, false, true, mut cat3, mut out_q8_a)
+        for i in 0u64..(3 * h) {
+            assert std.f32.abs(ref_3[i] - out_f32[i]) < 1.0e-5
+            assert std.f32.abs(ref_q8[i] - out_q8_x[i]) < 1.0e-5
+            assert std.f32.abs(out_q8_x[i] - out_q8_a[i]) < 1.0e-4
+            assert std.f32.abs(ref_3[i] - out_q8_x[i]) < 0.05
+        }
+
+        // Sliding-attention case (`same_h = true`)
+        fused_message_gate(q_in.view_of(), msgs[0..h], qd_f, qf_f, qg_f, h, r, 1.0e-6, false, false, mut cat1, mut z1, mut ref_3[0..h])
+        fused_message_gate(q_in.view_of(), msgs[h..(2 * h)], kd_f, kf_f, kg_f, h, r, 1.0e-6, false, false, mut cat1, mut z1, mut ref_3[h..(2 * h)])
+        fused_message_gate(q_in.view_of(), msgs[(2 * h)..(3 * h)], vd_f, vf_f, vg_f, h, r, 1.0e-6, false, false, mut cat1, mut z1, mut ref_3[(2 * h)..(3 * h)])
+        fused_message_gate(q_in.view_of(), msgs[0..h], qd_q, qf_q, qg_q, h, r, 1.0e-6, false, false, mut cat1, mut z1, mut ref_q8[0..h])
+        fused_message_gate(q_in.view_of(), msgs[h..(2 * h)], kd_q, kf_q, kg_q, h, r, 1.0e-6, false, false, mut cat1, mut z1, mut ref_q8[h..(2 * h)])
+        fused_message_gate(q_in.view_of(), msgs[(2 * h)..(3 * h)], vd_q, vf_q, vg_q, h, r, 1.0e-6, false, false, mut cat1, mut z1, mut ref_q8[(2 * h)..(3 * h)])
+        fused_message_gate_qkv_3x(q_in.view_of(), q_in.view_of(), q_in.view_of(), true, msgs.view_of(), qd_q, qf_q, qg_q, kd_q, kf_q, kg_q, vd_q, vf_q, vg_q, h, r, 1.0e-6, false, false, mut cat3, mut out_q8_x)
+        fused_message_gate_qkv_3x(q_in.view_of(), q_in.view_of(), q_in.view_of(), true, msgs.view_of(), qd_q, qf_q, qg_q, kd_q, kf_q, kg_q, vd_q, vf_q, vg_q, h, r, 1.0e-6, false, true, mut cat3, mut out_q8_a)
+        for i in 0u64..(3 * h) {
+            assert std.f32.abs(ref_q8[i] - out_q8_x[i]) < 1.0e-5
+            assert std.f32.abs(out_q8_x[i] - out_q8_a[i]) < 1.0e-4
+            assert std.f32.abs(ref_3[i] - out_q8_x[i]) < 0.05
         }
     }
 }

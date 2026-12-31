@@ -72,7 +72,7 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
-      - name: Run blood check, unit tests (25/25 incl. zero-alloc @budget), and lint unwired check
+      - name: Run blood check, unit tests (27/27 incl. zero-alloc @budget), and lint unwired check
         run: |
           blood check
           blood test
@@ -102,10 +102,16 @@ jobs:
           rm -rf /tmp/bad_parity && cp -r tests/fixtures/tiny_parity /tmp/bad_parity
           python3 -c "import struct; p='/tmp/bad_parity/ref_logits_p3.bin'; b=bytearray(open(p,'rb').read()); b[0:4]=struct.pack('<f', float('nan')); open(p,'wb').write(b)"
           ./target/inkling parity /tmp/bad_parity; RC4=$?
+          rm -rf /tmp/bad_parity && cp -r tests/fixtures/tiny_parity /tmp/bad_parity
+          rm -f /tmp/bad_parity/ref_logits_nvfp4_p3.bin
+          ./target/inkling parity /tmp/bad_parity --strict-quant; RC5=$?
+          rm -rf /tmp/bad_parity && cp -r tests/fixtures/tiny_parity /tmp/bad_parity
+          python3 -c "p='/tmp/bad_parity/ref_logits_p3.bin'; n=len(open(p,'rb').read()); open(p,'wb').write(b'\x00'*n)"
+          ./target/inkling parity /tmp/bad_parity; RC6=$?
           rm -rf /tmp/bad_parity
           set -e
-          echo "Negative exit codes (all must be non-zero): RC1=$RC1 RC2=$RC2 RC3=$RC3 RC4=$RC4"
-          test "$RC1" -ne 0 && test "$RC2" -ne 0 && test "$RC3" -ne 0 && test "$RC4" -ne 0
+          echo "Negative exit codes (all must be non-zero): RC1=$RC1 RC2=$RC2 RC3=$RC3 RC4=$RC4 RC5=$RC5 RC6=$RC6"
+          test "$RC1" -ne 0 && test "$RC2" -ne 0 && test "$RC3" -ne 0 && test "$RC4" -ne 0 && test "$RC5" -ne 0 && test "$RC6" -ne 0
 
       - name: Audit emitted ARM64 NEON SIMD instructions (sdot / udot / usdot / tbl / fmla)
         id: simd
@@ -208,7 +214,7 @@ jobs:
         run: |
           curl -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION="${BLOOD_VERSION}" sh
 
-      - name: Check, Test (25/25), Lint, Build, Strict Parity & Negative Checks
+      - name: Check, Test (27/27), Lint, Build, Strict Parity & Negative Checks
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
           blood --version
@@ -230,9 +236,15 @@ jobs:
           rm -rf /tmp/bad_parity && cp -r tests/fixtures/tiny_parity /tmp/bad_parity
           python3 -c "import struct; p='/tmp/bad_parity/ref_logits_p3.bin'; b=bytearray(open(p,'rb').read()); b[0:4]=struct.pack('<f', float('nan')); open(p,'wb').write(b)"
           ./target/inkling parity /tmp/bad_parity; RC4=$?
+          rm -rf /tmp/bad_parity && cp -r tests/fixtures/tiny_parity /tmp/bad_parity
+          rm -f /tmp/bad_parity/ref_logits_nvfp4_p3.bin
+          ./target/inkling parity /tmp/bad_parity --strict-quant; RC5=$?
+          rm -rf /tmp/bad_parity && cp -r tests/fixtures/tiny_parity /tmp/bad_parity
+          python3 -c "p='/tmp/bad_parity/ref_logits_p3.bin'; n=len(open(p,'rb').read()); open(p,'wb').write(b'\x00'*n)"
+          ./target/inkling parity /tmp/bad_parity; RC6=$?
           rm -rf /tmp/bad_parity
           set -e
-          test "$RC1" -ne 0 && test "$RC2" -ne 0 && test "$RC3" -ne 0 && test "$RC4" -ne 0
+          test "$RC1" -ne 0 && test "$RC2" -ne 0 && test "$RC3" -ne 0 && test "$RC4" -ne 0 && test "$RC5" -ne 0 && test "$RC6" -ne 0
           ./target/inkling bench tiny
 
   linux-arm64:
@@ -255,7 +267,7 @@ jobs:
         run: |
           curl -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION="${BLOOD_VERSION}" sh
 
-      - name: Check, Test (25/25), Lint, Build, Parity, NEON Opcode Audit & Benchmarks (ARM64)
+      - name: Check, Test (27/27), Lint, Build, Parity, NEON Opcode Audit & Benchmarks (ARM64)
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
           lscpu | grep -E "Model name|CPU\(s\)|Flags" || true
@@ -286,8 +298,14 @@ jobs:
           rm -rf /tmp/bad_parity && cp -r tests/fixtures/tiny_parity /tmp/bad_parity
           python3 -c "import struct; p='/tmp/bad_parity/ref_logits_p3.bin'; b=bytearray(open(p,'rb').read()); b[0:4]=struct.pack('<f', float('nan')); open(p,'wb').write(b)"
           ./target/inkling parity /tmp/bad_parity; RC4=$?
+          rm -rf /tmp/bad_parity && cp -r tests/fixtures/tiny_parity /tmp/bad_parity
+          rm -f /tmp/bad_parity/ref_logits_nvfp4_p3.bin
+          ./target/inkling parity /tmp/bad_parity --strict-quant; RC5=$?
+          rm -rf /tmp/bad_parity && cp -r tests/fixtures/tiny_parity /tmp/bad_parity
+          python3 -c "p='/tmp/bad_parity/ref_logits_p3.bin'; n=len(open(p,'rb').read()); open(p,'wb').write(b'\x00'*n)"
+          ./target/inkling parity /tmp/bad_parity; RC6=$?
           rm -rf /tmp/bad_parity
           set -e
-          test "$RC1" -ne 0 && test "$RC2" -ne 0 && test "$RC3" -ne 0 && test "$RC4" -ne 0
+          test "$RC1" -ne 0 && test "$RC2" -ne 0 && test "$RC3" -ne 0 && test "$RC4" -ne 0 && test "$RC5" -ne 0 && test "$RC6" -ne 0
           ./target/inkling bench tiny
           ./target/inkling bench mini4q4

@@ -732,6 +732,36 @@ priv fn run_layer_token_streaming(
     n_blocks
 }
 
+priv fn experts_is_mxfp8(ew: inkling.quant.ExpertWeights) -> bool {
+    match ew {
+        .MXFP8 { .. } => true
+        .DiskStreamed { is_mxfp8, .. } => is_mxfp8
+        _ => false
+    }
+}
+
+priv fn probe_vec_stats(a: [f32], b: [f32]) -> (f32, f32, f32, f32) {
+    let dot: f64 = 0.0
+    let na2: f64 = 0.0
+    let nb2: f64 = 0.0
+    let diff2: f64 = 0.0
+    for i in 0u64..a.len() {
+        let av: f64 = a[i].to_f64()
+        let bv: f64 = b[i].to_f64()
+        let dv: f64 = bv - av
+        dot += av * bv
+        na2 += av * av
+        nb2 += bv * bv
+        diff2 += dv * dv
+    }
+    let na: f64 = std.f64.sqrt(na2)
+    let nb: f64 = std.f64.sqrt(nb2)
+    let denom: f64 = na * nb
+    let cos: f32 = if denom > 1.0e-12 { (dot / denom).to_f32() } else { 0.0 }
+    let rel: f32 = if nb > 1.0e-12 { (std.f64.sqrt(diff2) / nb).to_f32() } else { 0.0 }
+    (cos, rel, na.to_f32(), nb.to_f32())
+}
+
 /// Complete single-token forward pass of Inkling 2 Mini (ZERO heap allocations!).
 /// Runs prelude (`0..core_start`), `passes` loops of the core (`core_start..core_end`)
 /// with batched cross-pass message attention residuals, coda (`core_end..num_layers`),
@@ -760,6 +790,8 @@ pub fn Inkling2Model.forward_token(
     let cap0: u64 = cfg.map_dspark_visit(5, passes)
     let cap1: u64 = cfg.map_dspark_visit(23, passes)
     let cap2: u64 = cfg.map_dspark_visit(41, passes)
+    let probe_h1: Vec<f32> = if cache.probe_passes { Vec.filled(h, 0.0f32) } else { [] }
+    let probe_h2: Vec<f32> = if cache.probe_passes { Vec.filled(h, 0.0f32) } else { [] }
 
     // 1. Token embedding + embed_norm -> arena.h
     m.embed_token_into(tok_id, mut arena.norm_partial, mut arena.h)
@@ -773,6 +805,9 @@ pub fn Inkling2Model.forward_token(
         n_blocks = run_layer_token(
             m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mut cache, mut arena,
         )
+        if cache.trace_routing {
+            cache.record_route(pos, 0, visit, l_idx, experts_is_mxfp8(m.layers[l_idx].experts_w13), arena.router_indices.view_of(), arena.router_weights.view_of())
+        }
         visit += 1
     }
 
@@ -793,8 +828,12 @@ pub fn Inkling2Model.forward_token(
         n_blocks = run_layer_token(
             m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mut cache, mut arena,
         )
+        if cache.trace_routing {
+            cache.record_route(pos, 0, visit, l_idx, experts_is_mxfp8(m.layers[l_idx].experts_w13), arena.router_indices.view_of(), arena.router_weights.view_of())
+        }
         visit += 1
     }
+    if cache.probe_passes { copy_slice_f32(arena.h.view_of(), mut probe_h1) }
 
     // 4. Subsequent passes (pass 1..passes-1): restart from pre-loop state + batched cross-pass messages!
     for p in 1u64..passes {
@@ -841,8 +880,19 @@ pub fn Inkling2Model.forward_token(
             n_blocks = run_layer_token(
                 m, m.layers[l_idx], kv_slot, conv_slot, pos, n_blocks, true, j * 4 * h, rt, mut cache, mut arena,
             )
+            if cache.trace_routing {
+                cache.record_route(pos, p, visit, l_idx, experts_is_mxfp8(m.layers[l_idx].experts_w13), arena.router_indices.view_of(), arena.router_weights.view_of())
+            }
             visit += 1
         }
+        if cache.probe_passes && p == 1 { copy_slice_f32(arena.h.view_of(), mut probe_h2) }
+    }
+    if cache.probe_passes {
+        let (c12, d12, n1, n2) = if passes >= 2 { probe_vec_stats(probe_h1.view_of(), probe_h2.view_of()) } else { (1.0f32, 0.0f32, 0.0f32, 0.0f32) }
+        let (c23, d23, _, n3) = if passes >= 3 { probe_vec_stats(probe_h2.view_of(), arena.h.view_of()) } else { (1.0f32, 0.0f32, n2, n2) }
+        cache.pass_probes.push(inkling.cache.PassProbeRow {
+            step: pos, tok_id, cos_h12: c12, cos_h23: c23, rel_d12: d12, rel_d23: d23, norm_h1: n1, norm_h2: n2, norm_h3: n3,
+        })
     }
 
     // 5. Coda layers (core_end..num_hidden_layers)
@@ -850,6 +900,9 @@ pub fn Inkling2Model.forward_token(
         n_blocks = run_layer_token(
             m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mut cache, mut arena,
         )
+        if cache.trace_routing {
+            cache.record_route(pos, 0, visit, l_idx, experts_is_mxfp8(m.layers[l_idx].experts_w13), arena.router_indices.view_of(), arena.router_weights.view_of())
+        }
         visit += 1
     }
 
@@ -896,11 +949,15 @@ pub fn Inkling2Model.forward_token_streaming(
     mut arena: inkling.cache.ScratchArena,
 ) needs { std.tasks.Tasks, std.sys.Fs } fails { inkling.safetensors.StError } {
     let err_snap = cache.snapshot_for_batch(1)
+    let trace_len0: u64 = cache.routing_trace.len()
+    let probe_len0: u64 = cache.pass_probes.len()
     try {
         m.forward_token_streaming_inner(tok_id, rt, compute_logits, capture_dspark, mut cache, mut arena)?
     } catch {
         e => {
             cache.restore(err_snap)
+            while cache.routing_trace.len() > trace_len0 { let _ = try cache.routing_trace.pop() }
+            while cache.pass_probes.len() > probe_len0 { let _ = try cache.pass_probes.pop() }
             fail e
         }
     }
@@ -920,6 +977,7 @@ priv fn Inkling2Model.forward_token_streaming_inner(
     let h: u64 = cfg.hidden_size
     let eps: f32 = cfg.rms_norm_eps
     let pos: u64 = cache.seq_len
+    cache.expert_lru.set_token_step(pos)
     let passes: u64 = cache.passes
     let start: u64 = cfg.core_start
     let end: u64 = cfg.core_end
@@ -928,6 +986,8 @@ priv fn Inkling2Model.forward_token_streaming_inner(
     let cap0: u64 = cfg.map_dspark_visit(5, passes)
     let cap1: u64 = cfg.map_dspark_visit(23, passes)
     let cap2: u64 = cfg.map_dspark_visit(41, passes)
+    let probe_h1: Vec<f32> = if cache.probe_passes { Vec.filled(h, 0.0f32) } else { [] }
+    let probe_h2: Vec<f32> = if cache.probe_passes { Vec.filled(h, 0.0f32) } else { [] }
 
     m.embed_token_into(tok_id, mut arena.norm_partial, mut arena.h)
 
@@ -939,6 +999,9 @@ priv fn Inkling2Model.forward_token_streaming_inner(
         n_blocks = run_layer_token_streaming(
             m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mut cache, mut arena,
         )?
+        if cache.trace_routing {
+            cache.record_route(pos, 0, visit, l_idx, experts_is_mxfp8(m.layers[l_idx].experts_w13), arena.router_indices.view_of(), arena.router_weights.view_of())
+        }
         visit += 1
     }
 
@@ -957,8 +1020,12 @@ priv fn Inkling2Model.forward_token_streaming_inner(
         n_blocks = run_layer_token_streaming(
             m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mut cache, mut arena,
         )?
+        if cache.trace_routing {
+            cache.record_route(pos, 0, visit, l_idx, experts_is_mxfp8(m.layers[l_idx].experts_w13), arena.router_indices.view_of(), arena.router_weights.view_of())
+        }
         visit += 1
     }
+    if cache.probe_passes { copy_slice_f32(arena.h.view_of(), mut probe_h1) }
 
     for p in 1u64..passes {
         let prev_start_b: u64 = num_pre_blocks + 1
@@ -994,14 +1061,28 @@ priv fn Inkling2Model.forward_token_streaming_inner(
             n_blocks = run_layer_token_streaming(
                 m, m.layers[l_idx], kv_slot, conv_slot, pos, n_blocks, true, j * 4 * h, rt, mut cache, mut arena,
             )?
+            if cache.trace_routing {
+                cache.record_route(pos, p, visit, l_idx, experts_is_mxfp8(m.layers[l_idx].experts_w13), arena.router_indices.view_of(), arena.router_weights.view_of())
+            }
             visit += 1
         }
+        if cache.probe_passes && p == 1 { copy_slice_f32(arena.h.view_of(), mut probe_h2) }
+    }
+    if cache.probe_passes {
+        let (c12, d12, n1, n2) = if passes >= 2 { probe_vec_stats(probe_h1.view_of(), probe_h2.view_of()) } else { (1.0f32, 0.0f32, 0.0f32, 0.0f32) }
+        let (c23, d23, _, n3) = if passes >= 3 { probe_vec_stats(probe_h2.view_of(), arena.h.view_of()) } else { (1.0f32, 0.0f32, n2, n2) }
+        cache.pass_probes.push(inkling.cache.PassProbeRow {
+            step: pos, tok_id, cos_h12: c12, cos_h23: c23, rel_d12: d12, rel_d23: d23, norm_h1: n1, norm_h2: n2, norm_h3: n3,
+        })
     }
 
     for l_idx in end..cfg.num_hidden_layers {
         n_blocks = run_layer_token_streaming(
             m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mut cache, mut arena,
         )?
+        if cache.trace_routing {
+            cache.record_route(pos, 0, visit, l_idx, experts_is_mxfp8(m.layers[l_idx].experts_w13), arena.router_indices.view_of(), arena.router_weights.view_of())
+        }
         visit += 1
     }
 
@@ -2159,6 +2240,7 @@ priv fn Inkling2Model.forward_batch_verify_tracked_streaming_inner(
 
     let eps: f32 = cfg.rms_norm_eps
     let pos_base: u64 = cache.seq_len
+    cache.expert_lru.set_token_step(pos_base)
     let passes: u64 = cache.passes
     let start: u64 = cfg.core_start
     let end: u64 = cfg.core_end
@@ -2457,7 +2539,7 @@ pub fn load_from_safetensors(
             bytes, hdr, if is_official { "$pfx.mlp_norm.weight" } else { "$pfx.post_attention_layernorm.weight" },
         )?
 
-        let gate_q: inkling.config.QuantKind = match rt.dense_quant {
+        let gate_q: inkling.config.QuantKind = match rt.gate_quant {
             .F32 => inkling.config.QuantKind.F32
             .BF16 => inkling.config.QuantKind.F32
             _ => if cfg.gate_rank >= 32 && (cfg.gate_rank % 32) == 0 { inkling.config.QuantKind.Q8_32 } else { inkling.config.QuantKind.F32 }
@@ -2793,7 +2875,7 @@ pub fn load_from_model_dir(
             if is_official { "$pfx.mlp_norm.weight" } else { "$pfx.post_attention_layernorm.weight" },
         )?
 
-        let gate_q: inkling.config.QuantKind = match rt.dense_quant {
+        let gate_q: inkling.config.QuantKind = match rt.gate_quant {
             .F32 => inkling.config.QuantKind.F32
             .BF16 => inkling.config.QuantKind.F32
             _ => if cfg.gate_rank >= 32 && (cfg.gate_rank % 32) == 0 { inkling.config.QuantKind.Q8_32 } else { inkling.config.QuantKind.F32 }

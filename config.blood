@@ -71,6 +71,16 @@ pub enum KvQuant {
     Q4
 }
 
+/// Eviction policy for the bounded CPU SSD expert cache (`ExpertLruCache`).
+/// - `ClassLru`: 8-class decaying-frequency LRU (`age / 2^class`, 128-token half-life, persistent 12 KiB
+///   frequency sketch; beats pure LRU at every tested budget 256 MiB..12 GiB on real 26.4B traces).
+/// - `Lru`: strict least-recently-used eviction.
+@derive(Copy, Eq, Show)
+pub enum ExpertCachePolicy {
+    Lru
+    ClassLru
+}
+
 /// Auto-detects whether to use the Apple Silicon / ARM64 NEON `sdot`/`usdot` 128-bit fast path
 /// (`Aarch64`) vs the x86-64 AVX2 `i16x16.madd` (`vpmaddwd`) fast path (`X86_64`).
 pub fn detect_default_arm_sdot() -> bool {
@@ -89,11 +99,13 @@ pub struct RuntimeConfig {
     pub fast_sdot: bool
     pub use_arm_sdot: bool
     pub dense_quant: QuantKind
+    pub gate_quant: QuantKind
     pub lm_head_quant: QuantKind
     pub use_fast_math: bool
     pub use_speculative: bool
     pub max_verify_block: u64
     pub expert_cache_mb: u64
+    pub cache_policy: ExpertCachePolicy
     pub temperature: f32
     pub top_k: u64
     pub top_p: f32
@@ -108,11 +120,13 @@ pub fn RuntimeConfig.default_fast() -> RuntimeConfig {
         fast_sdot: true,
         use_arm_sdot: detect_default_arm_sdot(),
         dense_quant: QuantKind.Q8_32,
+        gate_quant: QuantKind.Q8_32,
         lm_head_quant: QuantKind.Q4_32,
         use_fast_math: true,
         use_speculative: false,
         max_verify_block: 8,
         expert_cache_mb: 0,
+        cache_policy: ExpertCachePolicy.ClassLru,
         temperature: 0.0,
         top_k: 40,
         top_p: 0.95,
@@ -128,11 +142,13 @@ pub fn RuntimeConfig.exact_f32() -> RuntimeConfig {
         fast_sdot: false,
         use_arm_sdot: false,
         dense_quant: QuantKind.F32,
+        gate_quant: QuantKind.F32,
         lm_head_quant: QuantKind.F32,
         use_fast_math: false,
         use_speculative: false,
         max_verify_block: 1,
         expert_cache_mb: 0,
+        cache_policy: ExpertCachePolicy.Lru,
         temperature: 0.0,
         top_k: 0,
         top_p: 1.0,

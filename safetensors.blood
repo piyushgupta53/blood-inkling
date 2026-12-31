@@ -340,9 +340,8 @@ pub struct CheckpointIndex {
     pub tensor_to_shard: Map<str, u64>
 }
 
-/// Positional `pread` of `[offset, offset + len)` from `path` directly into a caller-owned
-/// pre-allocated `std.bytes.Bytes` buffer (ZERO heap allocation once `dst.cap() >= len`!).
-pub fn read_range_into(
+priv fn read_fd_range_into(
+    fd: std.os.Fd,
     path: str,
     offset: u64,
     len: u64,
@@ -355,8 +354,6 @@ pub fn read_range_into(
     if dst.cap() < len {
         dst.reserve(len)
     }
-    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { _ => fail .Io { msg: "open failed for $path" } }
-    defer { std.sys.close_quiet(move fd) }
     let got: u64 = 0
     while got < len {
         let n: u64 = std.sys.Fs.read_at(fd, offset + got, len - got, mut dst) catch {
@@ -366,6 +363,47 @@ pub fn read_range_into(
             fail .Io { msg: "unexpected EOF reading $path" }
         }
         got += n
+    }
+}
+
+/// Positional `pread` of `[offset, offset + len)` from `path` directly into a caller-owned
+/// pre-allocated `std.bytes.Bytes` buffer (ZERO heap allocation once `dst.cap() >= len`!).
+pub fn read_range_into(
+    path: str,
+    offset: u64,
+    len: u64,
+    mut dst: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { StError } {
+    if len == 0 {
+        dst.clear()
+        return
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { _ => fail .Io { msg: "open failed for $path" } }
+    defer { std.sys.close_quiet(move fd) }
+    read_fd_range_into(fd, path, offset, len, mut dst)?
+}
+
+/// Reads 4 expert tensor slices (`w13_w, w13_s, w2_w, w2_s`) with a SINGLE `open`/`close` when all
+/// four slices reside in the same safetensors shard (as in official single-shard `Inkling-2-Mini`),
+/// falling back to per-range opens for multi-shard splits.
+pub fn read_4_ranges_into(
+    p0: str, o0: u64, l0: u64, mut d0: std.bytes.Bytes,
+    p1: str, o1: u64, l1: u64, mut d1: std.bytes.Bytes,
+    p2: str, o2: u64, l2: u64, mut d2: std.bytes.Bytes,
+    p3: str, o3: u64, l3: u64, mut d3: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { StError } {
+    if p0 == p1 && p0 == p2 && p0 == p3 && p0.len() > 0 {
+        let fd = std.sys.Fs.open(p0, std.sys.OpenHow.Read) catch { _ => fail .Io { msg: "open failed for $p0" } }
+        defer { std.sys.close_quiet(move fd) }
+        read_fd_range_into(fd, p0, o0, l0, mut d0)?
+        read_fd_range_into(fd, p1, o1, l1, mut d1)?
+        read_fd_range_into(fd, p2, o2, l2, mut d2)?
+        read_fd_range_into(fd, p3, o3, l3, mut d3)?
+    } else {
+        read_range_into(p0, o0, l0, mut d0)?
+        read_range_into(p1, o1, l1, mut d1)?
+        read_range_into(p2, o2, l2, mut d2)?
+        read_range_into(p3, o3, l3, mut d3)?
     }
 }
 
