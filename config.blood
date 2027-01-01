@@ -92,6 +92,19 @@ pub enum ExpertIoMode {
     Lru
 }
 
+/// MoE prefill optimization mode for controlled 4-way ablation:
+/// - `Base`: Original 1-row coalesced kernels + serial wave I/O + per-wave scratch allocation.
+/// - `FourRow`: 4-row unpack-once L1 NVFP4/MXFP8 prefill kernels alone (serial wave I/O).
+/// - `Overlap`: Overlapped single-barrier I/O+compute + LPT scheduling + persistent FD + reusable scratch alone (1-row kernels).
+/// - `Both`: 4-row prefill kernels + overlapped I/O + persistent FD + reusable scratch combined (default).
+@derive(Copy, Eq, Show)
+pub enum PrefillMode {
+    Base
+    FourRow
+    Overlap
+    Both
+}
+
 /// Auto-detects whether to use the Apple Silicon / ARM64 NEON `sdot`/`usdot` 128-bit fast path
 /// (`Aarch64`) vs the x86-64 AVX2 `i16x16.madd` (`vpmaddwd`) fast path (`X86_64`).
 pub fn detect_default_arm_sdot() -> bool {
@@ -116,6 +129,7 @@ pub struct RuntimeConfig {
     pub use_speculative: bool
     pub max_verify_block: u64
     pub prefill_batch: u64
+    pub prefill_mode: PrefillMode
     pub expert_io: ExpertIoMode
     pub expert_cache_mb: u64
     pub cache_policy: ExpertCachePolicy
@@ -140,6 +154,7 @@ pub fn RuntimeConfig.default_fast() -> RuntimeConfig {
         use_speculative: false,
         max_verify_block: 8,
         prefill_batch: 128,
+        prefill_mode: PrefillMode.Both,
         expert_io: ExpertIoMode.Mmap,
         expert_cache_mb: 0,
         cache_policy: ExpertCachePolicy.ClassLru,
@@ -177,6 +192,7 @@ pub fn RuntimeConfig.exact_f32() -> RuntimeConfig {
         use_speculative: false,
         max_verify_block: 1,
         prefill_batch: 8,
+        prefill_mode: PrefillMode.Base,
         expert_io: ExpertIoMode.Lru,
         expert_cache_mb: 0,
         cache_policy: ExpertCachePolicy.Lru,

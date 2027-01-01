@@ -234,6 +234,174 @@ pub fn MoeBalancedScratch.new(top_k: u64, inter: u64) -> MoeBalancedScratch {
     }
 }
 
+/// Per-worker reusable L1/L2 scratch buffers for multi-token coalesced MoE prefill (zero per-wave heap churn).
+pub struct PrefillWorkerScratch {
+    pub act_batch: Vec<f32>
+    pub lx_f32: Vec<f32>
+    pub le16: Vec<i16>
+    pub lo16: Vec<i16>
+    pub le8: Vec<i8>
+    pub lo8: Vec<i8>
+    pub ls: Vec<f32>
+    pub ae16: Vec<i16>
+    pub ao16: Vec<i16>
+    pub ae8: Vec<i8>
+    pub ao8: Vec<i8>
+    pub asc: Vec<f32>
+    pub tmp_e_out: Vec<f32>
+    // L1-resident unpack-once buffers for 4 weight rows (reused across all `cm` tokens per 4-row tile!).
+    pub w4_l16: Vec<i16>
+    pub w4_h16: Vec<i16>
+    pub w4_l8: Vec<i8>
+    pub w4_h8: Vec<i8>
+    pub w4_s: Vec<f32>
+    pub w4_f32: Vec<f32>
+    pub w_out: Vec<f32>
+}
+
+pub fn PrefillWorkerScratch.empty() -> PrefillWorkerScratch {
+    PrefillWorkerScratch {
+        act_batch: [],
+        lx_f32: [],
+        le16: [],
+        lo16: [],
+        le8: [],
+        lo8: [],
+        ls: [],
+        ae16: [],
+        ao16: [],
+        ae8: [],
+        ao8: [],
+        asc: [],
+        tmp_e_out: [],
+        w4_l16: [],
+        w4_h16: [],
+        w4_l8: [],
+        w4_h8: [],
+        w4_s: [],
+        w4_f32: [],
+        w_out: [],
+    }
+}
+
+/// Reusable multi-token coalesced MoE prefill scratch held in `ScratchArena` across all 48 layer visits.
+pub struct PrefillMoeScratch {
+    pub all_xe8: Vec<i8>
+    pub all_xo8: Vec<i8>
+    pub all_xe16: Vec<i16>
+    pub all_xo16: Vec<i16>
+    pub all_xs: Vec<f32>
+    pub counts: Vec<u64>
+    pub offsets: Vec<u64>
+    pub cursor: Vec<u64>
+    pub route_tok: Vec<u64>
+    pub route_wt: Vec<f32>
+    pub workers: Vec<PrefillWorkerScratch>
+}
+
+pub fn PrefillMoeScratch.empty() -> PrefillMoeScratch {
+    PrefillMoeScratch {
+        all_xe8: [],
+        all_xo8: [],
+        all_xe16: [],
+        all_xo16: [],
+        all_xs: [],
+        counts: [],
+        offsets: [],
+        cursor: [],
+        route_tok: [],
+        route_wt: [],
+        workers: [],
+    }
+}
+
+pub fn PrefillWorkerScratch.ensure_for(
+    mut ws: PrefillWorkerScratch,
+    max_cm: u64,
+    total_out: u64,
+    hidden: u64,
+    inter: u64,
+    use_arm_sdot: bool,
+    need_nvfp4: bool,
+    need_mxfp8: bool,
+) {
+    let cm: u64 = if max_cm < 1 { 1 } else if max_cm > 32 { 32 } else { max_cm }
+    let half_h: u64 = hidden / 2
+    let ng_h: u64 = hidden / 16
+    let half_i: u64 = inter / 2
+    let ng_i: u64 = inter / 16
+    let max_half: u64 = if half_h > half_i { half_h } else { half_i }
+    let max_ng: u64 = if ng_h > ng_i { ng_h } else { ng_i }
+    let max_dim: u64 = if hidden > inter { hidden } else { inter }
+    if ws.tmp_e_out.len() < hidden { ws.tmp_e_out = Vec.filled(hidden, 0.0f32) }
+    if ws.w_out.len() < total_out { ws.w_out = Vec.filled(total_out, 0.0f32) }
+    if ws.act_batch.len() < cm * inter { ws.act_batch = Vec.filled(cm * inter, 0.0f32) }
+    if need_mxfp8 {
+        if ws.lx_f32.len() < cm * hidden { ws.lx_f32 = Vec.filled(cm * hidden, 0.0f32) }
+        if ws.w4_f32.len() < 4 * max_dim { ws.w4_f32 = Vec.filled(4 * max_dim, 0.0f32) }
+    }
+    if need_nvfp4 {
+        if ws.ls.len() < cm * ng_h { ws.ls = Vec.filled(cm * ng_h, 0.0f32) }
+        if ws.asc.len() < cm * ng_i { ws.asc = Vec.filled(cm * ng_i, 0.0f32) }
+        if ws.w4_s.len() < 4 * max_ng { ws.w4_s = Vec.filled(4 * max_ng, 0.0f32) }
+        if use_arm_sdot {
+            if ws.le8.len() < cm * half_h { ws.le8 = Vec.filled(cm * half_h, 0i8) }
+            if ws.lo8.len() < cm * half_h { ws.lo8 = Vec.filled(cm * half_h, 0i8) }
+            if ws.ae8.len() < cm * half_i { ws.ae8 = Vec.filled(cm * half_i, 0i8) }
+            if ws.ao8.len() < cm * half_i { ws.ao8 = Vec.filled(cm * half_i, 0i8) }
+            if ws.w4_l8.len() < 4 * max_half { ws.w4_l8 = Vec.filled(4 * max_half, 0i8) }
+            if ws.w4_h8.len() < 4 * max_half { ws.w4_h8 = Vec.filled(4 * max_half, 0i8) }
+        } else {
+            if ws.le16.len() < cm * half_h { ws.le16 = Vec.filled(cm * half_h, 0i16) }
+            if ws.lo16.len() < cm * half_h { ws.lo16 = Vec.filled(cm * half_h, 0i16) }
+            if ws.ae16.len() < cm * half_i { ws.ae16 = Vec.filled(cm * half_i, 0i16) }
+            if ws.ao16.len() < cm * half_i { ws.ao16 = Vec.filled(cm * half_i, 0i16) }
+            if ws.w4_l16.len() < 4 * max_half { ws.w4_l16 = Vec.filled(4 * max_half, 0i16) }
+            if ws.w4_h16.len() < 4 * max_half { ws.w4_h16 = Vec.filled(4 * max_half, 0i16) }
+        }
+    }
+}
+
+pub fn PrefillMoeScratch.ensure_for(
+    mut pf: PrefillMoeScratch,
+    n_workers: u64,
+    num_tokens: u64,
+    num_experts: u64,
+    total_routes: u64,
+    hidden: u64,
+    inter: u64,
+    use_arm_sdot: bool,
+    need_nvfp4: bool,
+    need_mxfp8: bool,
+) {
+    let half_h: u64 = hidden / 2
+    let ng_h: u64 = hidden / 16
+    let total_out: u64 = num_tokens * hidden
+    if need_nvfp4 {
+        if pf.all_xs.len() < num_tokens * ng_h { pf.all_xs = Vec.filled(num_tokens * ng_h, 0.0f32) }
+        if use_arm_sdot {
+            if pf.all_xe8.len() < num_tokens * half_h { pf.all_xe8 = Vec.filled(num_tokens * half_h, 0i8) }
+            if pf.all_xo8.len() < num_tokens * half_h { pf.all_xo8 = Vec.filled(num_tokens * half_h, 0i8) }
+        } else {
+            if pf.all_xe16.len() < num_tokens * half_h { pf.all_xe16 = Vec.filled(num_tokens * half_h, 0i16) }
+            if pf.all_xo16.len() < num_tokens * half_h { pf.all_xo16 = Vec.filled(num_tokens * half_h, 0i16) }
+        }
+    }
+    if pf.counts.len() < num_experts { pf.counts = Vec.filled(num_experts, 0u64) }
+    if pf.offsets.len() < num_experts + 1 { pf.offsets = Vec.filled(num_experts + 1, 0u64) }
+    if pf.cursor.len() < num_experts + 1 { pf.cursor = Vec.filled(num_experts + 1, 0u64) }
+    if pf.route_tok.len() < total_routes { pf.route_tok = Vec.filled(total_routes, 0u64) }
+    if pf.route_wt.len() < total_routes { pf.route_wt = Vec.filled(total_routes, 0.0f32) }
+    let nw: u64 = if n_workers < 1 { 1 } else { n_workers }
+    while pf.workers.len() < nw {
+        pf.workers.push(PrefillWorkerScratch.empty())
+    }
+    let max_cm: u64 = if num_tokens > 32 { 32 } else { num_tokens }
+    for w in 0u64..nw {
+        pf.workers[w].ensure_for(max_cm, total_out, hidden, inter, use_arm_sdot, need_nvfp4, need_mxfp8)
+    }
+}
+
 /// Zero-allocation Q8_16 pre-widened `i16` quantization into caller-owned stack/batch slices (for NVFP4 `i16x16.madd`).
 pub fn quantize_act_q8_16_i16(
     src: [f32],

@@ -6044,6 +6044,1166 @@ priv fn mxfp8_coalesced_down_row(
     }
 }
 
+// ============================================================================
+// 4-Row Unpack-Once L1 Coalesced Prefill Kernels (AVX2 madd, ARM64 NEON sdot, MXFP8 FP32)
+// ============================================================================
+
+/// Unpacks 1 NVFP4 weight row ONCE into L1-resident `i16` (`wl_out`, `wh_out`) + FP32 `ws_out`
+/// so all `cm` coalesced tokens reuse the unpacked weights with ZERO `swizzle`/`widen`/`e4m3_lut` ops!
+priv fn nvfp4_unpack_1row_i16(
+    rp: [u8],
+    rs: [u8],
+    e4m3_lut: [f32; 256],
+    ng16: u64,
+    mut wl_out: [i16],
+    mut wh_out: [i16],
+    mut ws_out: [f32],
+) {
+    let n_bytes: u64 = ng16 * 8
+    if rp.len() < n_bytes || rs.len() < ng16 || wl_out.len() < n_bytes || wh_out.len() < n_bytes || ws_out.len() < ng16 {
+        return
+    }
+    let m16 = std.simd.u8x16.splat(0x0F)
+    let sh16 = std.simd.u8x16.splat(4)
+    let lut16 = std.simd.u8x16.from_array(inkling.quant.E2M1_X2_U8)
+    let g: u64 = 0
+    while g + 2 <= ng16 {
+        let off: u64 = g * 8
+        let pk = std.simd.u8x16.load_slice(rp, off)
+        let wl = std.simd.i16x16.widen_i8(u8x16_as_i8x16(std.simd.u8x16.swizzle(lut16, pk & m16)))
+        let wh = std.simd.i16x16.widen_i8(u8x16_as_i8x16(std.simd.u8x16.swizzle(lut16, pk >> sh16)))
+        std.simd.i16x16.store_slice(wl, mut wl_out, off)
+        std.simd.i16x16.store_slice(wh, mut wh_out, off)
+        ws_out[g] = e4m3_lut[rs[g].to_u64()]
+        ws_out[g + 1] = e4m3_lut[rs[g + 1].to_u64()]
+        g += 2
+    }
+    while g < ng16 {
+        let off: u64 = g * 8
+        for p in 0u64..8u64 {
+            let b: u8 = rp[off + p]
+            wl_out[off + p] = inkling.quant.E2M1_X2_I8[(b & 0x0F).to_u64()].to_i16()
+            wh_out[off + p] = inkling.quant.E2M1_X2_I8[(b >> 4).to_u64()].to_i16()
+        }
+        ws_out[g] = e4m3_lut[rs[g].to_u64()]
+        g += 1
+    }
+}
+
+/// Zero-spill AVX2 4-row × 2-token unpacked `i16x16.madd` kernel (8 YMM accs + 4 act regs, 0 unpacks!).
+/// Numerically bit-identical to `nvfp4_1row_batch_madd` while doing 4x fewer activation loads and 2x-8x fewer NVFP4 unpacks!
+priv fn nvfp4_4row_unpacked_2tok_madd(
+    wl0: [i16], wl1: [i16], wl2: [i16], wl3: [i16],
+    wh0: [i16], wh1: [i16], wh2: [i16], wh3: [i16],
+    ws0: [f32], ws1: [f32], ws2: [f32], ws3: [f32],
+    e0: [i16], e1: [i16],
+    o0: [i16], o1: [i16],
+    s0: [f32], s1: [f32],
+    ng16: u64,
+    t: u64,
+    mut d0: [f32], mut d1: [f32], mut d2: [f32], mut d3: [f32],
+) {
+    let n_bytes: u64 = ng16 * 8
+    if wl0.len() < n_bytes || wl1.len() < n_bytes || wl2.len() < n_bytes || wl3.len() < n_bytes { return }
+    if wh0.len() < n_bytes || wh1.len() < n_bytes || wh2.len() < n_bytes || wh3.len() < n_bytes { return }
+    if ws0.len() < ng16 || ws1.len() < ng16 || ws2.len() < ng16 || ws3.len() < ng16 { return }
+    if e0.len() < n_bytes || e1.len() < n_bytes || o0.len() < n_bytes || o1.len() < n_bytes { return }
+    if s0.len() < ng16 || s1.len() < ng16 { return }
+    if d0.len() < t + 2 || d1.len() < t + 2 || d2.len() < t + 2 || d3.len() < t + 2 { return }
+
+    let a00 = std.simd.f32x8.splat(0.0); let a01 = std.simd.f32x8.splat(0.0)
+    let a10 = std.simd.f32x8.splat(0.0); let a11 = std.simd.f32x8.splat(0.0)
+    let a20 = std.simd.f32x8.splat(0.0); let a21 = std.simd.f32x8.splat(0.0)
+    let a30 = std.simd.f32x8.splat(0.0); let a31 = std.simd.f32x8.splat(0.0)
+    let g: u64 = 0
+    while g + 2 <= ng16 {
+        let off: u64 = g * 8
+        let e0v = std.simd.i16x16.load_slice(e0, off)
+        let o0v = std.simd.i16x16.load_slice(o0, off)
+        let e1v = std.simd.i16x16.load_slice(e1, off)
+        let o1v = std.simd.i16x16.load_slice(o1, off)
+        let s0a: f32 = s0[g]; let s0b: f32 = s0[g + 1]
+        let s1a: f32 = s1[g]; let s1b: f32 = s1[g + 1]
+
+        let w0l = std.simd.i16x16.load_slice(wl0, off)
+        let w0h = std.simd.i16x16.load_slice(wh0, off)
+        let w0a: f32 = ws0[g]; let w0b: f32 = ws0[g + 1]
+        let p00 = std.simd.i32x8.wrapping_add(std.simd.i16x16.madd(w0l, e0v), std.simd.i16x16.madd(w0h, o0v))
+        let c00a: f32 = w0a * s0a; let c00b: f32 = w0b * s0b
+        a00 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(p00), std.simd.f32x8.from_array([c00a, c00a, c00a, c00a, c00b, c00b, c00b, c00b]), a00)
+        let p01 = std.simd.i32x8.wrapping_add(std.simd.i16x16.madd(w0l, e1v), std.simd.i16x16.madd(w0h, o1v))
+        let c01a: f32 = w0a * s1a; let c01b: f32 = w0b * s1b
+        a01 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(p01), std.simd.f32x8.from_array([c01a, c01a, c01a, c01a, c01b, c01b, c01b, c01b]), a01)
+
+        let w1l = std.simd.i16x16.load_slice(wl1, off)
+        let w1h = std.simd.i16x16.load_slice(wh1, off)
+        let w1a: f32 = ws1[g]; let w1b: f32 = ws1[g + 1]
+        let p10 = std.simd.i32x8.wrapping_add(std.simd.i16x16.madd(w1l, e0v), std.simd.i16x16.madd(w1h, o0v))
+        let c10a: f32 = w1a * s0a; let c10b: f32 = w1b * s0b
+        a10 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(p10), std.simd.f32x8.from_array([c10a, c10a, c10a, c10a, c10b, c10b, c10b, c10b]), a10)
+        let p11 = std.simd.i32x8.wrapping_add(std.simd.i16x16.madd(w1l, e1v), std.simd.i16x16.madd(w1h, o1v))
+        let c11a: f32 = w1a * s1a; let c11b: f32 = w1b * s1b
+        a11 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(p11), std.simd.f32x8.from_array([c11a, c11a, c11a, c11a, c11b, c11b, c11b, c11b]), a11)
+
+        let w2l = std.simd.i16x16.load_slice(wl2, off)
+        let w2h = std.simd.i16x16.load_slice(wh2, off)
+        let w2a: f32 = ws2[g]; let w2b: f32 = ws2[g + 1]
+        let p20 = std.simd.i32x8.wrapping_add(std.simd.i16x16.madd(w2l, e0v), std.simd.i16x16.madd(w2h, o0v))
+        let c20a: f32 = w2a * s0a; let c20b: f32 = w2b * s0b
+        a20 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(p20), std.simd.f32x8.from_array([c20a, c20a, c20a, c20a, c20b, c20b, c20b, c20b]), a20)
+        let p21 = std.simd.i32x8.wrapping_add(std.simd.i16x16.madd(w2l, e1v), std.simd.i16x16.madd(w2h, o1v))
+        let c21a: f32 = w2a * s1a; let c21b: f32 = w2b * s1b
+        a21 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(p21), std.simd.f32x8.from_array([c21a, c21a, c21a, c21a, c21b, c21b, c21b, c21b]), a21)
+
+        let w3l = std.simd.i16x16.load_slice(wl3, off)
+        let w3h = std.simd.i16x16.load_slice(wh3, off)
+        let w3a: f32 = ws3[g]; let w3b: f32 = ws3[g + 1]
+        let p30 = std.simd.i32x8.wrapping_add(std.simd.i16x16.madd(w3l, e0v), std.simd.i16x16.madd(w3h, o0v))
+        let c30a: f32 = w3a * s0a; let c30b: f32 = w3b * s0b
+        a30 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(p30), std.simd.f32x8.from_array([c30a, c30a, c30a, c30a, c30b, c30b, c30b, c30b]), a30)
+        let p31 = std.simd.i32x8.wrapping_add(std.simd.i16x16.madd(w3l, e1v), std.simd.i16x16.madd(w3h, o1v))
+        let c31a: f32 = w3a * s1a; let c31b: f32 = w3b * s1b
+        a31 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(p31), std.simd.f32x8.from_array([c31a, c31a, c31a, c31a, c31b, c31b, c31b, c31b]), a31)
+
+        g += 2
+    }
+    let r00: f32 = std.simd.f32x8.reduce_add(a00); let r01: f32 = std.simd.f32x8.reduce_add(a01)
+    let r10: f32 = std.simd.f32x8.reduce_add(a10); let r11: f32 = std.simd.f32x8.reduce_add(a11)
+    let r20: f32 = std.simd.f32x8.reduce_add(a20); let r21: f32 = std.simd.f32x8.reduce_add(a21)
+    let r30: f32 = std.simd.f32x8.reduce_add(a30); let r31: f32 = std.simd.f32x8.reduce_add(a31)
+    while g < ng16 {
+        let off: u64 = g * 8
+        let i00: i32 = 0; let i01: i32 = 0; let i10: i32 = 0; let i11: i32 = 0
+        let i20: i32 = 0; let i21: i32 = 0; let i30: i32 = 0; let i31: i32 = 0
+        for p in 0u64..8u64 {
+            let e0x: i32 = e0[off + p].to_i32(); let o0x: i32 = o0[off + p].to_i32()
+            let e1x: i32 = e1[off + p].to_i32(); let o1x: i32 = o1[off + p].to_i32()
+            let l0: i32 = wl0[off + p].to_i32(); let h0: i32 = wh0[off + p].to_i32()
+            let l1: i32 = wl1[off + p].to_i32(); let h1: i32 = wh1[off + p].to_i32()
+            let l2: i32 = wl2[off + p].to_i32(); let h2: i32 = wh2[off + p].to_i32()
+            let l3: i32 = wl3[off + p].to_i32(); let h3: i32 = wh3[off + p].to_i32()
+            i00 = i00.wrapping_add(l0 * e0x + h0 * o0x); i01 = i01.wrapping_add(l0 * e1x + h0 * o1x)
+            i10 = i10.wrapping_add(l1 * e0x + h1 * o0x); i11 = i11.wrapping_add(l1 * e1x + h1 * o1x)
+            i20 = i20.wrapping_add(l2 * e0x + h2 * o0x); i21 = i21.wrapping_add(l2 * e1x + h2 * o1x)
+            i30 = i30.wrapping_add(l3 * e0x + h3 * o0x); i31 = i31.wrapping_add(l3 * e1x + h3 * o1x)
+        }
+        r00 = std.f32.fma(i00.to_f32(), ws0[g] * s0[g], r00); r01 = std.f32.fma(i01.to_f32(), ws0[g] * s1[g], r01)
+        r10 = std.f32.fma(i10.to_f32(), ws1[g] * s0[g], r10); r11 = std.f32.fma(i11.to_f32(), ws1[g] * s1[g], r11)
+        r20 = std.f32.fma(i20.to_f32(), ws2[g] * s0[g], r20); r21 = std.f32.fma(i21.to_f32(), ws2[g] * s1[g], r21)
+        r30 = std.f32.fma(i30.to_f32(), ws3[g] * s0[g], r30); r31 = std.f32.fma(i31.to_f32(), ws3[g] * s1[g], r31)
+        g += 1
+    }
+    d0[t] = r00; d0[t + 1] = r01
+    d1[t] = r10; d1[t + 1] = r11
+    d2[t] = r20; d2[t + 1] = r21
+    d3[t] = r30; d3[t + 1] = r31
+}
+
+/// Zero-spill AVX2 4-row × 1-token unpacked tail kernel.
+priv fn nvfp4_4row_unpacked_1tok_madd(
+    wl0: [i16], wl1: [i16], wl2: [i16], wl3: [i16],
+    wh0: [i16], wh1: [i16], wh2: [i16], wh3: [i16],
+    ws0: [f32], ws1: [f32], ws2: [f32], ws3: [f32],
+    e0: [i16], o0: [i16], s0: [f32],
+    ng16: u64,
+    t: u64,
+    mut d0: [f32], mut d1: [f32], mut d2: [f32], mut d3: [f32],
+) {
+    let n_bytes: u64 = ng16 * 8
+    if wl0.len() < n_bytes || wl1.len() < n_bytes || wl2.len() < n_bytes || wl3.len() < n_bytes { return }
+    if wh0.len() < n_bytes || wh1.len() < n_bytes || wh2.len() < n_bytes || wh3.len() < n_bytes { return }
+    if ws0.len() < ng16 || ws1.len() < ng16 || ws2.len() < ng16 || ws3.len() < ng16 { return }
+    if e0.len() < n_bytes || o0.len() < n_bytes || s0.len() < ng16 { return }
+    if d0.len() <= t || d1.len() <= t || d2.len() <= t || d3.len() <= t { return }
+
+    let a0 = std.simd.f32x8.splat(0.0); let a1 = std.simd.f32x8.splat(0.0)
+    let a2 = std.simd.f32x8.splat(0.0); let a3 = std.simd.f32x8.splat(0.0)
+    let g: u64 = 0
+    while g + 2 <= ng16 {
+        let off: u64 = g * 8
+        let e0v = std.simd.i16x16.load_slice(e0, off)
+        let o0v = std.simd.i16x16.load_slice(o0, off)
+        let s0a: f32 = s0[g]; let s0b: f32 = s0[g + 1]
+
+        let p0 = std.simd.i32x8.wrapping_add(
+            std.simd.i16x16.madd(std.simd.i16x16.load_slice(wl0, off), e0v),
+            std.simd.i16x16.madd(std.simd.i16x16.load_slice(wh0, off), o0v),
+        )
+        let c0a: f32 = ws0[g] * s0a; let c0b: f32 = ws0[g + 1] * s0b
+        a0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(p0), std.simd.f32x8.from_array([c0a, c0a, c0a, c0a, c0b, c0b, c0b, c0b]), a0)
+
+        let p1 = std.simd.i32x8.wrapping_add(
+            std.simd.i16x16.madd(std.simd.i16x16.load_slice(wl1, off), e0v),
+            std.simd.i16x16.madd(std.simd.i16x16.load_slice(wh1, off), o0v),
+        )
+        let c1a: f32 = ws1[g] * s0a; let c1b: f32 = ws1[g + 1] * s0b
+        a1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(p1), std.simd.f32x8.from_array([c1a, c1a, c1a, c1a, c1b, c1b, c1b, c1b]), a1)
+
+        let p2 = std.simd.i32x8.wrapping_add(
+            std.simd.i16x16.madd(std.simd.i16x16.load_slice(wl2, off), e0v),
+            std.simd.i16x16.madd(std.simd.i16x16.load_slice(wh2, off), o0v),
+        )
+        let c2a: f32 = ws2[g] * s0a; let c2b: f32 = ws2[g + 1] * s0b
+        a2 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(p2), std.simd.f32x8.from_array([c2a, c2a, c2a, c2a, c2b, c2b, c2b, c2b]), a2)
+
+        let p3 = std.simd.i32x8.wrapping_add(
+            std.simd.i16x16.madd(std.simd.i16x16.load_slice(wl3, off), e0v),
+            std.simd.i16x16.madd(std.simd.i16x16.load_slice(wh3, off), o0v),
+        )
+        let c3a: f32 = ws3[g] * s0a; let c3b: f32 = ws3[g + 1] * s0b
+        a3 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(p3), std.simd.f32x8.from_array([c3a, c3a, c3a, c3a, c3b, c3b, c3b, c3b]), a3)
+        g += 2
+    }
+    let r0: f32 = std.simd.f32x8.reduce_add(a0); let r1: f32 = std.simd.f32x8.reduce_add(a1)
+    let r2: f32 = std.simd.f32x8.reduce_add(a2); let r3: f32 = std.simd.f32x8.reduce_add(a3)
+    while g < ng16 {
+        let off: u64 = g * 8
+        let i0: i32 = 0; let i1: i32 = 0; let i2: i32 = 0; let i3: i32 = 0
+        for p in 0u64..8u64 {
+            let ex: i32 = e0[off + p].to_i32(); let ox: i32 = o0[off + p].to_i32()
+            i0 = i0.wrapping_add(wl0[off + p].to_i32() * ex + wh0[off + p].to_i32() * ox)
+            i1 = i1.wrapping_add(wl1[off + p].to_i32() * ex + wh1[off + p].to_i32() * ox)
+            i2 = i2.wrapping_add(wl2[off + p].to_i32() * ex + wh2[off + p].to_i32() * ox)
+            i3 = i3.wrapping_add(wl3[off + p].to_i32() * ex + wh3[off + p].to_i32() * ox)
+        }
+        let sg: f32 = s0[g]
+        r0 = std.f32.fma(i0.to_f32(), ws0[g] * sg, r0)
+        r1 = std.f32.fma(i1.to_f32(), ws1[g] * sg, r1)
+        r2 = std.f32.fma(i2.to_f32(), ws2[g] * sg, r2)
+        r3 = std.f32.fma(i3.to_f32(), ws3[g] * sg, r3)
+        g += 1
+    }
+    d0[t] = r0; d1[t] = r1; d2[t] = r2; d3[t] = r3
+}
+
+priv fn nvfp4_4row_batch_madd(
+    rp0: [u8], rp1: [u8], rp2: [u8], rp3: [u8],
+    rs0: [u8], rs1: [u8], rs2: [u8], rs3: [u8],
+    e4m3_lut: [f32; 256],
+    le16: [i16], lo16: [i16], ls: [f32],
+    m: u64, ng16: u64,
+    mut w4_l16: [i16], mut w4_h16: [i16], mut w4_s: [f32],
+    mut d0: [f32], mut d1: [f32], mut d2: [f32], mut d3: [f32],
+) {
+    let nb: u64 = ng16 * 8
+    nvfp4_unpack_1row_i16(rp0, rs0, e4m3_lut, ng16, mut w4_l16[0..nb], mut w4_h16[0..nb], mut w4_s[0..ng16])
+    nvfp4_unpack_1row_i16(rp1, rs1, e4m3_lut, ng16, mut w4_l16[nb..(2 * nb)], mut w4_h16[nb..(2 * nb)], mut w4_s[ng16..(2 * ng16)])
+    nvfp4_unpack_1row_i16(rp2, rs2, e4m3_lut, ng16, mut w4_l16[(2 * nb)..(3 * nb)], mut w4_h16[(2 * nb)..(3 * nb)], mut w4_s[(2 * ng16)..(3 * ng16)])
+    nvfp4_unpack_1row_i16(rp3, rs3, e4m3_lut, ng16, mut w4_l16[(3 * nb)..(4 * nb)], mut w4_h16[(3 * nb)..(4 * nb)], mut w4_s[(3 * ng16)..(4 * ng16)])
+    let wl0 = w4_l16[0..nb]; let wl1 = w4_l16[nb..(2 * nb)]; let wl2 = w4_l16[(2 * nb)..(3 * nb)]; let wl3 = w4_l16[(3 * nb)..(4 * nb)]
+    let wh0 = w4_h16[0..nb]; let wh1 = w4_h16[nb..(2 * nb)]; let wh2 = w4_h16[(2 * nb)..(3 * nb)]; let wh3 = w4_h16[(3 * nb)..(4 * nb)]
+    let ws0 = w4_s[0..ng16]; let ws1 = w4_s[ng16..(2 * ng16)]; let ws2 = w4_s[(2 * ng16)..(3 * ng16)]; let ws3 = w4_s[(3 * ng16)..(4 * ng16)]
+    let t: u64 = 0
+    while t + 2 <= m {
+        let b0: u64 = t * nb
+        let s0: u64 = t * ng16
+        nvfp4_4row_unpacked_2tok_madd(
+            wl0, wl1, wl2, wl3, wh0, wh1, wh2, wh3, ws0, ws1, ws2, ws3,
+            le16[b0..(b0 + nb)], le16[(b0 + nb)..(b0 + 2 * nb)],
+            lo16[b0..(b0 + nb)], lo16[(b0 + nb)..(b0 + 2 * nb)],
+            ls[s0..(s0 + ng16)], ls[(s0 + ng16)..(s0 + 2 * ng16)],
+            ng16, t, mut d0, mut d1, mut d2, mut d3,
+        )
+        t += 2
+    }
+    while t < m {
+        let b0: u64 = t * nb
+        let s0: u64 = t * ng16
+        nvfp4_4row_unpacked_1tok_madd(
+            wl0, wl1, wl2, wl3, wh0, wh1, wh2, wh3, ws0, ws1, ws2, ws3,
+            le16[b0..(b0 + nb)], lo16[b0..(b0 + nb)], ls[s0..(s0 + ng16)],
+            ng16, t, mut d0, mut d1, mut d2, mut d3,
+        )
+        t += 1
+    }
+}
+
+/// Apple Silicon / ARM64 NEON: unpacks 1 NVFP4 weight row ONCE into 11.5 KiB L1 `i8` slices!
+priv fn nvfp4_unpack_1row_i8(
+    rp: [u8],
+    rs: [u8],
+    e4m3_lut: [f32; 256],
+    ng16: u64,
+    mut wl_out: [i8],
+    mut wh_out: [i8],
+    mut ws_out: [f32],
+) {
+    let n_bytes: u64 = ng16 * 8
+    if rp.len() < n_bytes || rs.len() < ng16 || wl_out.len() < n_bytes || wh_out.len() < n_bytes || ws_out.len() < ng16 {
+        return
+    }
+    let m16 = std.simd.u8x16.splat(0x0F)
+    let sh16 = std.simd.u8x16.splat(4)
+    let lut16 = std.simd.u8x16.from_array(inkling.quant.E2M1_X2_U8)
+    let g: u64 = 0
+    while g + 2 <= ng16 {
+        let off: u64 = g * 8
+        let pk = std.simd.u8x16.load_slice(rp, off)
+        let wl = u8x16_as_i8x16(std.simd.u8x16.swizzle(lut16, pk & m16))
+        let wh = u8x16_as_i8x16(std.simd.u8x16.swizzle(lut16, pk >> sh16))
+        std.simd.i8x16.store_slice(wl, mut wl_out, off)
+        std.simd.i8x16.store_slice(wh, mut wh_out, off)
+        ws_out[g] = e4m3_lut[rs[g].to_u64()]
+        ws_out[g + 1] = e4m3_lut[rs[g + 1].to_u64()]
+        g += 2
+    }
+    while g < ng16 {
+        let off: u64 = g * 8
+        for p in 0u64..8u64 {
+            let b: u8 = rp[off + p]
+            wl_out[off + p] = inkling.quant.E2M1_X2_I8[(b & 0x0F).to_u64()]
+            wh_out[off + p] = inkling.quant.E2M1_X2_I8[(b >> 4).to_u64()]
+        }
+        ws_out[g] = e4m3_lut[rs[g].to_u64()]
+        g += 1
+    }
+}
+
+/// Zero-spill Apple Silicon ARM64 NEON 4-row × 4-token unpacked `i8x16.sdot` kernel!
+/// Uses 16 `f32x4` accumulators + 8 activation `i8x16` + `z4` + 3 temps = 28 <= 32 V-regs, ZERO `tbl` in token loop!
+priv fn nvfp4_4row_unpacked_4tok_sdot(
+    wl0: [i8], wl1: [i8], wl2: [i8], wl3: [i8],
+    wh0: [i8], wh1: [i8], wh2: [i8], wh3: [i8],
+    ws0: [f32], ws1: [f32], ws2: [f32], ws3: [f32],
+    e0: [i8], e1: [i8], e2: [i8], e3: [i8],
+    o0: [i8], o1: [i8], o2: [i8], o3: [i8],
+    s0: [f32], s1: [f32], s2: [f32], s3: [f32],
+    ng16: u64,
+    t: u64,
+    mut d0: [f32], mut d1: [f32], mut d2: [f32], mut d3: [f32],
+) {
+    let n_bytes: u64 = ng16 * 8
+    if wl0.len() < n_bytes || wl1.len() < n_bytes || wl2.len() < n_bytes || wl3.len() < n_bytes { return }
+    if wh0.len() < n_bytes || wh1.len() < n_bytes || wh2.len() < n_bytes || wh3.len() < n_bytes { return }
+    if ws0.len() < ng16 || ws1.len() < ng16 || ws2.len() < ng16 || ws3.len() < ng16 { return }
+    if e0.len() < n_bytes || e1.len() < n_bytes || e2.len() < n_bytes || e3.len() < n_bytes { return }
+    if o0.len() < n_bytes || o1.len() < n_bytes || o2.len() < n_bytes || o3.len() < n_bytes { return }
+    if s0.len() < ng16 || s1.len() < ng16 || s2.len() < ng16 || s3.len() < ng16 { return }
+    if d0.len() < t + 4 || d1.len() < t + 4 || d2.len() < t + 4 || d3.len() < t + 4 { return }
+
+    let z4 = std.simd.i32x4.splat(0)
+    let a00 = std.simd.f32x4.splat(0.0); let a01 = std.simd.f32x4.splat(0.0)
+    let a02 = std.simd.f32x4.splat(0.0); let a03 = std.simd.f32x4.splat(0.0)
+    let a10 = std.simd.f32x4.splat(0.0); let a11 = std.simd.f32x4.splat(0.0)
+    let a12 = std.simd.f32x4.splat(0.0); let a13 = std.simd.f32x4.splat(0.0)
+    let a20 = std.simd.f32x4.splat(0.0); let a21 = std.simd.f32x4.splat(0.0)
+    let a22 = std.simd.f32x4.splat(0.0); let a23 = std.simd.f32x4.splat(0.0)
+    let a30 = std.simd.f32x4.splat(0.0); let a31 = std.simd.f32x4.splat(0.0)
+    let a32 = std.simd.f32x4.splat(0.0); let a33 = std.simd.f32x4.splat(0.0)
+
+    let g: u64 = 0
+    while g + 2 <= ng16 {
+        let off: u64 = g * 8
+        let e0v = std.simd.i8x16.load_slice(e0, off); let o0v = std.simd.i8x16.load_slice(o0, off)
+        let e1v = std.simd.i8x16.load_slice(e1, off); let o1v = std.simd.i8x16.load_slice(o1, off)
+        let e2v = std.simd.i8x16.load_slice(e2, off); let o2v = std.simd.i8x16.load_slice(o2, off)
+        let e3v = std.simd.i8x16.load_slice(e3, off); let o3v = std.simd.i8x16.load_slice(o3, off)
+        let s0a: f32 = s0[g]; let s0b: f32 = s0[g + 1]
+        let s1a: f32 = s1[g]; let s1b: f32 = s1[g + 1]
+        let s2a: f32 = s2[g]; let s2b: f32 = s2[g + 1]
+        let s3a: f32 = s3[g]; let s3b: f32 = s3[g + 1]
+
+        let w0l = std.simd.i8x16.load_slice(wl0, off); let w0h = std.simd.i8x16.load_slice(wh0, off)
+        let w0a: f32 = ws0[g]; let w0b: f32 = ws0[g + 1]
+        a00 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w0l, e0v), w0h, o0v)), std.simd.f32x4.from_array([w0a * s0a, w0a * s0a, w0b * s0b, w0b * s0b]), a00)
+        a01 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w0l, e1v), w0h, o1v)), std.simd.f32x4.from_array([w0a * s1a, w0a * s1a, w0b * s1b, w0b * s1b]), a01)
+        a02 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w0l, e2v), w0h, o2v)), std.simd.f32x4.from_array([w0a * s2a, w0a * s2a, w0b * s2b, w0b * s2b]), a02)
+        a03 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w0l, e3v), w0h, o3v)), std.simd.f32x4.from_array([w0a * s3a, w0a * s3a, w0b * s3b, w0b * s3b]), a03)
+
+        let w1l = std.simd.i8x16.load_slice(wl1, off); let w1h = std.simd.i8x16.load_slice(wh1, off)
+        let w1a: f32 = ws1[g]; let w1b: f32 = ws1[g + 1]
+        a10 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w1l, e0v), w1h, o0v)), std.simd.f32x4.from_array([w1a * s0a, w1a * s0a, w1b * s0b, w1b * s0b]), a10)
+        a11 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w1l, e1v), w1h, o1v)), std.simd.f32x4.from_array([w1a * s1a, w1a * s1a, w1b * s1b, w1b * s1b]), a11)
+        a12 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w1l, e2v), w1h, o2v)), std.simd.f32x4.from_array([w1a * s2a, w1a * s2a, w1b * s2b, w1b * s2b]), a12)
+        a13 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w1l, e3v), w1h, o3v)), std.simd.f32x4.from_array([w1a * s3a, w1a * s3a, w1b * s3b, w1b * s3b]), a13)
+
+        let w2l = std.simd.i8x16.load_slice(wl2, off); let w2h = std.simd.i8x16.load_slice(wh2, off)
+        let w2a: f32 = ws2[g]; let w2b: f32 = ws2[g + 1]
+        a20 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w2l, e0v), w2h, o0v)), std.simd.f32x4.from_array([w2a * s0a, w2a * s0a, w2b * s0b, w2b * s0b]), a20)
+        a21 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w2l, e1v), w2h, o1v)), std.simd.f32x4.from_array([w2a * s1a, w2a * s1a, w2b * s1b, w2b * s1b]), a21)
+        a22 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w2l, e2v), w2h, o2v)), std.simd.f32x4.from_array([w2a * s2a, w2a * s2a, w2b * s2b, w2b * s2b]), a22)
+        a23 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w2l, e3v), w2h, o3v)), std.simd.f32x4.from_array([w2a * s3a, w2a * s3a, w2b * s3b, w2b * s3b]), a23)
+
+        let w3l = std.simd.i8x16.load_slice(wl3, off); let w3h = std.simd.i8x16.load_slice(wh3, off)
+        let w3a: f32 = ws3[g]; let w3b: f32 = ws3[g + 1]
+        a30 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w3l, e0v), w3h, o0v)), std.simd.f32x4.from_array([w3a * s0a, w3a * s0a, w3b * s0b, w3b * s0b]), a30)
+        a31 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w3l, e1v), w3h, o1v)), std.simd.f32x4.from_array([w3a * s1a, w3a * s1a, w3b * s1b, w3b * s1b]), a31)
+        a32 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w3l, e2v), w3h, o2v)), std.simd.f32x4.from_array([w3a * s2a, w3a * s2a, w3b * s2b, w3b * s2b]), a32)
+        a33 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w3l, e3v), w3h, o3v)), std.simd.f32x4.from_array([w3a * s3a, w3a * s3a, w3b * s3b, w3b * s3b]), a33)
+        g += 2
+    }
+    let r00: f32 = std.simd.f32x4.reduce_add(a00); let r01: f32 = std.simd.f32x4.reduce_add(a01)
+    let r02: f32 = std.simd.f32x4.reduce_add(a02); let r03: f32 = std.simd.f32x4.reduce_add(a03)
+    let r10: f32 = std.simd.f32x4.reduce_add(a10); let r11: f32 = std.simd.f32x4.reduce_add(a11)
+    let r12: f32 = std.simd.f32x4.reduce_add(a12); let r13: f32 = std.simd.f32x4.reduce_add(a13)
+    let r20: f32 = std.simd.f32x4.reduce_add(a20); let r21: f32 = std.simd.f32x4.reduce_add(a21)
+    let r22: f32 = std.simd.f32x4.reduce_add(a22); let r23: f32 = std.simd.f32x4.reduce_add(a23)
+    let r30: f32 = std.simd.f32x4.reduce_add(a30); let r31: f32 = std.simd.f32x4.reduce_add(a31)
+    let r32: f32 = std.simd.f32x4.reduce_add(a32); let r33: f32 = std.simd.f32x4.reduce_add(a33)
+    while g < ng16 {
+        let off: u64 = g * 8
+        let i00: i32 = 0; let i01: i32 = 0; let i02: i32 = 0; let i03: i32 = 0
+        let i10: i32 = 0; let i11: i32 = 0; let i12: i32 = 0; let i13: i32 = 0
+        let i20: i32 = 0; let i21: i32 = 0; let i22: i32 = 0; let i23: i32 = 0
+        let i30: i32 = 0; let i31: i32 = 0; let i32v: i32 = 0; let i33: i32 = 0
+        for p in 0u64..8u64 {
+            let e0x: i32 = e0[off + p].to_i32(); let o0x: i32 = o0[off + p].to_i32()
+            let e1x: i32 = e1[off + p].to_i32(); let o1x: i32 = o1[off + p].to_i32()
+            let e2x: i32 = e2[off + p].to_i32(); let o2x: i32 = o2[off + p].to_i32()
+            let e3x: i32 = e3[off + p].to_i32(); let o3x: i32 = o3[off + p].to_i32()
+            let l0: i32 = wl0[off + p].to_i32(); let h0: i32 = wh0[off + p].to_i32()
+            let l1: i32 = wl1[off + p].to_i32(); let h1: i32 = wh1[off + p].to_i32()
+            let l2: i32 = wl2[off + p].to_i32(); let h2: i32 = wh2[off + p].to_i32()
+            let l3: i32 = wl3[off + p].to_i32(); let h3: i32 = wh3[off + p].to_i32()
+            i00 = i00.wrapping_add(l0 * e0x + h0 * o0x); i01 = i01.wrapping_add(l0 * e1x + h0 * o1x)
+            i02 = i02.wrapping_add(l0 * e2x + h0 * o2x); i03 = i03.wrapping_add(l0 * e3x + h0 * o3x)
+            i10 = i10.wrapping_add(l1 * e0x + h1 * o0x); i11 = i11.wrapping_add(l1 * e1x + h1 * o1x)
+            i12 = i12.wrapping_add(l1 * e2x + h1 * o2x); i13 = i13.wrapping_add(l1 * e3x + h1 * o3x)
+            i20 = i20.wrapping_add(l2 * e0x + h2 * o0x); i21 = i21.wrapping_add(l2 * e1x + h2 * o1x)
+            i22 = i22.wrapping_add(l2 * e2x + h2 * o2x); i23 = i23.wrapping_add(l2 * e3x + h2 * o3x)
+            i30 = i30.wrapping_add(l3 * e0x + h3 * o0x); i31 = i31.wrapping_add(l3 * e1x + h3 * o1x)
+            i32v = i32v.wrapping_add(l3 * e2x + h3 * o2x); i33 = i33.wrapping_add(l3 * e3x + h3 * o3x)
+        }
+        r00 = std.f32.fma(i00.to_f32(), ws0[g] * s0[g], r00); r01 = std.f32.fma(i01.to_f32(), ws0[g] * s1[g], r01)
+        r02 = std.f32.fma(i02.to_f32(), ws0[g] * s2[g], r02); r03 = std.f32.fma(i03.to_f32(), ws0[g] * s3[g], r03)
+        r10 = std.f32.fma(i10.to_f32(), ws1[g] * s0[g], r10); r11 = std.f32.fma(i11.to_f32(), ws1[g] * s1[g], r11)
+        r12 = std.f32.fma(i12.to_f32(), ws1[g] * s2[g], r12); r13 = std.f32.fma(i13.to_f32(), ws1[g] * s3[g], r13)
+        r20 = std.f32.fma(i20.to_f32(), ws2[g] * s0[g], r20); r21 = std.f32.fma(i21.to_f32(), ws2[g] * s1[g], r21)
+        r22 = std.f32.fma(i22.to_f32(), ws2[g] * s2[g], r22); r23 = std.f32.fma(i23.to_f32(), ws2[g] * s3[g], r23)
+        r30 = std.f32.fma(i30.to_f32(), ws3[g] * s0[g], r30); r31 = std.f32.fma(i31.to_f32(), ws3[g] * s1[g], r31)
+        r32 = std.f32.fma(i32v.to_f32(), ws3[g] * s2[g], r32); r33 = std.f32.fma(i33.to_f32(), ws3[g] * s3[g], r33)
+        g += 1
+    }
+    d0[t] = r00; d0[t + 1] = r01; d0[t + 2] = r02; d0[t + 3] = r03
+    d1[t] = r10; d1[t + 1] = r11; d1[t + 2] = r12; d1[t + 3] = r13
+    d2[t] = r20; d2[t + 1] = r21; d2[t + 2] = r22; d2[t + 3] = r23
+    d3[t] = r30; d3[t + 1] = r31; d3[t + 2] = r32; d3[t + 3] = r33
+}
+
+priv fn nvfp4_4row_unpacked_2tok_sdot(
+    wl0: [i8], wl1: [i8], wl2: [i8], wl3: [i8],
+    wh0: [i8], wh1: [i8], wh2: [i8], wh3: [i8],
+    ws0: [f32], ws1: [f32], ws2: [f32], ws3: [f32],
+    e0: [i8], e1: [i8], o0: [i8], o1: [i8], s0: [f32], s1: [f32],
+    ng16: u64, t: u64,
+    mut d0: [f32], mut d1: [f32], mut d2: [f32], mut d3: [f32],
+) {
+    let n_bytes: u64 = ng16 * 8
+    if wl0.len() < n_bytes || wl1.len() < n_bytes || wl2.len() < n_bytes || wl3.len() < n_bytes { return }
+    if wh0.len() < n_bytes || wh1.len() < n_bytes || wh2.len() < n_bytes || wh3.len() < n_bytes { return }
+    if ws0.len() < ng16 || ws1.len() < ng16 || ws2.len() < ng16 || ws3.len() < ng16 { return }
+    if e0.len() < n_bytes || e1.len() < n_bytes || o0.len() < n_bytes || o1.len() < n_bytes { return }
+    if s0.len() < ng16 || s1.len() < ng16 { return }
+    if d0.len() < t + 2 || d1.len() < t + 2 || d2.len() < t + 2 || d3.len() < t + 2 { return }
+
+    let z4 = std.simd.i32x4.splat(0)
+    let a00 = std.simd.f32x4.splat(0.0); let a01 = std.simd.f32x4.splat(0.0)
+    let a10 = std.simd.f32x4.splat(0.0); let a11 = std.simd.f32x4.splat(0.0)
+    let a20 = std.simd.f32x4.splat(0.0); let a21 = std.simd.f32x4.splat(0.0)
+    let a30 = std.simd.f32x4.splat(0.0); let a31 = std.simd.f32x4.splat(0.0)
+    let g: u64 = 0
+    while g + 2 <= ng16 {
+        let off: u64 = g * 8
+        let e0v = std.simd.i8x16.load_slice(e0, off); let o0v = std.simd.i8x16.load_slice(o0, off)
+        let e1v = std.simd.i8x16.load_slice(e1, off); let o1v = std.simd.i8x16.load_slice(o1, off)
+        let s0a: f32 = s0[g]; let s0b: f32 = s0[g + 1]
+        let s1a: f32 = s1[g]; let s1b: f32 = s1[g + 1]
+
+        let w0l = std.simd.i8x16.load_slice(wl0, off); let w0h = std.simd.i8x16.load_slice(wh0, off)
+        let w0a: f32 = ws0[g]; let w0b: f32 = ws0[g + 1]
+        a00 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w0l, e0v), w0h, o0v)), std.simd.f32x4.from_array([w0a * s0a, w0a * s0a, w0b * s0b, w0b * s0b]), a00)
+        a01 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w0l, e1v), w0h, o1v)), std.simd.f32x4.from_array([w0a * s1a, w0a * s1a, w0b * s1b, w0b * s1b]), a01)
+
+        let w1l = std.simd.i8x16.load_slice(wl1, off); let w1h = std.simd.i8x16.load_slice(wh1, off)
+        let w1a: f32 = ws1[g]; let w1b: f32 = ws1[g + 1]
+        a10 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w1l, e0v), w1h, o0v)), std.simd.f32x4.from_array([w1a * s0a, w1a * s0a, w1b * s0b, w1b * s0b]), a10)
+        a11 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w1l, e1v), w1h, o1v)), std.simd.f32x4.from_array([w1a * s1a, w1a * s1a, w1b * s1b, w1b * s1b]), a11)
+
+        let w2l = std.simd.i8x16.load_slice(wl2, off); let w2h = std.simd.i8x16.load_slice(wh2, off)
+        let w2a: f32 = ws2[g]; let w2b: f32 = ws2[g + 1]
+        a20 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w2l, e0v), w2h, o0v)), std.simd.f32x4.from_array([w2a * s0a, w2a * s0a, w2b * s0b, w2b * s0b]), a20)
+        a21 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w2l, e1v), w2h, o1v)), std.simd.f32x4.from_array([w2a * s1a, w2a * s1a, w2b * s1b, w2b * s1b]), a21)
+
+        let w3l = std.simd.i8x16.load_slice(wl3, off); let w3h = std.simd.i8x16.load_slice(wh3, off)
+        let w3a: f32 = ws3[g]; let w3b: f32 = ws3[g + 1]
+        a30 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w3l, e0v), w3h, o0v)), std.simd.f32x4.from_array([w3a * s0a, w3a * s0a, w3b * s0b, w3b * s0b]), a30)
+        a31 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, w3l, e1v), w3h, o1v)), std.simd.f32x4.from_array([w3a * s1a, w3a * s1a, w3b * s1b, w3b * s1b]), a31)
+        g += 2
+    }
+    let r00: f32 = std.simd.f32x4.reduce_add(a00); let r01: f32 = std.simd.f32x4.reduce_add(a01)
+    let r10: f32 = std.simd.f32x4.reduce_add(a10); let r11: f32 = std.simd.f32x4.reduce_add(a11)
+    let r20: f32 = std.simd.f32x4.reduce_add(a20); let r21: f32 = std.simd.f32x4.reduce_add(a21)
+    let r30: f32 = std.simd.f32x4.reduce_add(a30); let r31: f32 = std.simd.f32x4.reduce_add(a31)
+    while g < ng16 {
+        let off: u64 = g * 8
+        let i00: i32 = 0; let i01: i32 = 0; let i10: i32 = 0; let i11: i32 = 0
+        let i20: i32 = 0; let i21: i32 = 0; let i30: i32 = 0; let i31: i32 = 0
+        for p in 0u64..8u64 {
+            let e0x: i32 = e0[off + p].to_i32(); let o0x: i32 = o0[off + p].to_i32()
+            let e1x: i32 = e1[off + p].to_i32(); let o1x: i32 = o1[off + p].to_i32()
+            let l0: i32 = wl0[off + p].to_i32(); let h0: i32 = wh0[off + p].to_i32()
+            let l1: i32 = wl1[off + p].to_i32(); let h1: i32 = wh1[off + p].to_i32()
+            let l2: i32 = wl2[off + p].to_i32(); let h2: i32 = wh2[off + p].to_i32()
+            let l3: i32 = wl3[off + p].to_i32(); let h3: i32 = wh3[off + p].to_i32()
+            i00 = i00.wrapping_add(l0 * e0x + h0 * o0x); i01 = i01.wrapping_add(l0 * e1x + h0 * o1x)
+            i10 = i10.wrapping_add(l1 * e0x + h1 * o0x); i11 = i11.wrapping_add(l1 * e1x + h1 * o1x)
+            i20 = i20.wrapping_add(l2 * e0x + h2 * o0x); i21 = i21.wrapping_add(l2 * e1x + h2 * o1x)
+            i30 = i30.wrapping_add(l3 * e0x + h3 * o0x); i31 = i31.wrapping_add(l3 * e1x + h3 * o1x)
+        }
+        r00 = std.f32.fma(i00.to_f32(), ws0[g] * s0[g], r00); r01 = std.f32.fma(i01.to_f32(), ws0[g] * s1[g], r01)
+        r10 = std.f32.fma(i10.to_f32(), ws1[g] * s0[g], r10); r11 = std.f32.fma(i11.to_f32(), ws1[g] * s1[g], r11)
+        r20 = std.f32.fma(i20.to_f32(), ws2[g] * s0[g], r20); r21 = std.f32.fma(i21.to_f32(), ws2[g] * s1[g], r21)
+        r30 = std.f32.fma(i30.to_f32(), ws3[g] * s0[g], r30); r31 = std.f32.fma(i31.to_f32(), ws3[g] * s1[g], r31)
+        g += 1
+    }
+    d0[t] = r00; d0[t + 1] = r01
+    d1[t] = r10; d1[t + 1] = r11
+    d2[t] = r20; d2[t + 1] = r21
+    d3[t] = r30; d3[t + 1] = r31
+}
+
+priv fn nvfp4_4row_unpacked_1tok_sdot(
+    wl0: [i8], wl1: [i8], wl2: [i8], wl3: [i8],
+    wh0: [i8], wh1: [i8], wh2: [i8], wh3: [i8],
+    ws0: [f32], ws1: [f32], ws2: [f32], ws3: [f32],
+    e0: [i8], o0: [i8], s0: [f32],
+    ng16: u64, t: u64,
+    mut d0: [f32], mut d1: [f32], mut d2: [f32], mut d3: [f32],
+) {
+    let n_bytes: u64 = ng16 * 8
+    if wl0.len() < n_bytes || wl1.len() < n_bytes || wl2.len() < n_bytes || wl3.len() < n_bytes { return }
+    if wh0.len() < n_bytes || wh1.len() < n_bytes || wh2.len() < n_bytes || wh3.len() < n_bytes { return }
+    if ws0.len() < ng16 || ws1.len() < ng16 || ws2.len() < ng16 || ws3.len() < ng16 { return }
+    if e0.len() < n_bytes || o0.len() < n_bytes || s0.len() < ng16 { return }
+    if d0.len() <= t || d1.len() <= t || d2.len() <= t || d3.len() <= t { return }
+
+    let z4 = std.simd.i32x4.splat(0)
+    let a0 = std.simd.f32x4.splat(0.0); let a1 = std.simd.f32x4.splat(0.0)
+    let a2 = std.simd.f32x4.splat(0.0); let a3 = std.simd.f32x4.splat(0.0)
+    let g: u64 = 0
+    while g + 2 <= ng16 {
+        let off: u64 = g * 8
+        let e0v = std.simd.i8x16.load_slice(e0, off); let o0v = std.simd.i8x16.load_slice(o0, off)
+        let s0a: f32 = s0[g]; let s0b: f32 = s0[g + 1]
+        a0 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, std.simd.i8x16.load_slice(wl0, off), e0v), std.simd.i8x16.load_slice(wh0, off), o0v)), std.simd.f32x4.from_array([ws0[g] * s0a, ws0[g] * s0a, ws0[g + 1] * s0b, ws0[g + 1] * s0b]), a0)
+        a1 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, std.simd.i8x16.load_slice(wl1, off), e0v), std.simd.i8x16.load_slice(wh1, off), o0v)), std.simd.f32x4.from_array([ws1[g] * s0a, ws1[g] * s0a, ws1[g + 1] * s0b, ws1[g + 1] * s0b]), a1)
+        a2 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, std.simd.i8x16.load_slice(wl2, off), e0v), std.simd.i8x16.load_slice(wh2, off), o0v)), std.simd.f32x4.from_array([ws2[g] * s0a, ws2[g] * s0a, ws2[g + 1] * s0b, ws2[g + 1] * s0b]), a2)
+        a3 = std.simd.f32x4.fma(std.simd.i32x4.to_f32(std.simd.i8x16.sdot(std.simd.i8x16.sdot(z4, std.simd.i8x16.load_slice(wl3, off), e0v), std.simd.i8x16.load_slice(wh3, off), o0v)), std.simd.f32x4.from_array([ws3[g] * s0a, ws3[g] * s0a, ws3[g + 1] * s0b, ws3[g + 1] * s0b]), a3)
+        g += 2
+    }
+    let r0: f32 = std.simd.f32x4.reduce_add(a0); let r1: f32 = std.simd.f32x4.reduce_add(a1)
+    let r2: f32 = std.simd.f32x4.reduce_add(a2); let r3: f32 = std.simd.f32x4.reduce_add(a3)
+    while g < ng16 {
+        let off: u64 = g * 8
+        let i0: i32 = 0; let i1: i32 = 0; let i2: i32 = 0; let i3: i32 = 0
+        for p in 0u64..8u64 {
+            let ex: i32 = e0[off + p].to_i32(); let ox: i32 = o0[off + p].to_i32()
+            i0 = i0.wrapping_add(wl0[off + p].to_i32() * ex + wh0[off + p].to_i32() * ox)
+            i1 = i1.wrapping_add(wl1[off + p].to_i32() * ex + wh1[off + p].to_i32() * ox)
+            i2 = i2.wrapping_add(wl2[off + p].to_i32() * ex + wh2[off + p].to_i32() * ox)
+            i3 = i3.wrapping_add(wl3[off + p].to_i32() * ex + wh3[off + p].to_i32() * ox)
+        }
+        let sg: f32 = s0[g]
+        r0 = std.f32.fma(i0.to_f32(), ws0[g] * sg, r0)
+        r1 = std.f32.fma(i1.to_f32(), ws1[g] * sg, r1)
+        r2 = std.f32.fma(i2.to_f32(), ws2[g] * sg, r2)
+        r3 = std.f32.fma(i3.to_f32(), ws3[g] * sg, r3)
+        g += 1
+    }
+    d0[t] = r0; d1[t] = r1; d2[t] = r2; d3[t] = r3
+}
+
+priv fn nvfp4_4row_batch_sdot(
+    rp0: [u8], rp1: [u8], rp2: [u8], rp3: [u8],
+    rs0: [u8], rs1: [u8], rs2: [u8], rs3: [u8],
+    e4m3_lut: [f32; 256],
+    le8: [i8], lo8: [i8], ls: [f32],
+    m: u64, ng16: u64,
+    mut w4_l8: [i8], mut w4_h8: [i8], mut w4_s: [f32],
+    mut d0: [f32], mut d1: [f32], mut d2: [f32], mut d3: [f32],
+) {
+    let nb: u64 = ng16 * 8
+    nvfp4_unpack_1row_i8(rp0, rs0, e4m3_lut, ng16, mut w4_l8[0..nb], mut w4_h8[0..nb], mut w4_s[0..ng16])
+    nvfp4_unpack_1row_i8(rp1, rs1, e4m3_lut, ng16, mut w4_l8[nb..(2 * nb)], mut w4_h8[nb..(2 * nb)], mut w4_s[ng16..(2 * ng16)])
+    nvfp4_unpack_1row_i8(rp2, rs2, e4m3_lut, ng16, mut w4_l8[(2 * nb)..(3 * nb)], mut w4_h8[(2 * nb)..(3 * nb)], mut w4_s[(2 * ng16)..(3 * ng16)])
+    nvfp4_unpack_1row_i8(rp3, rs3, e4m3_lut, ng16, mut w4_l8[(3 * nb)..(4 * nb)], mut w4_h8[(3 * nb)..(4 * nb)], mut w4_s[(3 * ng16)..(4 * ng16)])
+    let wl0 = w4_l8[0..nb]; let wl1 = w4_l8[nb..(2 * nb)]; let wl2 = w4_l8[(2 * nb)..(3 * nb)]; let wl3 = w4_l8[(3 * nb)..(4 * nb)]
+    let wh0 = w4_h8[0..nb]; let wh1 = w4_h8[nb..(2 * nb)]; let wh2 = w4_h8[(2 * nb)..(3 * nb)]; let wh3 = w4_h8[(3 * nb)..(4 * nb)]
+    let ws0 = w4_s[0..ng16]; let ws1 = w4_s[ng16..(2 * ng16)]; let ws2 = w4_s[(2 * ng16)..(3 * ng16)]; let ws3 = w4_s[(3 * ng16)..(4 * ng16)]
+    let t: u64 = 0
+    while t + 4 <= m {
+        let b0: u64 = t * nb
+        let s0: u64 = t * ng16
+        nvfp4_4row_unpacked_4tok_sdot(
+            wl0, wl1, wl2, wl3, wh0, wh1, wh2, wh3, ws0, ws1, ws2, ws3,
+            le8[b0..(b0 + nb)], le8[(b0 + nb)..(b0 + 2 * nb)],
+            le8[(b0 + 2 * nb)..(b0 + 3 * nb)], le8[(b0 + 3 * nb)..(b0 + 4 * nb)],
+            lo8[b0..(b0 + nb)], lo8[(b0 + nb)..(b0 + 2 * nb)],
+            lo8[(b0 + 2 * nb)..(b0 + 3 * nb)], lo8[(b0 + 3 * nb)..(b0 + 4 * nb)],
+            ls[s0..(s0 + ng16)], ls[(s0 + ng16)..(s0 + 2 * ng16)],
+            ls[(s0 + 2 * ng16)..(s0 + 3 * ng16)], ls[(s0 + 3 * ng16)..(s0 + 4 * ng16)],
+            ng16, t, mut d0, mut d1, mut d2, mut d3,
+        )
+        t += 4
+    }
+    while t + 2 <= m {
+        let b0: u64 = t * nb
+        let s0: u64 = t * ng16
+        nvfp4_4row_unpacked_2tok_sdot(
+            wl0, wl1, wl2, wl3, wh0, wh1, wh2, wh3, ws0, ws1, ws2, ws3,
+            le8[b0..(b0 + nb)], le8[(b0 + nb)..(b0 + 2 * nb)],
+            lo8[b0..(b0 + nb)], lo8[(b0 + nb)..(b0 + 2 * nb)],
+            ls[s0..(s0 + ng16)], ls[(s0 + ng16)..(s0 + 2 * ng16)],
+            ng16, t, mut d0, mut d1, mut d2, mut d3,
+        )
+        t += 2
+    }
+    while t < m {
+        let b0: u64 = t * nb
+        let s0: u64 = t * ng16
+        nvfp4_4row_unpacked_1tok_sdot(
+            wl0, wl1, wl2, wl3, wh0, wh1, wh2, wh3, ws0, ws1, ws2, ws3,
+            le8[b0..(b0 + nb)], lo8[b0..(b0 + nb)], ls[s0..(s0 + ng16)],
+            ng16, t, mut d0, mut d1, mut d2, mut d3,
+        )
+        t += 1
+    }
+}
+
+/// Unpacks 1 MXFP8 weight row ONCE into FP32 with exact power-of-two E8M0 scale fused (`w * 2^(e-127)` = 0 rounding error!).
+priv fn mxfp8_unpack_1row_f32(
+    wd: [u8],
+    ws: [u8],
+    tables: inkling.quant.QuantTables,
+    ng32: u64,
+    mut w_out: [f32],
+) {
+    let n_elems: u64 = ng32 * 32
+    if wd.len() < n_elems || ws.len() < ng32 || w_out.len() < n_elems { return }
+    for g in 0u64..ng32 {
+        let base: u64 = g * 32
+        let scv = std.simd.f32x8.splat(tables.e8m0[ws[g].to_u64()])
+        for q in 0u64..4u64 {
+            let k: u64 = base + q * 8
+            let wv = std.simd.f32x8.from_array([
+                tables.e4m3[wd[k].to_u64()],
+                tables.e4m3[wd[k + 1].to_u64()],
+                tables.e4m3[wd[k + 2].to_u64()],
+                tables.e4m3[wd[k + 3].to_u64()],
+                tables.e4m3[wd[k + 4].to_u64()],
+                tables.e4m3[wd[k + 5].to_u64()],
+                tables.e4m3[wd[k + 6].to_u64()],
+                tables.e4m3[wd[k + 7].to_u64()],
+            ])
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(wv, scv), mut w_out, k)
+        }
+    }
+}
+
+/// Zero-spill 4-row × 2-token pure `f32x8` FMA GEMM over unpacked MXFP8 weights (8 accs + 2 x + 1 w = 11 YMM regs!).
+priv fn mxfp8_4row_unpacked_2tok(
+    w0: [f32], w1: [f32], w2: [f32], w3: [f32],
+    x0: [f32], x1: [f32],
+    cols: u64, t: u64,
+    mut d0: [f32], mut d1: [f32], mut d2: [f32], mut d3: [f32],
+) {
+    if w0.len() < cols || w1.len() < cols || w2.len() < cols || w3.len() < cols { return }
+    if x0.len() < cols || x1.len() < cols { return }
+    if d0.len() < t + 2 || d1.len() < t + 2 || d2.len() < t + 2 || d3.len() < t + 2 { return }
+    let a00 = std.simd.f32x8.splat(0.0); let a01 = std.simd.f32x8.splat(0.0)
+    let a10 = std.simd.f32x8.splat(0.0); let a11 = std.simd.f32x8.splat(0.0)
+    let a20 = std.simd.f32x8.splat(0.0); let a21 = std.simd.f32x8.splat(0.0)
+    let a30 = std.simd.f32x8.splat(0.0); let a31 = std.simd.f32x8.splat(0.0)
+    let k: u64 = 0
+    while k + 8 <= cols {
+        let x0v = std.simd.f32x8.load_slice(x0, k)
+        let x1v = std.simd.f32x8.load_slice(x1, k)
+        let w0v = std.simd.f32x8.load_slice(w0, k)
+        a00 = std.simd.f32x8.fma(w0v, x0v, a00)
+        a01 = std.simd.f32x8.fma(w0v, x1v, a01)
+        let w1v = std.simd.f32x8.load_slice(w1, k)
+        a10 = std.simd.f32x8.fma(w1v, x0v, a10)
+        a11 = std.simd.f32x8.fma(w1v, x1v, a11)
+        let w2v = std.simd.f32x8.load_slice(w2, k)
+        a20 = std.simd.f32x8.fma(w2v, x0v, a20)
+        a21 = std.simd.f32x8.fma(w2v, x1v, a21)
+        let w3v = std.simd.f32x8.load_slice(w3, k)
+        a30 = std.simd.f32x8.fma(w3v, x0v, a30)
+        a31 = std.simd.f32x8.fma(w3v, x1v, a31)
+        k += 8
+    }
+    d0[t] = std.simd.f32x8.reduce_add(a00); d0[t + 1] = std.simd.f32x8.reduce_add(a01)
+    d1[t] = std.simd.f32x8.reduce_add(a10); d1[t + 1] = std.simd.f32x8.reduce_add(a11)
+    d2[t] = std.simd.f32x8.reduce_add(a20); d2[t + 1] = std.simd.f32x8.reduce_add(a21)
+    d3[t] = std.simd.f32x8.reduce_add(a30); d3[t + 1] = std.simd.f32x8.reduce_add(a31)
+}
+
+priv fn mxfp8_4row_unpacked_1tok(
+    w0: [f32], w1: [f32], w2: [f32], w3: [f32],
+    x0: [f32],
+    cols: u64, t: u64,
+    mut d0: [f32], mut d1: [f32], mut d2: [f32], mut d3: [f32],
+) {
+    if w0.len() < cols || w1.len() < cols || w2.len() < cols || w3.len() < cols || x0.len() < cols { return }
+    if d0.len() <= t || d1.len() <= t || d2.len() <= t || d3.len() <= t { return }
+    let a0 = std.simd.f32x8.splat(0.0); let a1 = std.simd.f32x8.splat(0.0)
+    let a2 = std.simd.f32x8.splat(0.0); let a3 = std.simd.f32x8.splat(0.0)
+    let k: u64 = 0
+    while k + 8 <= cols {
+        let x0v = std.simd.f32x8.load_slice(x0, k)
+        a0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(w0, k), x0v, a0)
+        a1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(w1, k), x0v, a1)
+        a2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(w2, k), x0v, a2)
+        a3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(w3, k), x0v, a3)
+        k += 8
+    }
+    d0[t] = std.simd.f32x8.reduce_add(a0); d1[t] = std.simd.f32x8.reduce_add(a1)
+    d2[t] = std.simd.f32x8.reduce_add(a2); d3[t] = std.simd.f32x8.reduce_add(a3)
+}
+
+priv fn mxfp8_4row_batch(
+    wd0: [u8], wd1: [u8], wd2: [u8], wd3: [u8],
+    ws0: [u8], ws1: [u8], ws2: [u8], ws3: [u8],
+    tables: inkling.quant.QuantTables,
+    lx: [f32], m: u64, cols: u64, ng32: u64,
+    mut w4_f32: [f32],
+    mut d0: [f32], mut d1: [f32], mut d2: [f32], mut d3: [f32],
+) {
+    mxfp8_unpack_1row_f32(wd0, ws0, tables, ng32, mut w4_f32[0..cols])
+    mxfp8_unpack_1row_f32(wd1, ws1, tables, ng32, mut w4_f32[cols..(2 * cols)])
+    mxfp8_unpack_1row_f32(wd2, ws2, tables, ng32, mut w4_f32[(2 * cols)..(3 * cols)])
+    mxfp8_unpack_1row_f32(wd3, ws3, tables, ng32, mut w4_f32[(3 * cols)..(4 * cols)])
+    let w0 = w4_f32[0..cols]; let w1 = w4_f32[cols..(2 * cols)]
+    let w2 = w4_f32[(2 * cols)..(3 * cols)]; let w3 = w4_f32[(3 * cols)..(4 * cols)]
+    let t: u64 = 0
+    while t + 2 <= m {
+        let b0: u64 = t * cols
+        mxfp8_4row_unpacked_2tok(w0, w1, w2, w3, lx[b0..(b0 + cols)], lx[(b0 + cols)..(b0 + 2 * cols)], cols, t, mut d0, mut d1, mut d2, mut d3)
+        t += 2
+    }
+    while t < m {
+        let b0: u64 = t * cols
+        mxfp8_4row_unpacked_1tok(w0, w1, w2, w3, lx[b0..(b0 + cols)], cols, t, mut d0, mut d1, mut d2, mut d3)
+        t += 1
+    }
+}
+
+/// Executes ONE expert across all `m = b - a` routed tokens using pre-allocated `ws: PrefillWorkerScratch`,
+/// supporting both `use_4row` (4-row unpack-once L1 kernels) and 1-row baseline, across AVX2 `madd`, ARM64 `sdot`, and MXFP8!
+priv fn run_one_coalesced_expert_slices(
+    ps: [u8], ss: [u8], dps: [u8], dss: [u8],
+    is_mxfp8: bool, interleaved: bool,
+    g13: f32, g2: f32,
+    a: u64, b: u64,
+    route_tok: [u64], route_wt: [f32],
+    xs: [f32],
+    all_xe16: [i16], all_xo16: [i16],
+    all_xe8: [i8], all_xo8: [i8],
+    all_xs: [f32],
+    tables: inkling.quant.QuantTables,
+    hidden: u64, inter: u64,
+    gate_cap: f32, up_cap: f32,
+    fast_sdot: bool, use_arm_sdot: bool, fast_math: bool, use_4row: bool,
+    mut ws: inkling.quant.PrefillWorkerScratch,
+) {
+    let m: u64 = b - a
+    if m == 0 { return }
+    let half_h: u64 = hidden / 2
+    let ng_h: u64 = hidden / 16
+    let half_i: u64 = inter / 2
+    let ng_i: u64 = inter / 16
+    let ng32_h: u64 = hidden / 32
+    let ng32_i: u64 = inter / 32
+    let use_coalesced_nvfp4: bool = fast_sdot && !is_mxfp8
+    let use_coalesced_mxfp8: bool = is_mxfp8
+
+    if m == 1 || (!use_coalesced_nvfp4 && !use_coalesced_mxfp8) {
+        for ti in 0u64..m {
+            let t: u64 = route_tok[a + ti]
+            let wt: f32 = route_wt[a + ti]
+            if use_arm_sdot {
+                let xe_s = if use_coalesced_nvfp4 { all_xe8[(t * half_h)..((t + 1) * half_h)] } else { all_xe8[0..0] }
+                let xo_s = if use_coalesced_nvfp4 { all_xo8[(t * half_h)..((t + 1) * half_h)] } else { all_xo8[0..0] }
+                let xs_s = if use_coalesced_nvfp4 { all_xs[(t * ng_h)..((t + 1) * ng_h)] } else { all_xs[0..0] }
+                run_single_expert_arm_from_slices(
+                    xs[(t * hidden)..((t + 1) * hidden)], xe_s, xo_s, xs_s,
+                    ps, ss, dps, dss, is_mxfp8, interleaved, g13, g2, wt,
+                    tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math, mut ws.tmp_e_out,
+                )
+            } else {
+                let xe_s = if use_coalesced_nvfp4 { all_xe16[(t * half_h)..((t + 1) * half_h)] } else { all_xe16[0..0] }
+                let xo_s = if use_coalesced_nvfp4 { all_xo16[(t * half_h)..((t + 1) * half_h)] } else { all_xo16[0..0] }
+                let xs_s = if use_coalesced_nvfp4 { all_xs[(t * ng_h)..((t + 1) * ng_h)] } else { all_xs[0..0] }
+                run_single_expert_from_slices(
+                    xs[(t * hidden)..((t + 1) * hidden)], xe_s, xo_s, xs_s,
+                    ps, ss, dps, dss, is_mxfp8, interleaved, g13, g2, wt,
+                    tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math, mut ws.tmp_e_out,
+                )
+            }
+            let o_base: u64 = t * hidden
+            let d: u64 = 0
+            while d + 8 <= hidden {
+                let cur = std.simd.f32x8.load_slice(ws.w_out.view_of(), o_base + d)
+                let addv = std.simd.f32x8.load_slice(ws.tmp_e_out.view_of(), d)
+                std.simd.f32x8.store_slice(std.simd.f32x8.add(cur, addv), mut ws.w_out, o_base + d)
+                d += 8
+            }
+            while d < hidden {
+                ws.w_out[o_base + d] += ws.tmp_e_out[d]
+                d += 1
+            }
+        }
+        return
+    }
+
+    if use_coalesced_mxfp8 {
+        let chunk_start: u64 = 0
+        while chunk_start < m {
+            let cm: u64 = if m - chunk_start > 32 { 32 } else { m - chunk_start }
+            let toks: [u64; 32] = [0; 32]
+            let wts: [f32; 32] = [0.0; 32]
+            for ti in 0u64..cm {
+                let t: u64 = route_tok[a + chunk_start + ti]
+                toks[ti] = t
+                wts[ti] = route_wt[a + chunk_start + ti]
+                let src_b: u64 = t * hidden
+                let dst_b: u64 = ti * hidden
+                let j: u64 = 0
+                while j + 8 <= hidden {
+                    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(xs, src_b + j), mut ws.lx_f32, dst_b + j)
+                    j += 8
+                }
+                while j < hidden { ws.lx_f32[dst_b + j] = xs[src_b + j]; j += 1 }
+            }
+            if use_4row {
+                let g0v: [f32; 32] = [0.0; 32]; let u0v: [f32; 32] = [0.0; 32]
+                let g1v: [f32; 32] = [0.0; 32]; let u1v: [f32; 32] = [0.0; 32]
+                let r: u64 = 0
+                while r + 2 <= inter {
+                    let g0r: u64 = if interleaved { 2 * r } else { r }
+                    let u0r: u64 = if interleaved { 2 * r + 1 } else { inter + r }
+                    let g1r: u64 = if interleaved { 2 * r + 2 } else { r + 1 }
+                    let u1r: u64 = if interleaved { 2 * r + 3 } else { inter + r + 1 }
+                    mxfp8_4row_batch(
+                        ps[(g0r * hidden)..((g0r + 1) * hidden)], ps[(u0r * hidden)..((u0r + 1) * hidden)],
+                        ps[(g1r * hidden)..((g1r + 1) * hidden)], ps[(u1r * hidden)..((u1r + 1) * hidden)],
+                        ss[(g0r * ng32_h)..((g0r + 1) * ng32_h)], ss[(u0r * ng32_h)..((u0r + 1) * ng32_h)],
+                        ss[(g1r * ng32_h)..((g1r + 1) * ng32_h)], ss[(u1r * ng32_h)..((u1r + 1) * ng32_h)],
+                        tables, ws.lx_f32.view_of(), cm, hidden, ng32_h, mut ws.w4_f32,
+                        mut g0v[0..cm], mut u0v[0..cm], mut g1v[0..cm], mut u1v[0..cm],
+                    )
+                    for ti in 0u64..cm {
+                        ws.act_batch[ti * inter + r] = situ_glu(g0v[ti], u0v[ti], gate_cap, up_cap, fast_math)
+                        ws.act_batch[ti * inter + r + 1] = situ_glu(g1v[ti], u1v[ti], gate_cap, up_cap, fast_math)
+                    }
+                    r += 2
+                }
+                while r < inter {
+                    let gr: u64 = if interleaved { 2 * r } else { r }
+                    let ur: u64 = if interleaved { 2 * r + 1 } else { inter + r }
+                    mxfp8_coalesced_up_row(
+                        ps[(gr * hidden)..((gr + 1) * hidden)], ps[(ur * hidden)..((ur + 1) * hidden)],
+                        ss[(gr * ng32_h)..((gr + 1) * ng32_h)], ss[(ur * ng32_h)..((ur + 1) * ng32_h)],
+                        tables, ws.lx_f32.view_of(), cm, hidden, ng32_h,
+                        gate_cap, up_cap, fast_math, inter, r, mut ws.act_batch,
+                    )
+                    r += 1
+                }
+                let d0v: [f32; 32] = [0.0; 32]; let d1v: [f32; 32] = [0.0; 32]
+                let d2v: [f32; 32] = [0.0; 32]; let d3v: [f32; 32] = [0.0; 32]
+                let dr: u64 = 0
+                while dr + 4 <= hidden {
+                    mxfp8_4row_batch(
+                        dps[(dr * inter)..((dr + 1) * inter)], dps[((dr + 1) * inter)..((dr + 2) * inter)],
+                        dps[((dr + 2) * inter)..((dr + 3) * inter)], dps[((dr + 3) * inter)..((dr + 4) * inter)],
+                        dss[(dr * ng32_i)..((dr + 1) * ng32_i)], dss[((dr + 1) * ng32_i)..((dr + 2) * ng32_i)],
+                        dss[((dr + 2) * ng32_i)..((dr + 3) * ng32_i)], dss[((dr + 3) * ng32_i)..((dr + 4) * ng32_i)],
+                        tables, ws.act_batch.view_of(), cm, inter, ng32_i, mut ws.w4_f32,
+                        mut d0v[0..cm], mut d1v[0..cm], mut d2v[0..cm], mut d3v[0..cm],
+                    )
+                    for ti in 0u64..cm {
+                        let o_base: u64 = toks[ti] * hidden + dr
+                        let wt: f32 = wts[ti]
+                        ws.w_out[o_base] = std.f32.fma(d0v[ti], wt, ws.w_out[o_base])
+                        ws.w_out[o_base + 1] = std.f32.fma(d1v[ti], wt, ws.w_out[o_base + 1])
+                        ws.w_out[o_base + 2] = std.f32.fma(d2v[ti], wt, ws.w_out[o_base + 2])
+                        ws.w_out[o_base + 3] = std.f32.fma(d3v[ti], wt, ws.w_out[o_base + 3])
+                    }
+                    dr += 4
+                }
+                while dr < hidden {
+                    mxfp8_coalesced_down_row(
+                        dps[(dr * inter)..((dr + 1) * inter)], dss[(dr * ng32_i)..((dr + 1) * ng32_i)],
+                        tables, ws.act_batch.view_of(), cm, inter, ng32_i,
+                        toks[0..cm], wts[0..cm], hidden, dr, mut ws.w_out,
+                    )
+                    dr += 1
+                }
+            } else {
+                for r in 0u64..inter {
+                    let gr: u64 = if interleaved { 2 * r } else { r }
+                    let ur: u64 = if interleaved { 2 * r + 1 } else { inter + r }
+                    mxfp8_coalesced_up_row(
+                        ps[(gr * hidden)..((gr + 1) * hidden)], ps[(ur * hidden)..((ur + 1) * hidden)],
+                        ss[(gr * ng32_h)..((gr + 1) * ng32_h)], ss[(ur * ng32_h)..((ur + 1) * ng32_h)],
+                        tables, ws.lx_f32.view_of(), cm, hidden, ng32_h,
+                        gate_cap, up_cap, fast_math, inter, r, mut ws.act_batch,
+                    )
+                }
+                for r in 0u64..hidden {
+                    mxfp8_coalesced_down_row(
+                        dps[(r * inter)..((r + 1) * inter)], dss[(r * ng32_i)..((r + 1) * ng32_i)],
+                        tables, ws.act_batch.view_of(), cm, inter, ng32_i,
+                        toks[0..cm], wts[0..cm], hidden, r, mut ws.w_out,
+                    )
+                }
+            }
+            chunk_start += cm
+        }
+        return
+    }
+
+    // Multi-token coalesced NVFP4 path (`cm <= 32`)!
+    let half_gs: f32 = g13 * 0.5
+    let d_g: f32 = g2 * 0.5
+    let chunk_start: u64 = 0
+    while chunk_start < m {
+        let cm: u64 = if m - chunk_start > 32 { 32 } else { m - chunk_start }
+        let toks: [u64; 32] = [0; 32]
+        let wts: [f32; 32] = [0.0; 32]
+        if use_arm_sdot {
+            for ti in 0u64..cm {
+                let t: u64 = route_tok[a + chunk_start + ti]
+                toks[ti] = t
+                wts[ti] = route_wt[a + chunk_start + ti]
+                let src_b: u64 = t * half_h
+                let dst_b: u64 = ti * half_h
+                let j: u64 = 0
+                while j + 16 <= half_h {
+                    std.simd.i8x16.store_slice(std.simd.i8x16.load_slice(all_xe8, src_b + j), mut ws.le8, dst_b + j)
+                    std.simd.i8x16.store_slice(std.simd.i8x16.load_slice(all_xo8, src_b + j), mut ws.lo8, dst_b + j)
+                    j += 16
+                }
+                while j < half_h { ws.le8[dst_b + j] = all_xe8[src_b + j]; ws.lo8[dst_b + j] = all_xo8[src_b + j]; j += 1 }
+                let src_g: u64 = t * ng_h
+                let dst_g: u64 = ti * ng_h
+                for jg in 0u64..ng_h { ws.ls[dst_g + jg] = all_xs[src_g + jg] }
+            }
+            if use_4row {
+                let g0v: [f32; 32] = [0.0; 32]; let u0v: [f32; 32] = [0.0; 32]
+                let g1v: [f32; 32] = [0.0; 32]; let u1v: [f32; 32] = [0.0; 32]
+                let r: u64 = 0
+                while r + 2 <= inter {
+                    let g0r: u64 = if interleaved { 2 * r } else { r }
+                    let u0r: u64 = if interleaved { 2 * r + 1 } else { inter + r }
+                    let g1r: u64 = if interleaved { 2 * r + 2 } else { r + 1 }
+                    let u1r: u64 = if interleaved { 2 * r + 3 } else { inter + r + 1 }
+                    nvfp4_4row_batch_sdot(
+                        ps[(g0r * half_h)..((g0r + 1) * half_h)], ps[(u0r * half_h)..((u0r + 1) * half_h)],
+                        ps[(g1r * half_h)..((g1r + 1) * half_h)], ps[(u1r * half_h)..((u1r + 1) * half_h)],
+                        ss[(g0r * ng_h)..((g0r + 1) * ng_h)], ss[(u0r * ng_h)..((u0r + 1) * ng_h)],
+                        ss[(g1r * ng_h)..((g1r + 1) * ng_h)], ss[(u1r * ng_h)..((u1r + 1) * ng_h)],
+                        tables.e4m3, ws.le8.view_of(), ws.lo8.view_of(), ws.ls.view_of(), cm, ng_h,
+                        mut ws.w4_l8, mut ws.w4_h8, mut ws.w4_s,
+                        mut g0v[0..cm], mut u0v[0..cm], mut g1v[0..cm], mut u1v[0..cm],
+                    )
+                    for ti in 0u64..cm {
+                        ws.act_batch[ti * inter + r] = situ_glu(g0v[ti] * half_gs, u0v[ti] * half_gs, gate_cap, up_cap, fast_math)
+                        ws.act_batch[ti * inter + r + 1] = situ_glu(g1v[ti] * half_gs, u1v[ti] * half_gs, gate_cap, up_cap, fast_math)
+                    }
+                    r += 2
+                }
+                while r < inter {
+                    let gr: u64 = if interleaved { 2 * r } else { r }
+                    let ur: u64 = if interleaved { 2 * r + 1 } else { inter + r }
+                    nvfp4_coalesced_up_arm_row(
+                        ps[(gr * half_h)..((gr + 1) * half_h)], ps[(ur * half_h)..((ur + 1) * half_h)],
+                        ss[(gr * ng_h)..((gr + 1) * ng_h)], ss[(ur * ng_h)..((ur + 1) * ng_h)],
+                        tables.e4m3, ws.le8.view_of(), ws.lo8.view_of(), ws.ls.view_of(),
+                        cm, ng_h, half_gs, gate_cap, up_cap, fast_math, inter, r, mut ws.act_batch,
+                    )
+                    r += 1
+                }
+            } else {
+                for r in 0u64..inter {
+                    let gr: u64 = if interleaved { 2 * r } else { r }
+                    let ur: u64 = if interleaved { 2 * r + 1 } else { inter + r }
+                    nvfp4_coalesced_up_arm_row(
+                        ps[(gr * half_h)..((gr + 1) * half_h)], ps[(ur * half_h)..((ur + 1) * half_h)],
+                        ss[(gr * ng_h)..((gr + 1) * ng_h)], ss[(ur * ng_h)..((ur + 1) * ng_h)],
+                        tables.e4m3, ws.le8.view_of(), ws.lo8.view_of(), ws.ls.view_of(),
+                        cm, ng_h, half_gs, gate_cap, up_cap, fast_math, inter, r, mut ws.act_batch,
+                    )
+                }
+            }
+            for ti in 0u64..cm {
+                inkling.quant.quantize_act_q8_16_split(
+                    ws.act_batch[(ti * inter)..((ti + 1) * inter)],
+                    mut ws.ae8[(ti * half_i)..((ti + 1) * half_i)],
+                    mut ws.ao8[(ti * half_i)..((ti + 1) * half_i)],
+                    mut ws.asc[(ti * ng_i)..((ti + 1) * ng_i)],
+                )
+            }
+            if use_4row {
+                let d0v: [f32; 32] = [0.0; 32]; let d1v: [f32; 32] = [0.0; 32]
+                let d2v: [f32; 32] = [0.0; 32]; let d3v: [f32; 32] = [0.0; 32]
+                let dr: u64 = 0
+                while dr + 4 <= hidden {
+                    nvfp4_4row_batch_sdot(
+                        dps[(dr * half_i)..((dr + 1) * half_i)], dps[((dr + 1) * half_i)..((dr + 2) * half_i)],
+                        dps[((dr + 2) * half_i)..((dr + 3) * half_i)], dps[((dr + 3) * half_i)..((dr + 4) * half_i)],
+                        dss[(dr * ng_i)..((dr + 1) * ng_i)], dss[((dr + 1) * ng_i)..((dr + 2) * ng_i)],
+                        dss[((dr + 2) * ng_i)..((dr + 3) * ng_i)], dss[((dr + 3) * ng_i)..((dr + 4) * ng_i)],
+                        tables.e4m3, ws.ae8.view_of(), ws.ao8.view_of(), ws.asc.view_of(), cm, ng_i,
+                        mut ws.w4_l8, mut ws.w4_h8, mut ws.w4_s,
+                        mut d0v[0..cm], mut d1v[0..cm], mut d2v[0..cm], mut d3v[0..cm],
+                    )
+                    for ti in 0u64..cm {
+                        let o_base: u64 = toks[ti] * hidden + dr
+                        let dw: f32 = d_g * wts[ti]
+                        ws.w_out[o_base] = std.f32.fma(d0v[ti], dw, ws.w_out[o_base])
+                        ws.w_out[o_base + 1] = std.f32.fma(d1v[ti], dw, ws.w_out[o_base + 1])
+                        ws.w_out[o_base + 2] = std.f32.fma(d2v[ti], dw, ws.w_out[o_base + 2])
+                        ws.w_out[o_base + 3] = std.f32.fma(d3v[ti], dw, ws.w_out[o_base + 3])
+                    }
+                    dr += 4
+                }
+                while dr < hidden {
+                    nvfp4_coalesced_down_arm_row(
+                        dps[(dr * half_i)..((dr + 1) * half_i)], dss[(dr * ng_i)..((dr + 1) * ng_i)],
+                        tables.e4m3, ws.ae8.view_of(), ws.ao8.view_of(), ws.asc.view_of(),
+                        cm, ng_i, d_g, toks[0..cm], wts[0..cm], hidden, dr, mut ws.w_out,
+                    )
+                    dr += 1
+                }
+            } else {
+                for r in 0u64..hidden {
+                    nvfp4_coalesced_down_arm_row(
+                        dps[(r * half_i)..((r + 1) * half_i)], dss[(r * ng_i)..((r + 1) * ng_i)],
+                        tables.e4m3, ws.ae8.view_of(), ws.ao8.view_of(), ws.asc.view_of(),
+                        cm, ng_i, d_g, toks[0..cm], wts[0..cm], hidden, r, mut ws.w_out,
+                    )
+                }
+            }
+        } else {
+            for ti in 0u64..cm {
+                let t: u64 = route_tok[a + chunk_start + ti]
+                toks[ti] = t
+                wts[ti] = route_wt[a + chunk_start + ti]
+                let src_b: u64 = t * half_h
+                let dst_b: u64 = ti * half_h
+                let j: u64 = 0
+                while j + 16 <= half_h {
+                    std.simd.i16x16.store_slice(std.simd.i16x16.load_slice(all_xe16, src_b + j), mut ws.le16, dst_b + j)
+                    std.simd.i16x16.store_slice(std.simd.i16x16.load_slice(all_xo16, src_b + j), mut ws.lo16, dst_b + j)
+                    j += 16
+                }
+                while j < half_h { ws.le16[dst_b + j] = all_xe16[src_b + j]; ws.lo16[dst_b + j] = all_xo16[src_b + j]; j += 1 }
+                let src_g: u64 = t * ng_h
+                let dst_g: u64 = ti * ng_h
+                for jg in 0u64..ng_h { ws.ls[dst_g + jg] = all_xs[src_g + jg] }
+            }
+            if use_4row {
+                let g0v: [f32; 32] = [0.0; 32]; let u0v: [f32; 32] = [0.0; 32]
+                let g1v: [f32; 32] = [0.0; 32]; let u1v: [f32; 32] = [0.0; 32]
+                let r: u64 = 0
+                while r + 2 <= inter {
+                    let g0r: u64 = if interleaved { 2 * r } else { r }
+                    let u0r: u64 = if interleaved { 2 * r + 1 } else { inter + r }
+                    let g1r: u64 = if interleaved { 2 * r + 2 } else { r + 1 }
+                    let u1r: u64 = if interleaved { 2 * r + 3 } else { inter + r + 1 }
+                    nvfp4_4row_batch_madd(
+                        ps[(g0r * half_h)..((g0r + 1) * half_h)], ps[(u0r * half_h)..((u0r + 1) * half_h)],
+                        ps[(g1r * half_h)..((g1r + 1) * half_h)], ps[(u1r * half_h)..((u1r + 1) * half_h)],
+                        ss[(g0r * ng_h)..((g0r + 1) * ng_h)], ss[(u0r * ng_h)..((u0r + 1) * ng_h)],
+                        ss[(g1r * ng_h)..((g1r + 1) * ng_h)], ss[(u1r * ng_h)..((u1r + 1) * ng_h)],
+                        tables.e4m3, ws.le16.view_of(), ws.lo16.view_of(), ws.ls.view_of(), cm, ng_h,
+                        mut ws.w4_l16, mut ws.w4_h16, mut ws.w4_s,
+                        mut g0v[0..cm], mut u0v[0..cm], mut g1v[0..cm], mut u1v[0..cm],
+                    )
+                    for ti in 0u64..cm {
+                        ws.act_batch[ti * inter + r] = situ_glu(g0v[ti] * half_gs, u0v[ti] * half_gs, gate_cap, up_cap, fast_math)
+                        ws.act_batch[ti * inter + r + 1] = situ_glu(g1v[ti] * half_gs, u1v[ti] * half_gs, gate_cap, up_cap, fast_math)
+                    }
+                    r += 2
+                }
+                while r < inter {
+                    let gr: u64 = if interleaved { 2 * r } else { r }
+                    let ur: u64 = if interleaved { 2 * r + 1 } else { inter + r }
+                    nvfp4_coalesced_up_row(
+                        ps[(gr * half_h)..((gr + 1) * half_h)], ps[(ur * half_h)..((ur + 1) * half_h)],
+                        ss[(gr * ng_h)..((gr + 1) * ng_h)], ss[(ur * ng_h)..((ur + 1) * ng_h)],
+                        tables.e4m3, ws.le16.view_of(), ws.lo16.view_of(), ws.ls.view_of(),
+                        cm, ng_h, half_gs, gate_cap, up_cap, fast_math, inter, r, mut ws.act_batch,
+                    )
+                    r += 1
+                }
+            } else {
+                for r in 0u64..inter {
+                    let gr: u64 = if interleaved { 2 * r } else { r }
+                    let ur: u64 = if interleaved { 2 * r + 1 } else { inter + r }
+                    nvfp4_coalesced_up_row(
+                        ps[(gr * half_h)..((gr + 1) * half_h)], ps[(ur * half_h)..((ur + 1) * half_h)],
+                        ss[(gr * ng_h)..((gr + 1) * ng_h)], ss[(ur * ng_h)..((ur + 1) * ng_h)],
+                        tables.e4m3, ws.le16.view_of(), ws.lo16.view_of(), ws.ls.view_of(),
+                        cm, ng_h, half_gs, gate_cap, up_cap, fast_math, inter, r, mut ws.act_batch,
+                    )
+                }
+            }
+            for ti in 0u64..cm {
+                inkling.quant.quantize_act_q8_16_i16(
+                    ws.act_batch[(ti * inter)..((ti + 1) * inter)],
+                    mut ws.ae16[(ti * half_i)..((ti + 1) * half_i)],
+                    mut ws.ao16[(ti * half_i)..((ti + 1) * half_i)],
+                    mut ws.asc[(ti * ng_i)..((ti + 1) * ng_i)],
+                )
+            }
+            if use_4row {
+                let d0v: [f32; 32] = [0.0; 32]; let d1v: [f32; 32] = [0.0; 32]
+                let d2v: [f32; 32] = [0.0; 32]; let d3v: [f32; 32] = [0.0; 32]
+                let dr: u64 = 0
+                while dr + 4 <= hidden {
+                    nvfp4_4row_batch_madd(
+                        dps[(dr * half_i)..((dr + 1) * half_i)], dps[((dr + 1) * half_i)..((dr + 2) * half_i)],
+                        dps[((dr + 2) * half_i)..((dr + 3) * half_i)], dps[((dr + 3) * half_i)..((dr + 4) * half_i)],
+                        dss[(dr * ng_i)..((dr + 1) * ng_i)], dss[((dr + 1) * ng_i)..((dr + 2) * ng_i)],
+                        dss[((dr + 2) * ng_i)..((dr + 3) * ng_i)], dss[((dr + 3) * ng_i)..((dr + 4) * ng_i)],
+                        tables.e4m3, ws.ae16.view_of(), ws.ao16.view_of(), ws.asc.view_of(), cm, ng_i,
+                        mut ws.w4_l16, mut ws.w4_h16, mut ws.w4_s,
+                        mut d0v[0..cm], mut d1v[0..cm], mut d2v[0..cm], mut d3v[0..cm],
+                    )
+                    for ti in 0u64..cm {
+                        let o_base: u64 = toks[ti] * hidden + dr
+                        let dw: f32 = d_g * wts[ti]
+                        ws.w_out[o_base] = std.f32.fma(d0v[ti], dw, ws.w_out[o_base])
+                        ws.w_out[o_base + 1] = std.f32.fma(d1v[ti], dw, ws.w_out[o_base + 1])
+                        ws.w_out[o_base + 2] = std.f32.fma(d2v[ti], dw, ws.w_out[o_base + 2])
+                        ws.w_out[o_base + 3] = std.f32.fma(d3v[ti], dw, ws.w_out[o_base + 3])
+                    }
+                    dr += 4
+                }
+                while dr < hidden {
+                    nvfp4_coalesced_down_row(
+                        dps[(dr * half_i)..((dr + 1) * half_i)], dss[(dr * ng_i)..((dr + 1) * ng_i)],
+                        tables.e4m3, ws.ae16.view_of(), ws.ao16.view_of(), ws.asc.view_of(),
+                        cm, ng_i, d_g, toks[0..cm], wts[0..cm], hidden, dr, mut ws.w_out,
+                    )
+                    dr += 1
+                }
+            } else {
+                for r in 0u64..hidden {
+                    nvfp4_coalesced_down_row(
+                        dps[(r * half_i)..((r + 1) * half_i)], dss[(r * ng_i)..((r + 1) * ng_i)],
+                        tables.e4m3, ws.ae16.view_of(), ws.ao16.view_of(), ws.asc.view_of(),
+                        cm, ng_i, d_g, toks[0..cm], wts[0..cm], hidden, r, mut ws.w_out,
+                    )
+                }
+            }
+        }
+        chunk_start += cm
+    }
+}
+
 /// Worker executing its round-robin slice of hit experts into its private `worker_out` buffer (AVX2 `i16x16.madd`).
 priv fn run_coalesced_expert_worker(
     worker_id: u64,
@@ -6856,6 +8016,7 @@ priv fn run_single_expert_arm_from_slot(
     )
 }
 
+@derive(Copy)
 priv struct StreamedShardLayout {
     interleaved: bool
     is_mxfp8: bool
@@ -8119,7 +9280,7 @@ pub fn moe_experts_token_streamed_timed_fd(
 
 /// Timed variant of `moe_experts_token_streamed_ex` returning `StreamedMoETiming` with distinct
 /// elapsed wall time, exposed I/O stall time, and max/total worker I/O and compute times.
-pub fn moe_experts_token_streamed_timed_ex(
+priv fn moe_experts_token_streamed_timed_ex(
     layer_idx: u64,
     x: [f32],
     x_q16: inkling.quant.QuantActQ8,
@@ -8849,6 +10010,733 @@ pub fn moe_experts_coalesced_batch_streamed_timed_ex(
         base += wave_len
     }
     (io_ns, comp_ns, n_hit, total_routes)
+}
+
+priv struct PrefillMissTask {
+    orig_job_idx: u64
+    expert_id: u64
+    job: inkling.cache.WaveMissJob
+    g13: f32
+    g2: f32
+}
+
+priv struct PrefillHitTask {
+    expert_id: u64
+    slot_id: u64
+    g13: f32
+    g2: f32
+}
+
+priv struct PrefillWorkerBucket {
+    misses: Vec<PrefillMissTask>
+    hits: Vec<PrefillHitTask>
+    ws: inkling.quant.PrefillWorkerScratch
+    io_ns: u64
+    comp_ns: u64
+}
+
+priv fn zero_slice_f32_simd(mut dst: [f32], n: u64) {
+    let z8 = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(z8, mut dst, i)
+        i += 8
+    }
+    while i < n { dst[i] = 0.0; i += 1 }
+}
+
+priv fn add_slice_f32_simd(src: [f32], mut dst: [f32], n: u64) {
+    let i: u64 = 0
+    while i + 8 <= n {
+        let a = std.simd.f32x8.load_slice(dst, i)
+        let b = std.simd.f32x8.load_slice(src, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(a, b), mut dst, i)
+        i += 8
+    }
+    while i < n { dst[i] += src[i]; i += 1 }
+}
+
+priv fn run_prefill_bucket_misses_with_fd(
+    fd: std.os.Fd,
+    shard_p: str,
+    lay: StreamedShardLayout,
+    offsets: [u64],
+    route_tok: [u64],
+    route_wt: [f32],
+    xs: [f32],
+    all_xe16: [i16], all_xo16: [i16],
+    all_xe8: [i8], all_xo8: [i8],
+    all_xs: [f32],
+    tables: inkling.quant.QuantTables,
+    hidden: u64, inter: u64,
+    gate_cap: f32, up_cap: f32,
+    fast_sdot: bool, use_arm_sdot: bool, fast_math: bool, use_4row: bool,
+    mut misses: Vec<PrefillMissTask>,
+    mut ws: inkling.quant.PrefillWorkerScratch,
+) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock } {
+    let w_io: u64 = 0
+    let w_comp: u64 = 0
+    for mi in 0u64..misses.len() {
+        let tr0: u64 = std.sys.Clock.now()
+        inkling.cache.read_wave_miss_job_fd(fd, mut misses[mi].job, shard_p)
+        w_io += std.sys.Clock.now() - tr0
+        if misses[mi].job.ok {
+            let tc0: u64 = std.sys.Clock.now()
+            let e: u64 = misses[mi].expert_id
+            run_one_coalesced_expert_slices(
+                misses[mi].job.w13_w.view_of(), misses[mi].job.w13_s.view_of(),
+                misses[mi].job.w2_w.view_of(), misses[mi].job.w2_s.view_of(),
+                lay.is_mxfp8, lay.interleaved, misses[mi].g13, misses[mi].g2,
+                offsets[e], offsets[e + 1], route_tok, route_wt, xs,
+                all_xe16, all_xo16, all_xe8, all_xo8, all_xs,
+                tables, hidden, inter, gate_cap, up_cap,
+                fast_sdot, use_arm_sdot, fast_math, use_4row, mut ws,
+            )
+            w_comp += std.sys.Clock.now() - tc0
+        }
+    }
+    (w_io, w_comp)
+}
+
+priv fn run_prefill_bucket_hits(
+    lay: StreamedShardLayout,
+    mmap_bytes: [u8],
+    slots_v: [inkling.cache.ExpertLruSlot],
+    offsets: [u64],
+    route_tok: [u64],
+    route_wt: [f32],
+    xs: [f32],
+    all_xe16: [i16], all_xo16: [i16],
+    all_xe8: [i8], all_xo8: [i8],
+    all_xs: [f32],
+    tables: inkling.quant.QuantTables,
+    hidden: u64, inter: u64,
+    gate_cap: f32, up_cap: f32,
+    fast_sdot: bool, use_arm_sdot: bool, fast_math: bool, use_4row: bool,
+    hits: [PrefillHitTask],
+    mut ws: inkling.quant.PrefillWorkerScratch,
+) -> u64 needs { std.sys.Clock } {
+    let w_comp: u64 = 0
+    for hi in 0u64..hits.len() {
+        let tc0: u64 = std.sys.Clock.now()
+        let e: u64 = hits[hi].expert_id
+        let sid: u64 = hits[hi].slot_id
+        let ps = if lay.mmap_ok {
+            let o0: u64 = lay.w13_base + e * lay.w13_eb
+            mmap_bytes[o0..(o0 + lay.w13_eb)]
+        } else {
+            slots_v[sid].w13_w.view_of()
+        }
+        let ss = if lay.mmap_ok {
+            let o1: u64 = lay.s13_base + e * lay.s13_eb
+            mmap_bytes[o1..(o1 + lay.s13_eb)]
+        } else {
+            slots_v[sid].w13_s.view_of()
+        }
+        let dps = if lay.mmap_ok {
+            let o2: u64 = lay.w2_base + e * lay.w2_eb
+            mmap_bytes[o2..(o2 + lay.w2_eb)]
+        } else {
+            slots_v[sid].w2_w.view_of()
+        }
+        let dss = if lay.mmap_ok {
+            let o3: u64 = lay.s2_base + e * lay.s2_eb
+            mmap_bytes[o3..(o3 + lay.s2_eb)]
+        } else {
+            slots_v[sid].w2_s.view_of()
+        }
+        run_one_coalesced_expert_slices(
+            ps, ss, dps, dss, lay.is_mxfp8, lay.interleaved, hits[hi].g13, hits[hi].g2,
+            offsets[e], offsets[e + 1], route_tok, route_wt, xs,
+            all_xe16, all_xo16, all_xe8, all_xo8, all_xs,
+            tables, hidden, inter, gate_cap, up_cap,
+            fast_sdot, use_arm_sdot, fast_math, use_4row, mut ws,
+        )
+        w_comp += std.sys.Clock.now() - tc0
+    }
+    w_comp
+}
+
+priv fn dispatch_prefill_hits_parallel(
+    lay: StreamedShardLayout,
+    mmap_bytes: [u8],
+    slots_v: [inkling.cache.ExpertLruSlot],
+    off_s: [u64], rt_s: [u64], rw_s: [f32], xs: [f32],
+    xe16_s: [i16], xo16_s: [i16], xe8_s: [i8], xo8_s: [i8], xs_s: [f32],
+    tables: inkling.quant.QuantTables,
+    hidden: u64, inter: u64, total_out: u64,
+    gate_cap: f32, up_cap: f32,
+    fast_sdot: bool, use_arm_sdot: bool, fast_math: bool, use_4row: bool,
+    mut buckets: Vec<PrefillWorkerBucket>,
+) needs { std.tasks.Tasks, std.sys.Clock } {
+    std.tasks.par_for_chunks_mut(mut buckets, 1) { _, mut sub =>
+        let ws_l = inkling.quant.PrefillWorkerScratch.empty()
+        std.mem.swap(mut ws_l, mut sub[0].ws)
+        zero_slice_f32_simd(mut ws_l.w_out, total_out)
+        let w_comp: u64 = run_prefill_bucket_hits(
+            lay, mmap_bytes, slots_v, off_s, rt_s, rw_s, xs,
+            xe16_s, xo16_s, xe8_s, xo8_s, xs_s,
+            tables, hidden, inter, gate_cap, up_cap,
+            fast_sdot, use_arm_sdot, fast_math, use_4row,
+            sub[0].hits.view_of(), mut ws_l,
+        )
+        std.mem.swap(mut sub[0].ws, mut ws_l)
+        sub[0].comp_ns = w_comp
+    }
+}
+
+/// 4-way ablation-ready Expert-Coalesced Multi-Token Streamed MoE supporting:
+/// - `Base`: Exact baseline (1-row kernels, serial wave I/O, per-wave scratch).
+/// - `FourRow`: 4-row unpack-once L1 NVFP4/MXFP8 kernels alone (serial wave I/O).
+/// - `Overlap`: Overlapped single-barrier I/O+compute + LPT scheduling + persistent FD + reusable `PrefillMoeScratch` alone (1-row kernels).
+/// - `Both`: 4-row kernels + overlapped I/O + persistent FD + reusable scratch combined!
+pub fn moe_experts_coalesced_batch_streamed_timed_fd(
+    layer_idx: u64,
+    xs: [f32],
+    num_tokens: u64,
+    num_experts: u64,
+    top_k: u64,
+    indices: [u64],
+    weights: [f32],
+    w13: inkling.quant.ExpertWeights,
+    w2: inkling.quant.ExpertWeights,
+    tables: inkling.quant.QuantTables,
+    hidden: u64,
+    inter: u64,
+    gate_cap: f32,
+    up_cap: f32,
+    fast_sdot: bool,
+    use_arm_sdot: bool,
+    fast_math: bool,
+    prefill_mode: inkling.config.PrefillMode,
+    mmap_bytes: [u8],
+    cached_path: str,
+    cached_fd: Option<std.os.Fd>,
+    mut pf: inkling.quant.PrefillMoeScratch,
+    mut out: [f32],
+    mut lru: inkling.cache.ExpertLruCache,
+) -> (StreamedMoETiming, u64, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { inkling.safetensors.StError } {
+    if prefill_mode == inkling.config.PrefillMode.Base {
+        let (io_ns, comp_ns, n_hit, total_routes) = moe_experts_coalesced_batch_streamed_timed_ex(
+            layer_idx, xs, num_tokens, num_experts, top_k, indices, weights,
+            w13, w2, tables, hidden, inter, gate_cap, up_cap,
+            fast_sdot, use_arm_sdot, fast_math, mmap_bytes, mut out, mut lru,
+        )?
+        let tm = StreamedMoETiming {
+            wall_ns: io_ns + comp_ns,
+            exposed_io_ns: io_ns,
+            max_worker_io_ns: io_ns,
+            max_worker_comp_ns: comp_ns,
+            sum_worker_io_ns: io_ns,
+            sum_worker_comp_ns: comp_ns,
+            overlapped_waves: 0,
+        }
+        return (tm, n_hit, total_routes)
+    }
+
+    let total_routes: u64 = num_tokens * top_k
+    if !w13.is_streamed() {
+        let tc0: u64 = std.sys.Clock.now()
+        moe_experts_coalesced_batch(
+            xs, num_tokens, num_experts, top_k, indices, weights,
+            w13, w2, tables, hidden, inter, gate_cap, up_cap, fast_sdot, use_arm_sdot, fast_math, mut out,
+        )
+        let dt: u64 = std.sys.Clock.now() - tc0
+        let seen: Vec<u64> = Vec.filled(num_experts, 0u64)
+        for r in 0u64..total_routes { seen[indices[r]] = 1 }
+        let n_hit: u64 = 0
+        for e in 0u64..num_experts { n_hit += seen[e] }
+        let tm = StreamedMoETiming {
+            wall_ns: dt, exposed_io_ns: 0, max_worker_io_ns: 0, max_worker_comp_ns: dt,
+            sum_worker_io_ns: 0, sum_worker_comp_ns: dt, overlapped_waves: 0,
+        }
+        return (tm, n_hit, total_routes)
+    }
+
+    let use_4row: bool = prefill_mode == inkling.config.PrefillMode.FourRow || prefill_mode == inkling.config.PrefillMode.Both
+    let use_overlap: bool = prefill_mode == inkling.config.PrefillMode.Overlap || prefill_mode == inkling.config.PrefillMode.Both
+
+    let t_setup0: u64 = std.sys.Clock.now()
+    let total_out: u64 = num_tokens * hidden
+    zero_slice_f32_simd(mut out, total_out)
+
+    let lay = inspect_streamed_layout(w13, w2, mmap_bytes.len())
+    let n_threads: u64 = std.tasks.Tasks.width()
+    let max_workers: u64 = if n_threads < 1 { 1 } else if n_threads > 16 { 16 } else { n_threads }
+    let need_nvfp4: bool = fast_sdot && !lay.is_mxfp8
+    let need_mxfp8: bool = lay.is_mxfp8
+    let half_h: u64 = hidden / 2
+    let ng_h: u64 = hidden / 16
+
+    if use_overlap {
+        pf.ensure_for(max_workers, num_tokens, num_experts, total_routes, hidden, inter, use_arm_sdot, need_nvfp4, need_mxfp8)
+    }
+
+    // Quantize activations & build CSR routing table (reusing `pf` in overlap/both, fresh in 4row-only ablation).
+    let local_xe8: Vec<i8> = if !use_overlap { Vec.filled(if need_nvfp4 && use_arm_sdot { num_tokens * half_h } else { 1 }, 0i8) } else { [] }
+    let local_xo8: Vec<i8> = if !use_overlap { Vec.filled(if need_nvfp4 && use_arm_sdot { num_tokens * half_h } else { 1 }, 0i8) } else { [] }
+    let local_xe16: Vec<i16> = if !use_overlap { Vec.filled(if need_nvfp4 && !use_arm_sdot { num_tokens * half_h } else { 1 }, 0i16) } else { [] }
+    let local_xo16: Vec<i16> = if !use_overlap { Vec.filled(if need_nvfp4 && !use_arm_sdot { num_tokens * half_h } else { 1 }, 0i16) } else { [] }
+    let local_xs: Vec<f32> = if !use_overlap { Vec.filled(if need_nvfp4 { num_tokens * ng_h } else { 1 }, 0.0f32) } else { [] }
+    let local_counts: Vec<u64> = if !use_overlap { Vec.filled(num_experts, 0u64) } else { [] }
+    let local_offsets: Vec<u64> = if !use_overlap { Vec.filled(num_experts + 1, 0u64) } else { [] }
+    let local_cursor: Vec<u64> = if !use_overlap { Vec.filled(num_experts + 1, 0u64) } else { [] }
+    let local_rt: Vec<u64> = if !use_overlap { Vec.filled(total_routes, 0u64) } else { [] }
+    let local_rw: Vec<f32> = if !use_overlap { Vec.filled(total_routes, 0.0f32) } else { [] }
+
+    let hit_experts: Vec<u64> = Vec.with_capacity<u64>(num_experts)
+    if use_overlap {
+        if need_nvfp4 {
+            if use_arm_sdot {
+                for t in 0u64..num_tokens {
+                    inkling.quant.quantize_act_q8_16_split(
+                        xs[(t * hidden)..((t + 1) * hidden)],
+                        mut pf.all_xe8[(t * half_h)..((t + 1) * half_h)],
+                        mut pf.all_xo8[(t * half_h)..((t + 1) * half_h)],
+                        mut pf.all_xs[(t * ng_h)..((t + 1) * ng_h)],
+                    )
+                }
+            } else {
+                for t in 0u64..num_tokens {
+                    inkling.quant.quantize_act_q8_16_i16(
+                        xs[(t * hidden)..((t + 1) * hidden)],
+                        mut pf.all_xe16[(t * half_h)..((t + 1) * half_h)],
+                        mut pf.all_xo16[(t * half_h)..((t + 1) * half_h)],
+                        mut pf.all_xs[(t * ng_h)..((t + 1) * ng_h)],
+                    )
+                }
+            }
+        }
+        for e in 0u64..num_experts { pf.counts[e] = 0 }
+        for r in 0u64..total_routes { pf.counts[indices[r]] += 1 }
+        pf.offsets[0] = 0
+        for e in 0u64..num_experts {
+            pf.offsets[e + 1] = pf.offsets[e] + pf.counts[e]
+            pf.cursor[e] = pf.offsets[e]
+            if pf.counts[e] > 0 { hit_experts.push(e) }
+        }
+        for t in 0u64..num_tokens {
+            for k in 0u64..top_k {
+                let idx: u64 = t * top_k + k
+                let e: u64 = indices[idx]
+                let pos: u64 = pf.cursor[e]
+                pf.cursor[e] = pos + 1
+                pf.route_tok[pos] = t
+                pf.route_wt[pos] = weights[idx]
+            }
+        }
+    } else {
+        if need_nvfp4 {
+            if use_arm_sdot {
+                for t in 0u64..num_tokens {
+                    inkling.quant.quantize_act_q8_16_split(
+                        xs[(t * hidden)..((t + 1) * hidden)],
+                        mut local_xe8[(t * half_h)..((t + 1) * half_h)],
+                        mut local_xo8[(t * half_h)..((t + 1) * half_h)],
+                        mut local_xs[(t * ng_h)..((t + 1) * ng_h)],
+                    )
+                }
+            } else {
+                for t in 0u64..num_tokens {
+                    inkling.quant.quantize_act_q8_16_i16(
+                        xs[(t * hidden)..((t + 1) * hidden)],
+                        mut local_xe16[(t * half_h)..((t + 1) * half_h)],
+                        mut local_xo16[(t * half_h)..((t + 1) * half_h)],
+                        mut local_xs[(t * ng_h)..((t + 1) * ng_h)],
+                    )
+                }
+            }
+        }
+        for r in 0u64..total_routes { local_counts[indices[r]] += 1 }
+        local_offsets[0] = 0
+        for e in 0u64..num_experts {
+            local_offsets[e + 1] = local_offsets[e] + local_counts[e]
+            local_cursor[e] = local_offsets[e]
+            if local_counts[e] > 0 { hit_experts.push(e) }
+        }
+        for t in 0u64..num_tokens {
+            for k in 0u64..top_k {
+                let idx: u64 = t * top_k + k
+                let e: u64 = indices[idx]
+                let pos: u64 = local_cursor[e]
+                local_cursor[e] = pos + 1
+                local_rt[pos] = t
+                local_rw[pos] = weights[idx]
+            }
+        }
+    }
+
+    let off_s = if use_overlap { pf.offsets.view_of() } else { local_offsets.view_of() }
+    let rt_s = if use_overlap { pf.route_tok.view_of() } else { local_rt.view_of() }
+    let rw_s = if use_overlap { pf.route_wt.view_of() } else { local_rw.view_of() }
+    let xe8_s = if use_overlap { pf.all_xe8.view_of() } else { local_xe8.view_of() }
+    let xo8_s = if use_overlap { pf.all_xo8.view_of() } else { local_xo8.view_of() }
+    let xe16_s = if use_overlap { pf.all_xe16.view_of() } else { local_xe16.view_of() }
+    let xo16_s = if use_overlap { pf.all_xo16.view_of() } else { local_xo16.view_of() }
+    let xs_s = if use_overlap { pf.all_xs.view_of() } else { local_xs.view_of() }
+
+    let setup_ns: u64 = std.sys.Clock.now() - t_setup0
+    let n_hit: u64 = hit_experts.len()
+    if n_hit == 0 {
+        let tm0 = StreamedMoETiming {
+            wall_ns: setup_ns, exposed_io_ns: 0, max_worker_io_ns: 0, max_worker_comp_ns: setup_ns,
+            sum_worker_io_ns: 0, sum_worker_comp_ns: setup_ns, overlapped_waves: 0,
+        }
+        return (tm0, 0u64, total_routes)
+    }
+
+    let wall_ns: u64 = setup_ns
+    let exposed_io_ns: u64 = 0
+    let max_worker_io_ns: u64 = 0
+    let max_worker_comp_ns: u64 = setup_ns
+    let sum_worker_io_ns: u64 = 0
+    let sum_worker_comp_ns: u64 = setup_ns
+    let overlapped_waves: u64 = 0
+
+    if lay.mmap_ok {
+        let tc0: u64 = std.sys.Clock.now()
+        let n_workers: u64 = if max_workers < n_hit { max_workers } else { n_hit }
+        let buckets: Vec<PrefillWorkerBucket> = Vec.with_capacity<PrefillWorkerBucket>(n_workers)
+        for w in 0u64..n_workers {
+            let ws_w = inkling.quant.PrefillWorkerScratch.empty()
+            if use_overlap {
+                std.mem.swap(mut ws_w, mut pf.workers[w])
+            } else {
+                ws_w.ensure_for(if num_tokens > 32 { 32 } else { num_tokens }, total_out, hidden, inter, use_arm_sdot, need_nvfp4, need_mxfp8)
+            }
+            buckets.push(PrefillWorkerBucket { misses: [], hits: [], ws: ws_w, io_ns: 0, comp_ns: 0 })
+        }
+        let load: [u64; 16] = [0; 16]
+        for j in 0u64..n_hit {
+            let e: u64 = hit_experts[j]
+            let g13: f32 = if !lay.is_mxfp8 { match w13 { .DiskStreamed { global_scale, .. } => global_scale[e], _ => 1.0 } } else { 1.0 }
+            let g2: f32 = if !lay.is_mxfp8 { match w2 { .DiskStreamed { global_scale, .. } => global_scale[e], _ => 1.0 } } else { 1.0 }
+            let w: u64 = if use_overlap {
+                let best_w: u64 = 0
+                for cand in 1u64..n_workers { if load[cand] < load[best_w] { best_w = cand } }
+                best_w
+            } else {
+                j % n_workers
+            }
+            buckets[w].hits.push(PrefillHitTask { expert_id: e, slot_id: 0, g13, g2 })
+            let m: u64 = off_s[e + 1] - off_s[e]
+            load[w] += if m > 0 { m } else { 1 }
+        }
+        let slots_v = lru.slots.view_of()
+        dispatch_prefill_hits_parallel(
+            lay, mmap_bytes, slots_v, off_s, rt_s, rw_s, xs,
+            xe16_s, xo16_s, xe8_s, xo8_s, xs_s,
+            tables, hidden, inter, total_out, gate_cap, up_cap,
+            fast_sdot, use_arm_sdot, fast_math, use_4row, mut buckets,
+        )
+        for w in 0u64..n_workers {
+            add_slice_f32_simd(buckets[w].ws.w_out.view_of(), mut out, total_out)
+            if use_overlap { std.mem.swap(mut pf.workers[w], mut buckets[w].ws) }
+        }
+        let dt: u64 = std.sys.Clock.now() - tc0
+        wall_ns += dt
+        max_worker_comp_ns += dt
+        sum_worker_comp_ns += dt
+        let tm = StreamedMoETiming {
+            wall_ns, exposed_io_ns, max_worker_io_ns, max_worker_comp_ns,
+            sum_worker_io_ns, sum_worker_comp_ns, overlapped_waves,
+        }
+        return (tm, n_hit, total_routes)
+    }
+
+    // Bounded-LRU disk-streamed waves!
+    let wave_cap: u64 = lru.max_wave_for(w13, w2, n_hit)
+    let base: u64 = 0
+    while base < n_hit {
+        let wave_len: u64 = if n_hit - base < wave_cap { n_hit - base } else { wave_cap }
+        let wave_exps_slice = hit_experts[base..(base + wave_len)]
+        let n_workers: u64 = if max_workers < wave_len { max_workers } else { wave_len }
+
+        if !use_overlap {
+            // Isolated `FourRow` mode: exact serial `ensure_wave_pinned` I/O + fresh scratch + 4-row compute!
+            let tio0: u64 = std.sys.Clock.now()
+            let wave_slots: Vec<u64> = try {
+                lru.ensure_wave_pinned(layer_idx, wave_exps_slice, w13, w2)?
+            } catch {
+                e => {
+                    lru.unpin_all()
+                    fail e
+                }
+            }
+            let tc0: u64 = std.sys.Clock.now()
+            let io_dt: u64 = tc0 - tio0
+            let buckets: Vec<PrefillWorkerBucket> = Vec.with_capacity<PrefillWorkerBucket>(n_workers)
+            for _ in 0u64..n_workers {
+                let ws_w = inkling.quant.PrefillWorkerScratch.empty()
+                ws_w.ensure_for(if num_tokens > 32 { 32 } else { num_tokens }, total_out, hidden, inter, use_arm_sdot, need_nvfp4, need_mxfp8)
+                buckets.push(PrefillWorkerBucket { misses: [], hits: [], ws: ws_w, io_ns: 0, comp_ns: 0 })
+            }
+            for j in 0u64..wave_len {
+                let e: u64 = wave_exps_slice[j]
+                let g13: f32 = if !lay.is_mxfp8 { match w13 { .DiskStreamed { global_scale, .. } => global_scale[e], _ => 1.0 } } else { 1.0 }
+                let g2: f32 = if !lay.is_mxfp8 { match w2 { .DiskStreamed { global_scale, .. } => global_scale[e], _ => 1.0 } } else { 1.0 }
+                buckets[j % n_workers].hits.push(PrefillHitTask { expert_id: e, slot_id: wave_slots[j], g13, g2 })
+            }
+            let slots_v = lru.slots.view_of()
+            dispatch_prefill_hits_parallel(
+                lay, mmap_bytes, slots_v, off_s, rt_s, rw_s, xs,
+                xe16_s, xo16_s, xe8_s, xo8_s, xs_s,
+                tables, hidden, inter, total_out, gate_cap, up_cap,
+                fast_sdot, use_arm_sdot, fast_math, use_4row, mut buckets,
+            )
+            for w in 0u64..n_workers {
+                add_slice_f32_simd(buckets[w].ws.w_out.view_of(), mut out, total_out)
+            }
+            let comp_dt: u64 = std.sys.Clock.now() - tc0
+            wall_ns += io_dt + comp_dt
+            exposed_io_ns += io_dt
+            max_worker_io_ns += io_dt
+            max_worker_comp_ns += comp_dt
+            sum_worker_io_ns += io_dt
+            sum_worker_comp_ns += comp_dt
+            lru.unpin_all()
+            base += wave_len
+            continue
+        }
+
+        // `Overlap` / `Both` mode: single-barrier I/O+compute overlap + L2/L3-hot miss compute + persistent FD + reusable `pf`!
+        let tio0: u64 = std.sys.Clock.now()
+        let prep = try {
+            lru.prepare_wave_pinned(layer_idx, wave_exps_slice, w13, w2)?
+        } catch {
+            e => {
+                lru.unpin_all()
+                fail e
+            }
+        }
+        let n_misses: u64 = prep.jobs.len()
+        let n_hits: u64 = 0
+        for j in 0u64..wave_len {
+            if prep.is_hit[j] { n_hits += 1 }
+        }
+        let distinct_1to1: bool = (n_misses + n_hits == wave_len) && (n_misses == 0 || prep.shard_path.len() > 0)
+
+        if distinct_1to1 {
+            let buckets: Vec<PrefillWorkerBucket> = Vec.with_capacity<PrefillWorkerBucket>(n_workers)
+            for w in 0u64..n_workers {
+                let ws_w = inkling.quant.PrefillWorkerScratch.empty()
+                std.mem.swap(mut ws_w, mut pf.workers[w])
+                buckets.push(PrefillWorkerBucket { misses: [], hits: [], ws: ws_w, io_ns: 0, comp_ns: 0 })
+            }
+            let load: [u64; 16] = [0; 16]
+            let miss_equiv: u64 = 4 * lru.recommended_miss_weight()
+            for k in 0u64..n_misses {
+                let e: u64 = prep.jobs[k].key & 0xFFFF_FFFF
+                let g13: f32 = if !lay.is_mxfp8 { match w13 { .DiskStreamed { global_scale, .. } => global_scale[e], _ => 1.0 } } else { 1.0 }
+                let g2: f32 = if !lay.is_mxfp8 { match w2 { .DiskStreamed { global_scale, .. } => global_scale[e], _ => 1.0 } } else { 1.0 }
+                let best_w: u64 = 0
+                for cand in 1u64..n_workers { if load[cand] < load[best_w] { best_w = cand } }
+                let empty_j = inkling.cache.WaveMissJob.empty()
+                std.mem.swap(mut empty_j, mut prep.jobs[k])
+                buckets[best_w].misses.push(PrefillMissTask { orig_job_idx: k, expert_id: e, job: empty_j, g13, g2 })
+                let m: u64 = off_s[e + 1] - off_s[e]
+                load[best_w] += (if m > 0 { m } else { 1 }) + miss_equiv
+            }
+            for j in 0u64..wave_len {
+                if prep.is_hit[j] {
+                    let e: u64 = wave_exps_slice[j]
+                    let g13: f32 = if !lay.is_mxfp8 { match w13 { .DiskStreamed { global_scale, .. } => global_scale[e], _ => 1.0 } } else { 1.0 }
+                    let g2: f32 = if !lay.is_mxfp8 { match w2 { .DiskStreamed { global_scale, .. } => global_scale[e], _ => 1.0 } } else { 1.0 }
+                    let best_w: u64 = 0
+                    for cand in 1u64..n_workers { if load[cand] < load[best_w] { best_w = cand } }
+                    buckets[best_w].hits.push(PrefillHitTask { expert_id: e, slot_id: prep.slots[j], g13, g2 })
+                    let m: u64 = off_s[e + 1] - off_s[e]
+                    load[best_w] += if m > 0 { m } else { 1 }
+                }
+            }
+            let shard_p: str = prep.shard_path.clone()
+            let slots_v = lru.slots.view_of()
+            let use_cached: bool = n_misses > 0 && cached_path.len() > 0 && cached_path == shard_p
+            let ran_cached: bool = false
+            if use_cached {
+                match cached_fd {
+                    .Some(cfd) => {
+                        ran_cached = true
+                        std.tasks.par_for_chunks_mut(mut buckets, 1) { _, mut sub =>
+                            let ws_l = inkling.quant.PrefillWorkerScratch.empty()
+                            std.mem.swap(mut ws_l, mut sub[0].ws)
+                            zero_slice_f32_simd(mut ws_l.w_out, total_out)
+                            let w_io: u64 = 0
+                            let w_comp: u64 = 0
+                            if sub[0].misses.len() > 0 {
+                                let (mio, mcomp) = run_prefill_bucket_misses_with_fd(
+                                    cfd, shard_p, lay, off_s, rt_s, rw_s, xs,
+                                    xe16_s, xo16_s, xe8_s, xo8_s, xs_s,
+                                    tables, hidden, inter, gate_cap, up_cap,
+                                    fast_sdot, use_arm_sdot, fast_math, use_4row,
+                                    mut sub[0].misses, mut ws_l,
+                                )
+                                w_io += mio
+                                w_comp += mcomp
+                            }
+                            if sub[0].hits.len() > 0 {
+                                w_comp += run_prefill_bucket_hits(
+                                    lay, mmap_bytes, slots_v, off_s, rt_s, rw_s, xs,
+                                    xe16_s, xo16_s, xe8_s, xo8_s, xs_s,
+                                    tables, hidden, inter, gate_cap, up_cap,
+                                    fast_sdot, use_arm_sdot, fast_math, use_4row,
+                                    sub[0].hits.view_of(), mut ws_l,
+                                )
+                            }
+                            std.mem.swap(mut sub[0].ws, mut ws_l)
+                            sub[0].io_ns = w_io
+                            sub[0].comp_ns = w_comp
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            if !ran_cached {
+                std.tasks.par_for_chunks_mut(mut buckets, 1) { _, mut sub =>
+                    let ws_l = inkling.quant.PrefillWorkerScratch.empty()
+                    std.mem.swap(mut ws_l, mut sub[0].ws)
+                    zero_slice_f32_simd(mut ws_l.w_out, total_out)
+                    let w_io: u64 = 0
+                    let w_comp: u64 = 0
+                    if sub[0].misses.len() > 0 {
+                        let topen0: u64 = std.sys.Clock.now()
+                        let fd_opt: Option<std.os.Fd> = try {
+                            .Some(std.sys.Fs.open(shard_p, std.sys.OpenHow.Read)?)
+                        } catch {
+                            _ => .None
+                        }
+                        w_io += std.sys.Clock.now() - topen0
+                        let .Some(fd) = fd_opt else {
+                            for mi in 0u64..sub[0].misses.len() {
+                                sub[0].misses[mi].job.ok = false
+                                sub[0].misses[mi].job.err_msg = "open failed for $shard_p"
+                            }
+                            std.mem.swap(mut sub[0].ws, mut ws_l)
+                            sub[0].io_ns = w_io
+                            sub[0].comp_ns = w_comp
+                            return
+                        }
+                        defer { std.sys.close_quiet(move fd) }
+                        let (mio, mcomp) = run_prefill_bucket_misses_with_fd(
+                            fd, shard_p, lay, off_s, rt_s, rw_s, xs,
+                            xe16_s, xo16_s, xe8_s, xo8_s, xs_s,
+                            tables, hidden, inter, gate_cap, up_cap,
+                            fast_sdot, use_arm_sdot, fast_math, use_4row,
+                            mut sub[0].misses, mut ws_l,
+                        )
+                        w_io += mio
+                        w_comp += mcomp
+                    }
+                    if sub[0].hits.len() > 0 {
+                        w_comp += run_prefill_bucket_hits(
+                            lay, mmap_bytes, slots_v, off_s, rt_s, rw_s, xs,
+                            xe16_s, xo16_s, xe8_s, xo8_s, xs_s,
+                            tables, hidden, inter, gate_cap, up_cap,
+                            fast_sdot, use_arm_sdot, fast_math, use_4row,
+                            sub[0].hits.view_of(), mut ws_l,
+                        )
+                    }
+                    std.mem.swap(mut sub[0].ws, mut ws_l)
+                    sub[0].io_ns = w_io
+                    sub[0].comp_ns = w_comp
+                }
+            }
+            for w in 0u64..n_workers {
+                for mi in 0u64..buckets[w].misses.len() {
+                    let orig_k: u64 = buckets[w].misses[mi].orig_job_idx
+                    std.mem.swap(mut prep.jobs[orig_k], mut buckets[w].misses[mi].job)
+                }
+                add_slice_f32_simd(buckets[w].ws.w_out.view_of(), mut out, total_out)
+                std.mem.swap(mut pf.workers[w], mut buckets[w].ws)
+            }
+            if n_misses > 0 {
+                try {
+                    lru.commit_wave_pinned(mut prep.jobs, prep.is_mxfp8)?
+                } catch {
+                    e => {
+                        lru.unpin_all()
+                        fail e
+                    }
+                }
+            }
+            let wave_wall: u64 = std.sys.Clock.now() - tio0
+            let max_io: u64 = 0
+            let max_comp: u64 = 0
+            let sum_io: u64 = 0
+            let sum_comp: u64 = 0
+            for w in 0u64..n_workers {
+                let bio: u64 = buckets[w].io_ns
+                let bcomp: u64 = buckets[w].comp_ns
+                if bio > max_io { max_io = bio }
+                if bcomp > max_comp { max_comp = bcomp }
+                sum_io += bio
+                sum_comp += bcomp
+            }
+            let exposed: u64 = if wave_wall > max_comp { wave_wall - max_comp } else { 0u64 }
+            wall_ns += wave_wall
+            exposed_io_ns += exposed
+            max_worker_io_ns += max_io
+            max_worker_comp_ns += max_comp
+            sum_worker_io_ns += sum_io
+            sum_worker_comp_ns += sum_comp
+            if n_misses > 0 { overlapped_waves += 1 }
+        } else {
+            // Safe fallback if shard_path is empty or duplicate experts exist.
+            let wave_slots: Vec<u64> = try {
+                lru.ensure_wave_pinned_with_fd(layer_idx, wave_exps_slice, w13, w2, cached_path, cached_fd)?
+            } catch {
+                e => {
+                    lru.unpin_all()
+                    fail e
+                }
+            }
+            let tc0: u64 = std.sys.Clock.now()
+            let io_dt: u64 = tc0 - tio0
+            let buckets: Vec<PrefillWorkerBucket> = Vec.with_capacity<PrefillWorkerBucket>(n_workers)
+            for w in 0u64..n_workers {
+                let ws_w = inkling.quant.PrefillWorkerScratch.empty()
+                std.mem.swap(mut ws_w, mut pf.workers[w])
+                buckets.push(PrefillWorkerBucket { misses: [], hits: [], ws: ws_w, io_ns: 0, comp_ns: 0 })
+            }
+            for j in 0u64..wave_len {
+                let e: u64 = wave_exps_slice[j]
+                let g13: f32 = if !lay.is_mxfp8 { match w13 { .DiskStreamed { global_scale, .. } => global_scale[e], _ => 1.0 } } else { 1.0 }
+                let g2: f32 = if !lay.is_mxfp8 { match w2 { .DiskStreamed { global_scale, .. } => global_scale[e], _ => 1.0 } } else { 1.0 }
+                buckets[j % n_workers].hits.push(PrefillHitTask { expert_id: e, slot_id: wave_slots[j], g13, g2 })
+            }
+            let slots_v = lru.slots.view_of()
+            dispatch_prefill_hits_parallel(
+                lay, mmap_bytes, slots_v, off_s, rt_s, rw_s, xs,
+                xe16_s, xo16_s, xe8_s, xo8_s, xs_s,
+                tables, hidden, inter, total_out, gate_cap, up_cap,
+                fast_sdot, use_arm_sdot, fast_math, use_4row, mut buckets,
+            )
+            for w in 0u64..n_workers {
+                add_slice_f32_simd(buckets[w].ws.w_out.view_of(), mut out, total_out)
+                std.mem.swap(mut pf.workers[w], mut buckets[w].ws)
+            }
+            let comp_dt: u64 = std.sys.Clock.now() - tc0
+            wall_ns += io_dt + comp_dt
+            exposed_io_ns += io_dt
+            max_worker_io_ns += io_dt
+            max_worker_comp_ns += comp_dt
+            sum_worker_io_ns += io_dt
+            sum_worker_comp_ns += comp_dt
+        }
+        lru.unpin_all()
+        base += wave_len
+    }
+
+    let tm = StreamedMoETiming {
+        wall_ns,
+        exposed_io_ns,
+        max_worker_io_ns,
+        max_worker_comp_ns,
+        sum_worker_io_ns,
+        sum_worker_comp_ns,
+        overlapped_waves,
+    }
+    (tm, n_hit, total_routes)
 }
 
 pub fn moe_experts_coalesced_batch_streamed_ex(
@@ -11957,6 +13845,231 @@ test "overlapped ClassLRU decode and balanced streamed MoE match in-RAM across N
         for s in 0u64..lru.slots.len() { assert !lru.slots[s].pinned }
     }
 }
+
+test "prefill 4-row and overlapped modes match base across AVX2 ARM64 NVFP4 MXFP8" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Live } {
+        let tables = inkling.quant.QuantTables.build()
+        let hidden: u64 = 64
+        let inter: u64 = 64
+        let n_exp: u64 = 8
+        let num_tokens: u64 = 11
+        let top_k: u64 = 3
+
+        let w13_f32: Vec<f32> = Vec.with_capacity<f32>(n_exp * 2 * inter * hidden)
+        let w2_f32: Vec<f32> = Vec.with_capacity<f32>(n_exp * hidden * inter)
+        for i in 0u64..(n_exp * 2 * inter * hidden) {
+            w13_f32.push(((i * 29 + 7) % 41).to_f32() * 0.04 - 0.80)
+        }
+        for i in 0u64..(n_exp * hidden * inter) {
+            w2_f32.push(((i * 37 + 13) % 43).to_f32() * 0.04 - 0.84)
+        }
+        let xs: Vec<f32> = Vec.with_capacity<f32>(num_tokens * hidden)
+        for i in 0u64..(num_tokens * hidden) {
+            xs.push(((i * 19 + 5) % 31).to_f32() * 0.06 - 0.90)
+        }
+        let indices: Vec<u64> = Vec.with_capacity<u64>(num_tokens * top_k)
+        let weights: Vec<f32> = Vec.with_capacity<f32>(num_tokens * top_k)
+        for t in 0u64..num_tokens {
+            let e0: u64 = t % 2
+            let e1: u64 = 2 + (t % 3)
+            let e2: u64 = 5 + (t % 3)
+            indices.push(e0); indices.push(e1); indices.push(e2)
+            weights.push(0.50); weights.push(0.30); weights.push(0.20)
+        }
+
+        let ram_nv_w13 = inkling.quant.quantize_experts_nvfp4(w13_f32.view_of(), n_exp, 2 * inter, hidden, true)
+        let ram_nv_w2 = inkling.quant.quantize_experts_nvfp4(w2_f32.view_of(), n_exp, hidden, inter, false)
+        let ram_mx_w13 = inkling.quant.quantize_experts_mxfp8(w13_f32.view_of(), n_exp, 2 * inter, hidden, true)
+        let ram_mx_w2 = inkling.quant.quantize_experts_mxfp8(w2_f32.view_of(), n_exp, hidden, inter, false)
+
+        let nv_blob = std.bytes.Bytes.new()
+        let (op13, ep13, os13, es13, g13) = match ram_nv_w13 {
+            .NVFP4 { packed, scales, global_scale, .. } => {
+                let a0: u64 = nv_blob.len(); nv_blob.push_bytes(packed.view_of())
+                let a1: u64 = nv_blob.len(); nv_blob.push_bytes(scales.view_of())
+                (a0, packed.len() / n_exp, a1, scales.len() / n_exp, global_scale.clone())
+            }
+            _ => (0u64, 0u64, 0u64, 0u64, Vec.with_capacity<f32>(0))
+        }
+        let (op2, ep2, os2, es2, g2) = match ram_nv_w2 {
+            .NVFP4 { packed, scales, global_scale, .. } => {
+                let a0: u64 = nv_blob.len(); nv_blob.push_bytes(packed.view_of())
+                let a1: u64 = nv_blob.len(); nv_blob.push_bytes(scales.view_of())
+                (a0, packed.len() / n_exp, a1, scales.len() / n_exp, global_scale.clone())
+            }
+            _ => (0u64, 0u64, 0u64, 0u64, Vec.with_capacity<f32>(0))
+        }
+        let mx_blob = std.bytes.Bytes.new()
+        let (om13, em13, oms13, ems13) = match ram_mx_w13 {
+            .MXFP8 { data, scales, .. } => {
+                let a0: u64 = mx_blob.len(); mx_blob.push_bytes(data.view_of())
+                let a1: u64 = mx_blob.len(); mx_blob.push_bytes(scales.view_of())
+                (a0, data.len() / n_exp, a1, scales.len() / n_exp)
+            }
+            _ => (0u64, 0u64, 0u64, 0u64)
+        }
+        let (om2, em2, oms2, ems2) = match ram_mx_w2 {
+            .MXFP8 { data, scales, .. } => {
+                let a0: u64 = mx_blob.len(); mx_blob.push_bytes(data.view_of())
+                let a1: u64 = mx_blob.len(); mx_blob.push_bytes(scales.view_of())
+                (a0, data.len() / n_exp, a1, scales.len() / n_exp)
+            }
+            _ => (0u64, 0u64, 0u64, 0u64)
+        }
+
+        let nv_bytes_vec: Vec<u8> = std.bytes.Bytes.into_vec(move nv_blob)
+        let mx_bytes_vec: Vec<u8> = std.bytes.Bytes.into_vec(move mx_blob)
+        let nv_path: str = "/pf4_nv.bin"
+        let mx_path: str = "/pf4_mx.bin"
+        std.sys.Fs.write(nv_path, nv_bytes_vec.clone())?
+        std.sys.Fs.write(mx_path, mx_bytes_vec.clone())?
+
+        let disk_nv_w13 = inkling.quant.ExpertWeights.DiskStreamed {
+            num_experts: n_exp, rows: 2 * inter, cols: hidden, interleaved: true, is_mxfp8: false,
+            shard_path_w: nv_path.clone(), w_base_off: op13, w_expert_bytes: ep13,
+            shard_path_s: nv_path.clone(), s_base_off: os13, s_expert_bytes: es13,
+            global_scale: g13,
+        }
+        let disk_nv_w2 = inkling.quant.ExpertWeights.DiskStreamed {
+            num_experts: n_exp, rows: hidden, cols: inter, interleaved: false, is_mxfp8: false,
+            shard_path_w: nv_path.clone(), w_base_off: op2, w_expert_bytes: ep2,
+            shard_path_s: nv_path.clone(), s_base_off: os2, s_expert_bytes: es2,
+            global_scale: g2,
+        }
+        let disk_mx_w13 = inkling.quant.ExpertWeights.DiskStreamed {
+            num_experts: n_exp, rows: 2 * inter, cols: hidden, interleaved: true, is_mxfp8: true,
+            shard_path_w: mx_path.clone(), w_base_off: om13, w_expert_bytes: em13,
+            shard_path_s: mx_path.clone(), s_base_off: oms13, s_expert_bytes: ems13,
+            global_scale: [],
+        }
+        let disk_mx_w2 = inkling.quant.ExpertWeights.DiskStreamed {
+            num_experts: n_exp, rows: hidden, cols: inter, interleaved: false, is_mxfp8: true,
+            shard_path_w: mx_path.clone(), w_base_off: om2, w_expert_bytes: em2,
+            shard_path_s: mx_path.clone(), s_base_off: oms2, s_expert_bytes: ems2,
+            global_scale: [],
+        }
+
+        let nv_fd: Option<std.os.Fd> = .Some(std.sys.Fs.open(nv_path, std.sys.OpenHow.Read)?)
+        defer { match move nv_fd { .Some(f) => std.sys.close_quiet(move f), .None => () } }
+        let mx_fd: Option<std.os.Fd> = .Some(std.sys.Fs.open(mx_path, std.sys.OpenHow.Read)?)
+        defer { match move mx_fd { .Some(f) => std.sys.close_quiet(move f), .None => () } }
+
+        let total_out: u64 = num_tokens * hidden
+        let empty_mm: [u8; 0] = []
+        let pf = inkling.quant.PrefillMoeScratch.empty()
+        // Test NVFP4 across BOTH x86 AVX2 (`use_arm=false`) and ARM64 NEON (`use_arm=true`),
+        // both LRU (tight 6-slot budget forcing 2 waves!) and zero-copy mmap!
+        for arm_i in 0u64..2u64 {
+            let use_arm: bool = arm_i == 1
+            let nv_exp_b: u64 = ep13 + es13 + ep2 + es2
+            let budget: u64 = nv_exp_b * 6
+            let lru_b = inkling.cache.ExpertLruCache.with_budget_bytes(budget, 8)
+            let lru_4 = inkling.cache.ExpertLruCache.with_budget_bytes(budget, 8)
+            let lru_o = inkling.cache.ExpertLruCache.with_budget_bytes(budget, 8)
+            let lru_bo = inkling.cache.ExpertLruCache.with_budget_bytes(budget, 8)
+            lru_b.policy = inkling.config.ExpertCachePolicy.ClassLru
+            lru_4.policy = inkling.config.ExpertCachePolicy.ClassLru
+            lru_o.policy = inkling.config.ExpertCachePolicy.ClassLru
+            lru_bo.policy = inkling.config.ExpertCachePolicy.ClassLru
+            let out_base: Vec<f32> = Vec.filled(total_out, 0.0f32)
+            let out_4row: Vec<f32> = Vec.filled(total_out, 0.0f32)
+            let out_ov: Vec<f32> = Vec.filled(total_out, 0.0f32)
+            let out_both: Vec<f32> = Vec.filled(total_out, 0.0f32)
+            let out_mm: Vec<f32> = Vec.filled(total_out, 0.0f32)
+
+            let _ = moe_experts_coalesced_batch_streamed_timed_fd(
+                0, xs.view_of(), num_tokens, n_exp, top_k, indices.view_of(), weights.view_of(),
+                disk_nv_w13, disk_nv_w2, tables, hidden, inter, 4.0, 25.0,
+                true, use_arm, false, inkling.config.PrefillMode.Base,
+                empty_mm, nv_path, nv_fd, mut pf, mut out_base, mut lru_b,
+            )?
+            let _ = moe_experts_coalesced_batch_streamed_timed_fd(
+                0, xs.view_of(), num_tokens, n_exp, top_k, indices.view_of(), weights.view_of(),
+                disk_nv_w13, disk_nv_w2, tables, hidden, inter, 4.0, 25.0,
+                true, use_arm, false, inkling.config.PrefillMode.FourRow,
+                empty_mm, nv_path, nv_fd, mut pf, mut out_4row, mut lru_4,
+            )?
+            let (tm_ov, nh_ov, _) = moe_experts_coalesced_batch_streamed_timed_fd(
+                0, xs.view_of(), num_tokens, n_exp, top_k, indices.view_of(), weights.view_of(),
+                disk_nv_w13, disk_nv_w2, tables, hidden, inter, 4.0, 25.0,
+                true, use_arm, false, inkling.config.PrefillMode.Overlap,
+                empty_mm, nv_path, nv_fd, mut pf, mut out_ov, mut lru_o,
+            )?
+            let (tm_bo, nh_bo, _) = moe_experts_coalesced_batch_streamed_timed_fd(
+                0, xs.view_of(), num_tokens, n_exp, top_k, indices.view_of(), weights.view_of(),
+                disk_nv_w13, disk_nv_w2, tables, hidden, inter, 4.0, 25.0,
+                true, use_arm, false, inkling.config.PrefillMode.Both,
+                empty_mm, nv_path, nv_fd, mut pf, mut out_both, mut lru_bo,
+            )?
+            let _ = moe_experts_coalesced_batch_streamed_timed_fd(
+                0, xs.view_of(), num_tokens, n_exp, top_k, indices.view_of(), weights.view_of(),
+                disk_nv_w13, disk_nv_w2, tables, hidden, inter, 4.0, 25.0,
+                true, use_arm, false, inkling.config.PrefillMode.Both,
+                nv_bytes_vec.view_of(), nv_path, nv_fd, mut pf, mut out_mm, mut lru_bo,
+            )?
+            assert nh_ov == 8 && nh_bo == 8
+            assert tm_ov.overlapped_waves >= 2 && tm_bo.overlapped_waves >= 2
+            assert tm_bo.wall_ns >= tm_bo.exposed_io_ns
+            assert lru_bo.peak_allocated_bytes <= budget
+            for s in 0u64..lru_bo.slots.len() { assert !lru_bo.slots[s].pinned }
+            for i in 0u64..total_out {
+                // FourRow vs Base uses identical worker assignment + exact same SIMD group FMA order -> bit-exact!
+                assert out_4row[i] == out_base[i]
+                assert std.f32.abs(out_ov[i] - out_base[i]) < 1.0e-5
+                assert std.f32.abs(out_both[i] - out_base[i]) < 1.0e-5
+                assert std.f32.abs(out_mm[i] - out_base[i]) < 1.0e-5
+            }
+        }
+
+        // Test MXFP8 across Base, FourRow, Overlap, Both (tight 6-slot budget -> 2 waves + mmap)!
+        let mx_exp_b: u64 = em13 + ems13 + em2 + ems2
+        let mx_budget: u64 = mx_exp_b * 6
+        let lru_mb = inkling.cache.ExpertLruCache.with_budget_bytes(mx_budget, 8)
+        let lru_m4 = inkling.cache.ExpertLruCache.with_budget_bytes(mx_budget, 8)
+        let lru_mbo = inkling.cache.ExpertLruCache.with_budget_bytes(mx_budget, 8)
+        lru_mb.policy = inkling.config.ExpertCachePolicy.ClassLru
+        lru_m4.policy = inkling.config.ExpertCachePolicy.ClassLru
+        lru_mbo.policy = inkling.config.ExpertCachePolicy.ClassLru
+        let out_mb: Vec<f32> = Vec.filled(total_out, 0.0f32)
+        let out_m4: Vec<f32> = Vec.filled(total_out, 0.0f32)
+        let out_mbo: Vec<f32> = Vec.filled(total_out, 0.0f32)
+        let out_mmm: Vec<f32> = Vec.filled(total_out, 0.0f32)
+
+        let _ = moe_experts_coalesced_batch_streamed_timed_fd(
+            1, xs.view_of(), num_tokens, n_exp, top_k, indices.view_of(), weights.view_of(),
+            disk_mx_w13, disk_mx_w2, tables, hidden, inter, 4.0, 25.0,
+            true, false, false, inkling.config.PrefillMode.Base,
+            empty_mm, mx_path, mx_fd, mut pf, mut out_mb, mut lru_mb,
+        )?
+        let _ = moe_experts_coalesced_batch_streamed_timed_fd(
+            1, xs.view_of(), num_tokens, n_exp, top_k, indices.view_of(), weights.view_of(),
+            disk_mx_w13, disk_mx_w2, tables, hidden, inter, 4.0, 25.0,
+            true, false, false, inkling.config.PrefillMode.FourRow,
+            empty_mm, mx_path, mx_fd, mut pf, mut out_m4, mut lru_m4,
+        )?
+        let (tm_mbo, _, _) = moe_experts_coalesced_batch_streamed_timed_fd(
+            1, xs.view_of(), num_tokens, n_exp, top_k, indices.view_of(), weights.view_of(),
+            disk_mx_w13, disk_mx_w2, tables, hidden, inter, 4.0, 25.0,
+            true, false, false, inkling.config.PrefillMode.Both,
+            empty_mm, mx_path, mx_fd, mut pf, mut out_mbo, mut lru_mbo,
+        )?
+        let _ = moe_experts_coalesced_batch_streamed_timed_fd(
+            1, xs.view_of(), num_tokens, n_exp, top_k, indices.view_of(), weights.view_of(),
+            disk_mx_w13, disk_mx_w2, tables, hidden, inter, 4.0, 25.0,
+            true, false, false, inkling.config.PrefillMode.Both,
+            mx_bytes_vec.view_of(), mx_path, mx_fd, mut pf, mut out_mmm, mut lru_mbo,
+        )?
+        assert tm_mbo.overlapped_waves >= 2
+        assert lru_mbo.peak_allocated_bytes <= mx_budget
+        for s in 0u64..lru_mbo.slots.len() { assert !lru_mbo.slots[s].pinned }
+        for i in 0u64..total_out {
+            assert std.f32.abs(out_m4[i] - out_mb[i]) < 1.0e-5
+            assert std.f32.abs(out_mbo[i] - out_mb[i]) < 1.0e-5
+            assert std.f32.abs(out_mmm[i] - out_mb[i]) < 1.0e-5
+        }
+    }
+}
+
 
 
 
