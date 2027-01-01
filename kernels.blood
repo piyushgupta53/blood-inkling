@@ -7229,6 +7229,7 @@ priv fn build_decode_worker_buckets(
     wave_len: u64,
     hidden: u64,
     n_threads: u64,
+    miss_weight: u64,
     mut dec_outs: Vec<Vec<f32>>,
 ) -> Vec<DecodeWorkerBucket> {
     ensure_dec_out_pool(mut dec_outs, wave_len, hidden)
@@ -7242,6 +7243,7 @@ priv fn build_decode_worker_buckets(
             comp_ns: 0,
         })
     }
+    let mw: u64 = if miss_weight == 0 { 1 } else { miss_weight }
     let load: [u64; 16] = [0; 16]
     let n_misses: u64 = prep_jobs.len()
     for k in 0u64..n_misses {
@@ -7268,7 +7270,7 @@ priv fn build_decode_worker_buckets(
             wave_j: wj, orig_job_idx: k, job: empty_j, g13, g2, wt,
             out_e: obuf,
         })
-        load[w] += 3
+        load[w] += mw
     }
     for j in 0u64..wave_len {
         if prep_is_hit[j] {
@@ -7290,6 +7292,59 @@ priv fn build_decode_worker_buckets(
         }
     }
     buckets
+}
+
+priv fn run_decode_bucket_misses_with_fd(
+    fd: std.os.Fd,
+    shard_p: str,
+    x: [f32],
+    xe16: [i16], xo16: [i16],
+    xe8: [i8], xo8: [i8],
+    xs: [f32],
+    lay: StreamedShardLayout,
+    tables: inkling.quant.QuantTables,
+    hidden: u64, inter: u64,
+    gate_cap: f32, up_cap: f32,
+    fast_sdot: bool, use_arm_sdot: bool, fast_math: bool,
+    mut misses: Vec<DecodeMissTask>,
+) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock } {
+    let w_io: u64 = 0
+    let w_comp: u64 = 0
+    for m in 0u64..misses.len() {
+        let tr0: u64 = std.sys.Clock.now()
+        inkling.cache.read_wave_miss_job_fd(fd, mut misses[m].job, shard_p)
+        w_io += std.sys.Clock.now() - tr0
+        if misses[m].job.ok {
+            let tc0: u64 = std.sys.Clock.now()
+            let mg13: f32 = misses[m].g13
+            let mg2: f32 = misses[m].g2
+            let mwt: f32 = misses[m].wt
+            let out_buf: Vec<f32> = []
+            std.mem.swap(mut out_buf, mut misses[m].out_e)
+            if use_arm_sdot {
+                run_single_expert_arm_from_slices(
+                    x, xe8, xo8, xs,
+                    misses[m].job.w13_w.view_of(), misses[m].job.w13_s.view_of(),
+                    misses[m].job.w2_w.view_of(), misses[m].job.w2_s.view_of(),
+                    lay.is_mxfp8, lay.interleaved, mg13, mg2, mwt,
+                    tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math,
+                    mut out_buf,
+                )
+            } else {
+                run_single_expert_from_slices(
+                    x, xe16, xo16, xs,
+                    misses[m].job.w13_w.view_of(), misses[m].job.w13_s.view_of(),
+                    misses[m].job.w2_w.view_of(), misses[m].job.w2_s.view_of(),
+                    lay.is_mxfp8, lay.interleaved, mg13, mg2, mwt,
+                    tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math,
+                    mut out_buf,
+                )
+            }
+            std.mem.swap(mut misses[m].out_e, mut out_buf)
+            w_comp += std.sys.Clock.now() - tc0
+        }
+    }
+    (w_io, w_comp)
 }
 
 /// Runs a wave of `n_exp` ready experts (either zero-copy `mmap` or pinned `ExpertLruSlot`s) into `out[0..hidden]`
@@ -7565,7 +7620,7 @@ pub fn moe_experts_token_streamed_ex(
             let buckets = build_decode_worker_buckets(
                 mut prep.jobs, prep.is_hit.view_of(), slot_ids[0..wave_len],
                 g13_arr[0..wave_len], g2_arr[0..wave_len], wts_arr[0..wave_len],
-                wave_len, hidden, n_threads, mut bal.dec_outs,
+                wave_len, hidden, n_threads, lru.recommended_miss_weight(), mut bal.dec_outs,
             )
             let shard_p: str = prep.shard_path.clone()
             let slots_v = lru.slots.view_of()
@@ -7698,9 +7753,50 @@ pub fn moe_experts_token_streamed_ex(
     }
 }
 
-/// Timed variant of `moe_experts_token_streamed_ex` returning `StreamedMoETiming` with distinct
-/// elapsed wall time, exposed I/O stall time, and max/total worker I/O and compute times.
-pub fn moe_experts_token_streamed_timed_ex(
+priv fn run_decode_bucket_hits(
+    x: [f32],
+    xe16: [i16], xo16: [i16],
+    xe8: [i8], xo8: [i8],
+    xs: [f32],
+    lay: StreamedShardLayout,
+    slots_v: [inkling.cache.ExpertLruSlot],
+    tables: inkling.quant.QuantTables,
+    hidden: u64, inter: u64,
+    gate_cap: f32, up_cap: f32,
+    fast_sdot: bool, use_arm_sdot: bool, fast_math: bool,
+    mut hits: Vec<DecodeHitTask>,
+) -> u64 needs { std.sys.Clock } {
+    let w_comp: u64 = 0
+    for hi in 0u64..hits.len() {
+        let tc0: u64 = std.sys.Clock.now()
+        let hsid: u64 = hits[hi].slot_id
+        let hg13: f32 = hits[hi].g13
+        let hg2: f32 = hits[hi].g2
+        let hwt: f32 = hits[hi].wt
+        if use_arm_sdot {
+            run_single_expert_arm_from_slot(
+                x, xe8, xo8, xs,
+                slots_v[hsid], lay.interleaved, hg13, hg2, hwt,
+                tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math,
+                mut hits[hi].out_e,
+            )
+        } else {
+            run_single_expert_from_slot(
+                x, xe16, xo16, xs,
+                slots_v[hsid], lay.interleaved, hg13, hg2, hwt,
+                tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math,
+                mut hits[hi].out_e,
+            )
+        }
+        w_comp += std.sys.Clock.now() - tc0
+    }
+    w_comp
+}
+
+/// Timed variant of `moe_experts_token_streamed_ex` using an optional persistent borrowed shard FD
+/// (eliminating per-wave `open()`/`close()` overhead on APFS/Linux) and updating `lru` I/O-vs-compute EWMA
+/// for adaptive worker bucket load balancing.
+pub fn moe_experts_token_streamed_timed_fd(
     layer_idx: u64,
     x: [f32],
     x_q16: inkling.quant.QuantActQ8,
@@ -7718,6 +7814,8 @@ pub fn moe_experts_token_streamed_timed_ex(
     use_arm_sdot: bool,
     fast_math: bool,
     mmap_bytes: [u8],
+    cached_path: str,
+    cached_fd: Option<std.os.Fd>,
     mut act_buf: [f32],
     mut act_q16: inkling.quant.QuantActQ8,
     mut exp_outs: [f32],
@@ -7824,91 +7922,78 @@ pub fn moe_experts_token_streamed_timed_ex(
             let buckets = build_decode_worker_buckets(
                 mut prep.jobs, prep.is_hit.view_of(), slot_ids[0..wave_len],
                 g13_arr[0..wave_len], g2_arr[0..wave_len], wts_arr[0..wave_len],
-                wave_len, hidden, n_threads, mut bal.dec_outs,
+                wave_len, hidden, n_threads, lru.recommended_miss_weight(), mut bal.dec_outs,
             )
             let shard_p: str = prep.shard_path.clone()
             let slots_v = lru.slots.view_of()
-            std.tasks.par_for_chunks_mut(mut buckets, 1) { _, mut sub =>
-                let w_io: u64 = 0
-                let w_comp: u64 = 0
-                if sub[0].misses.len() > 0 {
-                    let topen0: u64 = std.sys.Clock.now()
-                    let fd_opt: Option<std.os.Fd> = try {
-                        .Some(std.sys.Fs.open(shard_p, std.sys.OpenHow.Read)?)
-                    } catch {
-                        _ => .None
-                    }
-                    w_io += std.sys.Clock.now() - topen0
-                    let .Some(fd) = fd_opt else {
-                        for m in 0u64..sub[0].misses.len() {
-                            sub[0].misses[m].job.ok = false
-                            sub[0].misses[m].job.err_msg = "open failed for $shard_p"
-                        }
-                        sub[0].io_ns = w_io
-                        sub[0].comp_ns = w_comp
-                        return
-                    }
-                    defer { std.sys.close_quiet(move fd) }
-                    for m in 0u64..sub[0].misses.len() {
-                        let tr0: u64 = std.sys.Clock.now()
-                        inkling.cache.read_wave_miss_job_fd(fd, mut sub[0].misses[m].job, shard_p)
-                        w_io += std.sys.Clock.now() - tr0
-                        if sub[0].misses[m].job.ok {
-                            let tc_m0: u64 = std.sys.Clock.now()
-                            let mg13: f32 = sub[0].misses[m].g13
-                            let mg2: f32 = sub[0].misses[m].g2
-                            let mwt: f32 = sub[0].misses[m].wt
-                            let out_buf: Vec<f32> = []
-                            std.mem.swap(mut out_buf, mut sub[0].misses[m].out_e)
-                            if use_arm_sdot {
-                                run_single_expert_arm_from_slices(
-                                    x, xe8, xo8, xs,
-                                    sub[0].misses[m].job.w13_w.view_of(), sub[0].misses[m].job.w13_s.view_of(),
-                                    sub[0].misses[m].job.w2_w.view_of(), sub[0].misses[m].job.w2_s.view_of(),
-                                    lay.is_mxfp8, lay.interleaved, mg13, mg2, mwt,
-                                    tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math,
-                                    mut out_buf,
+            let use_cached: bool = cached_path.len() > 0 && cached_path == shard_p
+            let ran_cached: bool = false
+            if use_cached {
+                match cached_fd {
+                    .Some(cfd) => {
+                        ran_cached = true
+                        std.tasks.par_for_chunks_mut(mut buckets, 1) { _, mut sub =>
+                            let w_io: u64 = 0
+                            let w_comp: u64 = 0
+                            if sub[0].misses.len() > 0 {
+                                let (mio, mcomp) = run_decode_bucket_misses_with_fd(
+                                    cfd, shard_p, x, xe16, xo16, xe8, xo8, xs, lay, tables,
+                                    hidden, inter, gate_cap, up_cap, fast_sdot, use_arm_sdot, fast_math,
+                                    mut sub[0].misses,
                                 )
-                            } else {
-                                run_single_expert_from_slices(
-                                    x, xe16, xo16, xs,
-                                    sub[0].misses[m].job.w13_w.view_of(), sub[0].misses[m].job.w13_s.view_of(),
-                                    sub[0].misses[m].job.w2_w.view_of(), sub[0].misses[m].job.w2_s.view_of(),
-                                    lay.is_mxfp8, lay.interleaved, mg13, mg2, mwt,
-                                    tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math,
-                                    mut out_buf,
-                                )
+                                w_io += mio
+                                w_comp += mcomp
                             }
-                            std.mem.swap(mut sub[0].misses[m].out_e, mut out_buf)
-                            w_comp += std.sys.Clock.now() - tc_m0
+                            w_comp += run_decode_bucket_hits(
+                                x, xe16, xo16, xe8, xo8, xs, lay, slots_v, tables,
+                                hidden, inter, gate_cap, up_cap, fast_sdot, use_arm_sdot, fast_math,
+                                mut sub[0].hits,
+                            )
+                            sub[0].io_ns = w_io
+                            sub[0].comp_ns = w_comp
                         }
                     }
+                    .None => ()
                 }
-                for hi in 0u64..sub[0].hits.len() {
-                    let tc_h0: u64 = std.sys.Clock.now()
-                    let hsid: u64 = sub[0].hits[hi].slot_id
-                    let hg13: f32 = sub[0].hits[hi].g13
-                    let hg2: f32 = sub[0].hits[hi].g2
-                    let hwt: f32 = sub[0].hits[hi].wt
-                    if use_arm_sdot {
-                        run_single_expert_arm_from_slot(
-                            x, xe8, xo8, xs,
-                            slots_v[hsid], lay.interleaved, hg13, hg2, hwt,
-                            tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math,
-                            mut sub[0].hits[hi].out_e,
+            }
+            if !ran_cached {
+                std.tasks.par_for_chunks_mut(mut buckets, 1) { _, mut sub =>
+                    let w_io: u64 = 0
+                    let w_comp: u64 = 0
+                    if sub[0].misses.len() > 0 {
+                        let topen0: u64 = std.sys.Clock.now()
+                        let fd_opt: Option<std.os.Fd> = try {
+                            .Some(std.sys.Fs.open(shard_p, std.sys.OpenHow.Read)?)
+                        } catch {
+                            _ => .None
+                        }
+                        w_io += std.sys.Clock.now() - topen0
+                        let .Some(fd) = fd_opt else {
+                            for m in 0u64..sub[0].misses.len() {
+                                sub[0].misses[m].job.ok = false
+                                sub[0].misses[m].job.err_msg = "open failed for $shard_p"
+                            }
+                            sub[0].io_ns = w_io
+                            sub[0].comp_ns = w_comp
+                            return
+                        }
+                        defer { std.sys.close_quiet(move fd) }
+                        let (mio, mcomp) = run_decode_bucket_misses_with_fd(
+                            fd, shard_p, x, xe16, xo16, xe8, xo8, xs, lay, tables,
+                            hidden, inter, gate_cap, up_cap, fast_sdot, use_arm_sdot, fast_math,
+                            mut sub[0].misses,
                         )
-                    } else {
-                        run_single_expert_from_slot(
-                            x, xe16, xo16, xs,
-                            slots_v[hsid], lay.interleaved, hg13, hg2, hwt,
-                            tables, hidden, inter, gate_cap, up_cap, fast_sdot, fast_math,
-                            mut sub[0].hits[hi].out_e,
-                        )
+                        w_io += mio
+                        w_comp += mcomp
                     }
-                    w_comp += std.sys.Clock.now() - tc_h0
+                    w_comp += run_decode_bucket_hits(
+                        x, xe16, xo16, xe8, xo8, xs, lay, slots_v, tables,
+                        hidden, inter, gate_cap, up_cap, fast_sdot, use_arm_sdot, fast_math,
+                        mut sub[0].hits,
+                    )
+                    sub[0].io_ns = w_io
+                    sub[0].comp_ns = w_comp
                 }
-                sub[0].io_ns = w_io
-                sub[0].comp_ns = w_comp
             }
             for w in 0u64..buckets.len() {
                 for m in 0u64..buckets[w].misses.len() {
@@ -7939,6 +8024,12 @@ pub fn moe_experts_token_streamed_timed_ex(
                 sum_io += bio
                 sum_comp += bcomp
             }
+            if n_misses > 0 && wave_len > 0 {
+                lru.observe_miss_vs_comp(
+                    sum_io.to_f64() / n_misses.to_f64(),
+                    sum_comp.to_f64() / wave_len.to_f64(),
+                )
+            }
             let exposed: u64 = if wave_wall > max_comp { wave_wall - max_comp } else { 0u64 }
             wall_ns += wave_wall
             exposed_io_ns += exposed
@@ -7951,22 +8042,39 @@ pub fn moe_experts_token_streamed_timed_ex(
             let workers: u64 = if n_threads < 4 { 4 } else { n_threads }
             let chunk: u64 = (prep.jobs.len() + workers - 1) / workers
             let shard_p: str = prep.shard_path.clone()
-            std.tasks.par_for_chunks_mut(mut prep.jobs, chunk) { _, mut sub =>
-                let fd_opt: Option<std.os.Fd> = try {
-                    .Some(std.sys.Fs.open(shard_p, std.sys.OpenHow.Read)?)
-                } catch {
-                    _ => .None
-                }
-                let .Some(fd) = fd_opt else {
-                    for k in 0u64..sub.len() {
-                        sub[k].ok = false
-                        sub[k].err_msg = "open failed for $shard_p"
+            let use_cached: bool = cached_path.len() > 0 && cached_path == shard_p
+            let ran_cached: bool = false
+            if use_cached {
+                match cached_fd {
+                    .Some(cfd) => {
+                        ran_cached = true
+                        std.tasks.par_for_chunks_mut(mut prep.jobs, chunk) { _, mut sub =>
+                            for k in 0u64..sub.len() {
+                                inkling.cache.read_wave_miss_job_fd(cfd, mut sub[k], shard_p)
+                            }
+                        }
                     }
-                    return
+                    .None => ()
                 }
-                defer { std.sys.close_quiet(move fd) }
-                for k in 0u64..sub.len() {
-                    inkling.cache.read_wave_miss_job_fd(fd, mut sub[k], shard_p)
+            }
+            if !ran_cached {
+                std.tasks.par_for_chunks_mut(mut prep.jobs, chunk) { _, mut sub =>
+                    let fd_opt: Option<std.os.Fd> = try {
+                        .Some(std.sys.Fs.open(shard_p, std.sys.OpenHow.Read)?)
+                    } catch {
+                        _ => .None
+                    }
+                    let .Some(fd) = fd_opt else {
+                        for k in 0u64..sub.len() {
+                            sub[k].ok = false
+                            sub[k].err_msg = "open failed for $shard_p"
+                        }
+                        return
+                    }
+                    defer { std.sys.close_quiet(move fd) }
+                    for k in 0u64..sub.len() {
+                        inkling.cache.read_wave_miss_job_fd(fd, mut sub[k], shard_p)
+                    }
                 }
             }
             try {
@@ -8007,6 +8115,42 @@ pub fn moe_experts_token_streamed_timed_ex(
         sum_worker_comp_ns,
         overlapped_waves,
     }
+}
+
+/// Timed variant of `moe_experts_token_streamed_ex` returning `StreamedMoETiming` with distinct
+/// elapsed wall time, exposed I/O stall time, and max/total worker I/O and compute times.
+pub fn moe_experts_token_streamed_timed_ex(
+    layer_idx: u64,
+    x: [f32],
+    x_q16: inkling.quant.QuantActQ8,
+    w13: inkling.quant.ExpertWeights,
+    w2: inkling.quant.ExpertWeights,
+    tables: inkling.quant.QuantTables,
+    indices: [u64],
+    weights: [f32],
+    top_k: u64,
+    hidden: u64,
+    inter: u64,
+    gate_cap: f32,
+    up_cap: f32,
+    fast_sdot: bool,
+    use_arm_sdot: bool,
+    fast_math: bool,
+    mmap_bytes: [u8],
+    mut act_buf: [f32],
+    mut act_q16: inkling.quant.QuantActQ8,
+    mut exp_outs: [f32],
+    mut bal: inkling.quant.MoeBalancedScratch,
+    mut out: [f32],
+    mut lru: inkling.cache.ExpertLruCache,
+) -> StreamedMoETiming needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { inkling.safetensors.StError } {
+    let no_fd: Option<std.os.Fd> = .None
+    defer { match move no_fd { .Some(f) => std.sys.close_quiet(move f), .None => () } }
+    moe_experts_token_streamed_timed_fd(
+        layer_idx, x, x_q16, w13, w2, tables, indices, weights, top_k, hidden, inter,
+        gate_cap, up_cap, fast_sdot, use_arm_sdot, fast_math, mmap_bytes, "", no_fd,
+        mut act_buf, mut act_q16, mut exp_outs, mut bal, mut out, mut lru,
+    )?
 }
 
 /// Worker executing a wave of experts across coalesced multi-token batches (AVX2 `i16x16.madd` + coalesced MXFP8!).

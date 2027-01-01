@@ -1435,10 +1435,18 @@ priv fn run_bench_ssd_stream() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
     println("  Backbone RAM=${fmt_fixed(ram_mb, 1)} MiB (experts on disk!) | Strict LRU byte budget=${rt_stream.expert_cache_mb} MiB (<= ${cache.expert_lru.budget_bytes / (1024 * 1024)} MiB incl. scales)")
     println("  Note: 4-layer proxy touches <=32 experts/pass (~137 MiB < 384 MiB); real 24-layer core touches 96/pass (~410 MiB) -> use --expert-cache-mb 2560+ on real weights (temp file is OS page-cached).")
 
+    let empty_mm: [u8; 0] = []
+    let shard_fd: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(shard_path, std.sys.OpenHow.Read)?)
+    } catch {
+        _ => .None
+    }
+    defer { match move shard_fd { .Some(f) => std.sys.close_quiet(move f), .None => () } }
+
     // Warmup 2 tokens (NEVER swallow errors!)
     for w in 0u64..2u64 {
         let ok: bool = try {
-            m.forward_token_streaming(17 + w * 13, rt_stream, true, false, mut cache, mut arena)?
+            m.forward_token_streaming_fd(17 + w * 13, rt_stream, true, false, empty_mm, shard_path, shard_fd, mut cache, mut arena)?
             true
         } catch {
             e => {
@@ -1456,7 +1464,7 @@ priv fn run_bench_ssd_stream() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
     for i in 0u64..n_stream_toks {
         let t0: u64 = std.sys.Clock.now()
         let ok: bool = try {
-            m.forward_token_streaming(41 + i * 29, rt_stream, true, false, mut cache, mut arena)?
+            m.forward_token_streaming_fd(41 + i * 29, rt_stream, true, false, empty_mm, shard_path, shard_fd, mut cache, mut arena)?
             true
         } catch {
             e => {
@@ -1934,6 +1942,21 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
     let logits_rows: u64 = 0
     let arena = inkling.cache.ScratchArena.new(cfg)
     let rng = inkling.tokenizer.Rng.new(rt.seed)
+    let primary_shard_path: str = if is_streamed && exp_mm.len() == 0 {
+        model.primary_expert_shard_path()
+    } else {
+        ""
+    }
+    let primary_shard_fd: Option<std.os.Fd> = if primary_shard_path.len() > 0 {
+        try {
+            .Some(std.sys.Fs.open(primary_shard_path, std.sys.OpenHow.Read)?)
+        } catch {
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    defer { match move primary_shard_fd { .Some(f) => std.sys.close_quiet(move f), .None => () } }
 
     // Prefill using configurable coalesced batch chunks (`--prefill-batch`), fusing the final prompt
     // token into the last batch via `forward_batch_eval_logits_streaming_mmap(logits_from = step - 1)`!
@@ -1955,7 +1978,9 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
             let need_l: bool = want_top1 || (pi + 1 == prompt_ids.len())
             if is_streamed {
                 let ok: bool = try {
-                    model.forward_token_streaming_mmap(prompt_ids[pi], rt, need_l, cap_dspark, exp_mm, mut cache, mut arena)?
+                    model.forward_token_streaming_fd(
+                        prompt_ids[pi], rt, need_l, cap_dspark, exp_mm, primary_shard_path, primary_shard_fd, mut cache, mut arena,
+                    )?
                     true
                 } catch {
                     e => {
@@ -2001,7 +2026,9 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
                 }
             } else if step == 1 {
                 let ok: bool = try {
-                    model.forward_token_streaming_mmap(prompt_ids[p_idx], rt, is_last, false, exp_mm, mut cache, mut arena)?
+                    model.forward_token_streaming_fd(
+                        prompt_ids[p_idx], rt, is_last, false, exp_mm, primary_shard_path, primary_shard_fd, mut cache, mut arena,
+                    )?
                     true
                 } catch {
                     e => {
@@ -2073,7 +2100,9 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
         let last_pf_pos: u64 = prompt_ids.len() - 1
         if is_streamed {
             let ok: bool = try {
-                model.forward_token_streaming_mmap(prompt_ids[last_pf_pos], rt, true, cap_dspark, exp_mm, mut cache, mut arena)?
+                model.forward_token_streaming_fd(
+                    prompt_ids[last_pf_pos], rt, true, cap_dspark, exp_mm, primary_shard_path, primary_shard_fd, mut cache, mut arena,
+                )?
                 true
             } catch {
                 e => {
@@ -2143,7 +2172,9 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
                 if n_draft == 0 {
                     if is_streamed {
                         let ok: bool = try {
-                            model.forward_token_streaming_mmap(next_tok, rt, true, true, exp_mm, mut cache, mut arena)?
+                            model.forward_token_streaming_fd(
+                                next_tok, rt, true, true, exp_mm, primary_shard_path, primary_shard_fd, mut cache, mut arena,
+                            )?
                             true
                         } catch {
                             e => {
@@ -2225,7 +2256,9 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
                 if do_profile {
                     if is_streamed {
                         let p_opt: Option<inkling.model.StepProfile> = try {
-                            .Some(model.forward_token_streaming_profiled_mmap(in_tok, rt, exp_mm, mut cache, mut arena)?)
+                            .Some(model.forward_token_streaming_profiled_fd(
+                                in_tok, rt, exp_mm, primary_shard_path, primary_shard_fd, mut cache, mut arena,
+                            )?)
                         } catch {
                             e => {
                                 eprintln("ERROR: profiled streaming decode failed: ${st_error_msg(e)}")
@@ -2242,7 +2275,9 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
                     }
                 } else if is_streamed {
                     let ok: bool = try {
-                        model.forward_token_streaming_mmap(in_tok, rt, true, false, exp_mm, mut cache, mut arena)?
+                        model.forward_token_streaming_fd(
+                            in_tok, rt, true, false, exp_mm, primary_shard_path, primary_shard_fd, mut cache, mut arena,
+                        )?
                         true
                     } catch {
                         e => {

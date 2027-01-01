@@ -442,6 +442,8 @@ pub struct ExpertLruCache {
     pub hits: u64
     pub misses: u64
     pub bytes_read: u64
+    pub io_ns_ewma: f64
+    pub comp_ns_ewma: f64
 }
 
 pub fn ExpertLruCache.disabled() -> ExpertLruCache {
@@ -461,6 +463,8 @@ pub fn ExpertLruCache.disabled() -> ExpertLruCache {
         hits: 0,
         misses: 0,
         bytes_read: 0,
+        io_ns_ewma: 0.0,
+        comp_ns_ewma: 0.0,
     }
 }
 
@@ -482,6 +486,35 @@ pub fn ExpertLruCache.with_slots(max_slots: u64) -> ExpertLruCache {
         hits: 0,
         misses: 0,
         bytes_read: 0,
+        io_ns_ewma: 0.0,
+        comp_ns_ewma: 0.0,
+    }
+}
+
+/// Updates EWMA of per-miss I/O time vs per-expert compute time to adaptively balance worker buckets
+/// across both fast NVMe/warm page cache (Apple Silicon) and slower cloud SSDs.
+pub fn ExpertLruCache.observe_miss_vs_comp(mut lru: ExpertLruCache, avg_miss_io_ns: f64, avg_exp_comp_ns: f64) {
+    if avg_miss_io_ns > 0.0 {
+        lru.io_ns_ewma = if lru.io_ns_ewma <= 0.0 { avg_miss_io_ns } else { 0.85 * lru.io_ns_ewma + 0.15 * avg_miss_io_ns }
+    }
+    if avg_exp_comp_ns > 0.0 {
+        lru.comp_ns_ewma = if lru.comp_ns_ewma <= 0.0 { avg_exp_comp_ns } else { 0.85 * lru.comp_ns_ewma + 0.15 * avg_exp_comp_ns }
+    }
+}
+
+/// Adaptive load weight for each miss task relative to 1 hit compute task (`1` on fast NVMe/page-cache,
+/// `2` on balanced storage, `3` when disk I/O dominates compute).
+pub fn ExpertLruCache.recommended_miss_weight(lru: ExpertLruCache) -> u64 {
+    if lru.io_ns_ewma <= 0.0 || lru.comp_ns_ewma <= 0.0 {
+        return 2u64
+    }
+    let ratio: f64 = lru.io_ns_ewma / lru.comp_ns_ewma
+    if ratio < 0.45 {
+        1u64
+    } else if ratio < 1.50 {
+        2u64
+    } else {
+        3u64
     }
 }
 
@@ -1219,12 +1252,14 @@ pub fn ExpertLruCache.commit_wave_pinned(
 /// Performs strict byte-budgeted victim selection serially (preserving exact ClassLRU/LRU semantics
 /// and pinning every hit & miss slot), then reads all misses in PARALLEL across worker threads
 /// (1 `open` per worker, ascending file offsets, zero extra buffer allocation past `budget_bytes`).
-pub fn ExpertLruCache.ensure_wave_pinned(
+pub fn ExpertLruCache.ensure_wave_pinned_with_fd(
     mut lru: ExpertLruCache,
     layer_idx: u64,
     experts: [u64],
     w13: inkling.quant.ExpertWeights,
     w2: inkling.quant.ExpertWeights,
+    cached_path: str,
+    cached_fd: Option<std.os.Fd>,
 ) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { inkling.safetensors.StError } {
     let n: u64 = experts.len()
     if n == 0 {
@@ -1242,29 +1277,74 @@ pub fn ExpertLruCache.ensure_wave_pinned(
     if prep.jobs.len() == 0 {
         return prep.slots
     }
+    let shard_p: str = prep.shard_path.clone()
     let workers: u64 = if n_threads < 4 { 4 } else { n_threads }
     let chunk: u64 = (prep.jobs.len() + workers - 1) / workers
-    let shard_p: str = prep.shard_path.clone()
-    std.tasks.par_for_chunks_mut(mut prep.jobs, chunk) { _, mut sub =>
-        let fd_opt: Option<std.os.Fd> = try {
-            .Some(std.sys.Fs.open(shard_p, std.sys.OpenHow.Read)?)
-        } catch {
-            _ => .None
-        }
-        let .Some(fd) = fd_opt else {
-            for k in 0u64..sub.len() {
-                sub[k].ok = false
-                sub[k].err_msg = "open failed for $shard_p"
+    let use_cached: bool = cached_path.len() > 0 && cached_path == shard_p
+    if use_cached {
+        match cached_fd {
+            .Some(fd) => {
+                std.tasks.par_for_chunks_mut(mut prep.jobs, chunk) { _, mut sub =>
+                    for k in 0u64..sub.len() {
+                        read_wave_miss_job_fd(fd, mut sub[k], shard_p)
+                    }
+                }
             }
-            return
+            .None => {
+                std.tasks.par_for_chunks_mut(mut prep.jobs, chunk) { _, mut sub =>
+                    let fd_opt: Option<std.os.Fd> = try {
+                        .Some(std.sys.Fs.open(shard_p, std.sys.OpenHow.Read)?)
+                    } catch {
+                        _ => .None
+                    }
+                    let .Some(fd) = fd_opt else {
+                        for k in 0u64..sub.len() {
+                            sub[k].ok = false
+                            sub[k].err_msg = "open failed for $shard_p"
+                        }
+                        return
+                    }
+                    defer { std.sys.close_quiet(move fd) }
+                    for k in 0u64..sub.len() {
+                        read_wave_miss_job_fd(fd, mut sub[k], shard_p)
+                    }
+                }
+            }
         }
-        defer { std.sys.close_quiet(move fd) }
-        for k in 0u64..sub.len() {
-            read_wave_miss_job_fd(fd, mut sub[k], shard_p)
+    } else {
+        std.tasks.par_for_chunks_mut(mut prep.jobs, chunk) { _, mut sub =>
+            let fd_opt: Option<std.os.Fd> = try {
+                .Some(std.sys.Fs.open(shard_p, std.sys.OpenHow.Read)?)
+            } catch {
+                _ => .None
+            }
+            let .Some(fd) = fd_opt else {
+                for k in 0u64..sub.len() {
+                    sub[k].ok = false
+                    sub[k].err_msg = "open failed for $shard_p"
+                }
+                return
+            }
+            defer { std.sys.close_quiet(move fd) }
+            for k in 0u64..sub.len() {
+                read_wave_miss_job_fd(fd, mut sub[k], shard_p)
+            }
         }
     }
     lru.commit_wave_pinned(mut prep.jobs, prep.is_mxfp8)?
     prep.slots
+}
+
+pub fn ExpertLruCache.ensure_wave_pinned(
+    mut lru: ExpertLruCache,
+    layer_idx: u64,
+    experts: [u64],
+    w13: inkling.quant.ExpertWeights,
+    w2: inkling.quant.ExpertWeights,
+) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { inkling.safetensors.StError } {
+    let no_fd: Option<std.os.Fd> = .None
+    defer { match move no_fd { .Some(f) => std.sys.close_quiet(move f), .None => () } }
+    lru.ensure_wave_pinned_with_fd(layer_idx, experts, w13, w2, "", no_fd)?
 }
 
 /// One MoE layer visit's top-k routing decision recorded when `--trace-routing` is enabled.

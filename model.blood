@@ -806,6 +806,70 @@ priv fn run_layer_token_streaming(
     n_blocks
 }
 
+/// Returns the primary safetensors shard path used by disk-streamed experts (or `""` if none).
+pub fn Inkling2Model.primary_expert_shard_path(m: Inkling2Model) -> str {
+    for l in 0u64..m.layers.len() {
+        let p: str = match m.layers[l].experts_w13 {
+            .DiskStreamed { shard_path_w, .. } => shard_path_w.clone()
+            _ => ""
+        }
+        if p.len() > 0 { return p }
+    }
+    ""
+}
+
+/// Runs ONE physical decoder layer visit using a persistent borrowed shard FD and EWMA adaptive scheduling.
+priv fn run_layer_token_streaming_fd(
+    m: Inkling2Model,
+    layer: DecoderLayerWeights,
+    kv_slot: u64,
+    conv_slot: u64,
+    pos: u64,
+    n_blocks_in: u64,
+    has_messages: bool,
+    msg_base: u64,
+    rt: inkling.config.RuntimeConfig,
+    mmap_bytes: [u8],
+    cached_path: str,
+    cached_fd: Option<std.os.Fd>,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { inkling.safetensors.StError } {
+    let n_blocks: u64 = run_layer_token_pre_moe(
+        m, layer, kv_slot, conv_slot, pos, n_blocks_in, has_messages, msg_base, rt, mut cache, mut arena,
+    )
+    let cfg = m.cfg
+    let _ = inkling.kernels.moe_experts_token_streamed_timed_fd(
+        layer.layer_idx,
+        arena.mlp_in.view_of(),
+        arena.x_q16,
+        layer.experts_w13,
+        layer.experts_w2,
+        m.tables,
+        arena.router_indices.view_of(),
+        arena.router_weights.view_of(),
+        cfg.num_experts_per_tok,
+        cfg.hidden_size,
+        cfg.intermediate_size,
+        cfg.mlp_gate_softcap,
+        cfg.mlp_up_softcap,
+        rt.fast_sdot,
+        rt.use_arm_sdot,
+        rt.use_fast_math,
+        mmap_bytes,
+        cached_path,
+        cached_fd,
+        mut arena.moe_act,
+        mut arena.act_q16,
+        mut arena.moe_exp_outs,
+        mut arena.moe_bal,
+        mut arena.moe_out,
+        mut cache.expert_lru,
+    )?
+    run_layer_token_post_moe(m, layer, conv_slot, mut cache, mut arena)
+    n_blocks
+}
+
 priv fn experts_is_mxfp8(ew: inkling.quant.ExpertWeights) -> bool {
     match ew {
         .MXFP8 { .. } => true
@@ -1195,6 +1259,184 @@ priv fn Inkling2Model.forward_token_streaming_inner(
     }
 }
 
+/// Complete single-token streaming forward pass reusing a persistent caller-owned shard FD
+/// and updating live I/O-vs-compute EWMA for adaptive bucket balancing.
+pub fn Inkling2Model.forward_token_streaming_fd(
+    m: Inkling2Model,
+    tok_id: u64,
+    rt: inkling.config.RuntimeConfig,
+    compute_logits: bool,
+    capture_dspark: bool,
+    mmap_bytes: [u8],
+    cached_path: str,
+    cached_fd: Option<std.os.Fd>,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { inkling.safetensors.StError } {
+    let err_snap = cache.snapshot_for_batch(1)
+    let trace_len0: u64 = cache.routing_trace.len()
+    let probe_len0: u64 = cache.pass_probes.len()
+    try {
+        m.forward_token_streaming_inner_fd(
+            tok_id, rt, compute_logits, capture_dspark, mmap_bytes, cached_path, cached_fd, mut cache, mut arena,
+        )?
+    } catch {
+        e => {
+            cache.restore(err_snap)
+            while cache.routing_trace.len() > trace_len0 { let _ = try cache.routing_trace.pop() }
+            while cache.pass_probes.len() > probe_len0 { let _ = try cache.pass_probes.pop() }
+            fail e
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn Inkling2Model.forward_token_streaming_inner_fd(
+    m: Inkling2Model,
+    tok_id: u64,
+    rt: inkling.config.RuntimeConfig,
+    compute_logits: bool,
+    capture_dspark: bool,
+    mmap_bytes: [u8],
+    cached_path: str,
+    cached_fd: Option<std.os.Fd>,
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { inkling.safetensors.StError } {
+    let cfg = m.cfg
+    let h: u64 = cfg.hidden_size
+    let eps: f32 = cfg.rms_norm_eps
+    let pos: u64 = cache.seq_len
+    cache.expert_lru.set_token_step(pos)
+    let passes: u64 = cache.passes
+    let start: u64 = cfg.core_start
+    let end: u64 = cfg.core_end
+    let n_loop: u64 = end - start
+
+    let cap0: u64 = cfg.map_dspark_visit(5, passes)
+    let cap1: u64 = cfg.map_dspark_visit(23, passes)
+    let cap2: u64 = cfg.map_dspark_visit(41, passes)
+    let probe_h1: Vec<f32> = if cache.probe_passes { Vec.filled(h, 0.0f32) } else { [] }
+    let probe_h2: Vec<f32> = if cache.probe_passes { Vec.filled(h, 0.0f32) } else { [] }
+
+    m.embed_token_into(tok_id, mut arena.norm_partial, mut arena.h)
+
+    let n_blocks: u64 = 0
+    let visit: u64 = 0
+
+    for l_idx in 0u64..start {
+        if capture_dspark && visit == cap0 { copy_slice_f32(arena.h.view_of(), mut arena.captured[0..h]) }
+        n_blocks = run_layer_token_streaming_fd(
+            m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mmap_bytes, cached_path, cached_fd, mut cache, mut arena,
+        )?
+        if cache.trace_routing {
+            cache.record_route(pos, 0, visit, l_idx, experts_is_mxfp8(m.layers[l_idx].experts_w13), arena.router_indices.view_of(), arena.router_weights.view_of())
+        }
+        visit += 1
+    }
+
+    copy_slice_f32(arena.h.view_of(), mut arena.pre_loop_h)
+    let num_pre_blocks: u64 = n_blocks
+    if num_pre_blocks > 0 {
+        copy_slice_f32(arena.norm_blocks[0..(num_pre_blocks * h)], mut arena.pre_loop_norm_blocks[0..(num_pre_blocks * h)])
+    }
+
+    for l_idx in start..end {
+        if capture_dspark {
+            if visit == cap0 { copy_slice_f32(arena.h.view_of(), mut arena.captured[0..h]) }
+            if visit == cap1 { copy_slice_f32(arena.h.view_of(), mut arena.captured[h..(2 * h)]) }
+            if visit == cap2 { copy_slice_f32(arena.h.view_of(), mut arena.captured[(2 * h)..(3 * h)]) }
+        }
+        n_blocks = run_layer_token_streaming_fd(
+            m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mmap_bytes, cached_path, cached_fd, mut cache, mut arena,
+        )?
+        if cache.trace_routing {
+            cache.record_route(pos, 0, visit, l_idx, experts_is_mxfp8(m.layers[l_idx].experts_w13), arena.router_indices.view_of(), arena.router_weights.view_of())
+        }
+        visit += 1
+    }
+    if cache.probe_passes { copy_slice_f32(arena.h.view_of(), mut probe_h1) }
+
+    for p in 1u64..passes {
+        let prev_start_b: u64 = num_pre_blocks + 1
+        let n_prev_blocks: u64 = if n_blocks > prev_start_b { n_blocks - prev_start_b } else { 0 }
+        if n_prev_blocks > 0 {
+            copy_slice_f32(
+                arena.norm_blocks[(prev_start_b * h)..(n_blocks * h)],
+                mut arena.prev_pass_norm_blocks[0..(n_prev_blocks * h)],
+            )
+        }
+        copy_slice_f32(arena.h.view_of(), mut arena.prev_pass_h)
+
+        inkling.kernels.fused_block_attn_res(
+            arena.prev_pass_norm_blocks.view_of(), n_prev_blocks, arena.prev_pass_h.view_of(),
+            mut arena.norm_partial, m.message_queries.view_of(), n_loop * 4, h, eps,
+            mut arena.all_messages,
+        )
+
+        copy_slice_f32(arena.pre_loop_h.view_of(), mut arena.h)
+        n_blocks = num_pre_blocks
+        if num_pre_blocks > 0 {
+            copy_slice_f32(arena.pre_loop_norm_blocks[0..(num_pre_blocks * h)], mut arena.norm_blocks[0..(num_pre_blocks * h)])
+        }
+
+        for j in 0u64..n_loop {
+            let l_idx: u64 = start + j
+            if capture_dspark {
+                if visit == cap1 { copy_slice_f32(arena.h.view_of(), mut arena.captured[h..(2 * h)]) }
+                if visit == cap2 { copy_slice_f32(arena.h.view_of(), mut arena.captured[(2 * h)..(3 * h)]) }
+            }
+            let kv_slot: u64 = cfg.visit_to_cache_slot(p, l_idx, cache.share_loop_kv)
+            let conv_slot: u64 = cfg.visit_to_cache_slot(p, l_idx, false)
+            n_blocks = run_layer_token_streaming_fd(
+                m, m.layers[l_idx], kv_slot, conv_slot, pos, n_blocks, true, j * 4 * h, rt, mmap_bytes, cached_path, cached_fd, mut cache, mut arena,
+            )?
+            if cache.trace_routing {
+                cache.record_route(pos, p, visit, l_idx, experts_is_mxfp8(m.layers[l_idx].experts_w13), arena.router_indices.view_of(), arena.router_weights.view_of())
+            }
+            visit += 1
+        }
+        if cache.probe_passes && p == 1 { copy_slice_f32(arena.h.view_of(), mut probe_h2) }
+    }
+    if cache.probe_passes {
+        let (c12, d12, n1, n2) = if passes >= 2 { probe_vec_stats(probe_h1.view_of(), probe_h2.view_of()) } else { (1.0f32, 0.0f32, 0.0f32, 0.0f32) }
+        let (c23, d23, _, n3) = if passes >= 3 { probe_vec_stats(probe_h2.view_of(), arena.h.view_of()) } else { (1.0f32, 0.0f32, n2, n2) }
+        cache.pass_probes.push(inkling.cache.PassProbeRow {
+            step: pos, tok_id, cos_h12: c12, cos_h23: c23, rel_d12: d12, rel_d23: d23, norm_h1: n1, norm_h2: n2, norm_h3: n3,
+        })
+    }
+
+    for l_idx in end..cfg.num_hidden_layers {
+        n_blocks = run_layer_token_streaming_fd(
+            m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mmap_bytes, cached_path, cached_fd, mut cache, mut arena,
+        )?
+        if cache.trace_routing {
+            cache.record_route(pos, 0, visit, l_idx, experts_is_mxfp8(m.layers[l_idx].experts_w13), arena.router_indices.view_of(), arena.router_weights.view_of())
+        }
+        visit += 1
+    }
+
+    inkling.kernels.fused_block_attn_res(
+        arena.norm_blocks.view_of(), n_blocks, arena.h.view_of(), mut arena.norm_partial,
+        m.final_res_query.view_of(), 1, h, eps, mut arena.final_mixed,
+    )
+    inkling.kernels.rms_norm_weighted(arena.final_mixed.view_of(), m.final_norm.view_of(), eps, mut arena.final_norm)
+    if capture_dspark {
+        copy_slice_f32(arena.final_norm.view_of(), mut arena.captured[(3 * h)..(4 * h)])
+    }
+
+    cache.seq_len = pos + 1
+
+    if compute_logits {
+        let need_q32: bool = match m.lm_head { .Q8_32 { .. } => true, .Q4_32 { .. } => true, _ => false }
+        if need_q32 {
+            inkling.quant.quantize_act_q8_full(arena.final_norm.view_of(), mut arena.x_q32)
+        }
+        inkling.kernels.matvec_dense_ex(m.lm_head, arena.final_norm.view_of(), arena.x_q32, rt.use_arm_sdot, mut arena.logits)
+        inkling.kernels.apply_logit_softcap_inplace(mut arena.logits, cfg.unpadded_vocab_size, cfg.final_logit_softcapping, rt.use_fast_math)
+    }
+}
+
 /// Profiled pre-MoE stage of one physical decoder layer visit (shared by in-RAM and SSD-streamed profilers).
 @overflow(wrap)
 priv fn run_layer_token_profiled_pre_moe(
@@ -1537,6 +1779,8 @@ priv fn run_layer_token_streaming_profiled(
     msg_base: u64,
     rt: inkling.config.RuntimeConfig,
     mmap_bytes: [u8],
+    cached_path: str,
+    cached_fd: Option<std.os.Fd>,
     mut cache: inkling.cache.ModelCache,
     mut arena: inkling.cache.ScratchArena,
     mut prof: StepProfile,
@@ -1545,13 +1789,13 @@ priv fn run_layer_token_streaming_profiled(
         m, layer, kv_slot, conv_slot, pos, n_blocks_in, has_messages, msg_base, rt, mut cache, mut arena, mut prof,
     )
     let cfg = m.cfg
-    let tm = inkling.kernels.moe_experts_token_streamed_timed_ex(
+    let tm = inkling.kernels.moe_experts_token_streamed_timed_fd(
         layer.layer_idx,
         arena.mlp_in.view_of(), arena.x_q16, layer.experts_w13, layer.experts_w2, m.tables,
         arena.router_indices.view_of(), arena.router_weights.view_of(),
         cfg.num_experts_per_tok, cfg.hidden_size, cfg.intermediate_size,
         cfg.mlp_gate_softcap, cfg.mlp_up_softcap, rt.fast_sdot, rt.use_arm_sdot, rt.use_fast_math,
-        mmap_bytes,
+        mmap_bytes, cached_path, cached_fd,
         mut arena.moe_act, mut arena.act_q16, mut arena.moe_exp_outs, mut arena.moe_bal, mut arena.moe_out,
         mut cache.expert_lru,
     )?
@@ -1649,13 +1893,15 @@ pub fn Inkling2Model.forward_token_profiled(
     prof
 }
 
-/// Runs a profiled SSD-streamed / mmap single-token forward pass returning exact per-component timings.
+/// Runs a profiled SSD-streamed / mmap single-token forward pass using an optional persistent borrowed shard FD.
 @overflow(wrap)
-pub fn Inkling2Model.forward_token_streaming_profiled_mmap(
+pub fn Inkling2Model.forward_token_streaming_profiled_fd(
     m: Inkling2Model,
     tok_id: u64,
     rt: inkling.config.RuntimeConfig,
     mmap_bytes: [u8],
+    cached_path: str,
+    cached_fd: Option<std.os.Fd>,
     mut cache: inkling.cache.ModelCache,
     mut arena: inkling.cache.ScratchArena,
 ) -> StepProfile needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { inkling.safetensors.StError } {
@@ -1675,7 +1921,7 @@ pub fn Inkling2Model.forward_token_streaming_profiled_mmap(
     let n_blocks: u64 = 0
 
     for l_idx in 0u64..start {
-        n_blocks = run_layer_token_streaming_profiled(m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mmap_bytes, mut cache, mut arena, mut prof)?
+        n_blocks = run_layer_token_streaming_profiled(m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mmap_bytes, cached_path, cached_fd, mut cache, mut arena, mut prof)?
     }
     copy_slice_f32(arena.h.view_of(), mut arena.pre_loop_h)
     let num_pre_blocks: u64 = n_blocks
@@ -1683,7 +1929,7 @@ pub fn Inkling2Model.forward_token_streaming_profiled_mmap(
         copy_slice_f32(arena.norm_blocks[0..(num_pre_blocks * h)], mut arena.pre_loop_norm_blocks[0..(num_pre_blocks * h)])
     }
     for l_idx in start..end {
-        n_blocks = run_layer_token_streaming_profiled(m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mmap_bytes, mut cache, mut arena, mut prof)?
+        n_blocks = run_layer_token_streaming_profiled(m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mmap_bytes, cached_path, cached_fd, mut cache, mut arena, mut prof)?
     }
     for p in 1u64..passes {
         let tm0: u64 = std.sys.Clock.now()
@@ -1708,11 +1954,11 @@ pub fn Inkling2Model.forward_token_streaming_profiled_mmap(
             let l_idx: u64 = start + j
             let kv_slot: u64 = cfg.visit_to_cache_slot(p, l_idx, cache.share_loop_kv)
             let conv_slot: u64 = cfg.visit_to_cache_slot(p, l_idx, false)
-            n_blocks = run_layer_token_streaming_profiled(m, m.layers[l_idx], kv_slot, conv_slot, pos, n_blocks, true, j * 4 * h, rt, mmap_bytes, mut cache, mut arena, mut prof)?
+            n_blocks = run_layer_token_streaming_profiled(m, m.layers[l_idx], kv_slot, conv_slot, pos, n_blocks, true, j * 4 * h, rt, mmap_bytes, cached_path, cached_fd, mut cache, mut arena, mut prof)?
         }
     }
     for l_idx in end..cfg.num_hidden_layers {
-        n_blocks = run_layer_token_streaming_profiled(m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mmap_bytes, mut cache, mut arena, mut prof)?
+        n_blocks = run_layer_token_streaming_profiled(m, m.layers[l_idx], l_idx, l_idx, pos, n_blocks, false, 0, rt, mmap_bytes, cached_path, cached_fd, mut cache, mut arena, mut prof)?
     }
 
     let tf0: u64 = std.sys.Clock.now()
@@ -1730,6 +1976,20 @@ pub fn Inkling2Model.forward_token_streaming_profiled_mmap(
     prof.lm_head_ns = tf2 - tf1
     prof.total_ns = tf2 - t_start
     prof
+}
+
+/// Runs a profiled SSD-streamed / mmap single-token forward pass returning exact per-component timings.
+pub fn Inkling2Model.forward_token_streaming_profiled_mmap(
+    m: Inkling2Model,
+    tok_id: u64,
+    rt: inkling.config.RuntimeConfig,
+    mmap_bytes: [u8],
+    mut cache: inkling.cache.ModelCache,
+    mut arena: inkling.cache.ScratchArena,
+) -> StepProfile needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { inkling.safetensors.StError } {
+    let no_fd: Option<std.os.Fd> = .None
+    defer { match move no_fd { .Some(f) => std.sys.close_quiet(move f), .None => () } }
+    m.forward_token_streaming_profiled_fd(tok_id, rt, mmap_bytes, "", no_fd, mut cache, mut arena)?
 }
 
 pub fn Inkling2Model.forward_token_streaming_profiled(
