@@ -514,6 +514,26 @@ def cmd_cache_sweep(args: argparse.Namespace) -> int:
 
 def build_exact_prompt(target_tokens: int, out_txt: Path, out_ids: Path, blood_bin: str, blood_model: str, llama_tok: str, llama_gguf: str) -> list[int]:
     """Slice WikiText-2 text (without trailing newline) to hit exact target_tokens and assert 100% Blood==llama token ID match."""
+    def tok_blood_file(path: Path) -> list[int]:
+        p = subprocess.run(
+            [blood_bin, "tokenize", f"{blood_model}/tokenizer.json", "--file", str(path)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+        )
+        return [int(x) for x in p.stdout.strip().split(",") if x.strip()]
+
+    if out_txt.is_file() and out_ids.is_file():
+        chosen_ids = tok_blood_file(out_txt)
+        saved_ids = [int(x) for x in out_ids.read_text(encoding="utf-8").strip().split(",") if x.strip()]
+        if len(chosen_ids) == target_tokens and chosen_ids == saved_ids:
+            p_l = subprocess.run(
+                [llama_tok, "-m", llama_gguf, "--ids", "-f", str(out_txt)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            )
+            llama_ids = [int(x) for x in re.findall(r"\d+", p_l.stdout)]
+            if llama_ids == chosen_ids:
+                print(f"[verify] Prompt {out_txt.name}: exact 100% Blood == llama.cpp token-ID match ({len(chosen_ids)} tokens)", flush=True)
+                return chosen_ids
+
     raw = Path(WIKI_RAW).read_text(encoding="utf-8")
     # Binary search character prefix length to hit target_tokens via Blood tokenizer
     lo, hi = target_tokens, min(len(raw), target_tokens * 12)
@@ -521,12 +541,7 @@ def build_exact_prompt(target_tokens: int, out_txt: Path, out_ids: Path, blood_b
     def tok_blood(text: str) -> list[int]:
         tmp = out_txt.with_suffix(".tmp.txt")
         tmp.write_text(text, encoding="utf-8")
-        p = subprocess.run(
-            [blood_bin, "tokenize", f"{blood_model}/tokenizer.json", "--file", str(tmp)],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
-        )
-        s = p.stdout.strip()
-        return [int(x) for x in s.split(",") if x.strip()]
+        return tok_blood_file(tmp)
 
     while lo < hi:
         mid = (lo + hi) // 2
@@ -648,47 +663,95 @@ def cmd_sustained(args: argparse.Namespace) -> int:
         ]
         configs.append(("blood_a_2560mb", "blood", b25_cmd, env))
 
-    runs_by_cfg: dict[str, list[dict[str, Any]]] = {c[0]: [] for c in configs}
+    out_path = Path(args.out_json)
     all_runs: list[dict[str, Any]] = []
+    if args.resume and out_path.is_file():
+        prev = json.loads(out_path.read_text(encoding="utf-8"))
+        all_runs = prev.get("runs", [])
 
-    # Round 0 = prime, Rounds 1..repeats = warm interleaved (reverse order on even rounds)
-    for rnd in range(0, args.repeats + 1):
+    blood_globs = [f"{args.blood_model}/*.safetensors"]
+    llama_globs = [args.llama_gguf]
+
+    def save_checkpoint():
+        ordered_names: list[str] = []
+        for r in all_runs:
+            cn = r.get("config")
+            if cn and cn not in ordered_names:
+                ordered_names.append(cn)
+        for c in configs:
+            if c[0] not in ordered_names:
+                ordered_names.append(c[0])
+        runs_by_cfg: dict[str, list[dict[str, Any]]] = {cn: [] for cn in ordered_names}
+        for r in all_runs:
+            cn = r.get("config")
+            if cn in runs_by_cfg:
+                runs_by_cfg[cn].append(r)
+        summary: dict[str, Any] = {}
+        for cfg_name in ordered_names:
+            rs = runs_by_cfg[cfg_name]
+            if not rs:
+                continue
+            warm = [x for x in rs if x["round"] != "prime"] or rs
+            max_rss_b = max(x["peak_rss_bytes"] for x in rs)
+            summary[cfg_name] = {
+                "total_trials": len(rs),
+                "warm_trials": len(warm),
+                "actual_gen_tokens": [x.get("decode_toks", -1) for x in rs],
+                "early_eos_any": any(x["early_eos"] for x in rs),
+                "median_warm_ttft_ms": statistics.median([x["warm_ttft_ms"] for x in warm]),
+                "median_warm_prefill_tps": statistics.median([x["prefill_tps"] for x in warm]),
+                "median_warm_decode_tps": statistics.median([x["decode_tps"] for x in warm]),
+                "median_warm_wall_ms": statistics.median([x["wall_ms"] for x in warm]),
+                "max_peak_rss_bytes": max_rss_b,
+                "max_peak_rss_mib": max_rss_b / (1024.0 * 1024.0),
+                "within_12gb_bytes": max_rss_b <= RAM_LIMIT_BYTES,
+                "max_swap_mib": max(x["vm_swap_peak_mib"] for x in rs),
+                "median_warm_proc_read_gb": statistics.median([x["proc_read_gb"] for x in warm]),
+                "median_warm_hit_pct": statistics.median([x.get("lru_hit_pct", -1.0) for x in warm]),
+            }
+        payload = {
+            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "llama_sha": llama_sha,
+            "threads": args.threads,
+            "prompt_tokens": args.prompt_tokens,
+            "max_tokens": args.max_tokens,
+            "ctx": ctx,
+            "blood_12g_mb": args.blood_12g_mb,
+            "prefill_batch": args.prefill_batch,
+            "prefill_mode": args.prefill_mode,
+            "evict_other_engine_cache": True,
+            "prompt_txt": str(prompt_txt),
+            "prompt_ids_file": str(prompt_ids_file),
+            "prompt_token_count_verified": len(token_ids),
+            "summary": summary,
+            "runs": all_runs,
+        }
+        out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return summary
+
+    # Round 0 = prime, Rounds 1..repeats = warm interleaved (reverse order on odd rounds)
+    r_start = args.round_start
+    r_end = args.repeats if args.round_end < 0 else args.round_end
+    for rnd in range(r_start, r_end + 1):
         order = configs if (rnd % 2 == 0) else list(reversed(configs))
         tag = "prime" if rnd == 0 else f"warm{rnd}"
         for cfg_name, eng, cmd, cenv in order:
+            # Evict ONLY the inactive engine's 19 GB model file so two 19 GB models don't cross-pollute a 15 GiB host!
+            other_globs = llama_globs if eng == "blood" else blood_globs
             r = run_case_exact(
                 f"sustained/{args.prompt_tokens}p_{args.max_tokens}g/{tag}/{cfg_name}",
-                eng, cmd, env=cenv,
+                eng, cmd, env=cenv, evict_globs=other_globs,
             )
             if not r["ok"]:
+                save_checkpoint()
                 return 1
             r["round"] = tag
             r["config"] = cfg_name
             r["early_eos"] = r.get("decode_toks", 0) < args.max_tokens
-            runs_by_cfg[cfg_name].append(r)
             all_runs.append(r)
+            save_checkpoint()
 
-    summary: dict[str, Any] = {}
-    for cfg_name, _, _, _ in configs:
-        rs = runs_by_cfg[cfg_name]
-        warm = [x for x in rs if x["round"] != "prime"] or rs
-        max_rss_b = max(x["peak_rss_bytes"] for x in rs)
-        summary[cfg_name] = {
-            "warm_trials": len(warm),
-            "actual_gen_tokens": [x.get("decode_toks", -1) for x in rs],
-            "early_eos_any": any(x["early_eos"] for x in rs),
-            "median_warm_ttft_ms": statistics.median([x["warm_ttft_ms"] for x in warm]),
-            "median_warm_prefill_tps": statistics.median([x["prefill_tps"] for x in warm]),
-            "median_warm_decode_tps": statistics.median([x["decode_tps"] for x in warm]),
-            "median_warm_wall_ms": statistics.median([x["wall_ms"] for x in warm]),
-            "max_peak_rss_bytes": max_rss_b,
-            "max_peak_rss_mib": max_rss_b / (1024.0 * 1024.0),
-            "within_12gb_bytes": max_rss_b <= RAM_LIMIT_BYTES,
-            "max_swap_mib": max(x["vm_swap_peak_mib"] for x in rs),
-            "median_warm_proc_read_gb": statistics.median([x["proc_read_gb"] for x in warm]),
-            "median_warm_hit_pct": statistics.median([x.get("lru_hit_pct", -1.0) for x in warm]),
-        }
-
+    summary = save_checkpoint()
     print(f"\n=== SUSTAINED H2H SUMMARY ({args.prompt_tokens}p + {args.max_tokens}g, ctx={ctx}, threads={args.threads}) ===", flush=True)
     for cfg_name, s in summary.items():
         print(
@@ -699,24 +762,6 @@ def cmd_sustained(args: argparse.Namespace) -> int:
             f"Swap={s['max_swap_mib']:5.1f} MiB | physRead={s['median_warm_proc_read_gb']:5.2f} GB",
             flush=True,
         )
-
-    payload = {
-        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "llama_sha": llama_sha,
-        "threads": args.threads,
-        "prompt_tokens": args.prompt_tokens,
-        "max_tokens": args.max_tokens,
-        "ctx": ctx,
-        "blood_12g_mb": args.blood_12g_mb,
-        "prefill_batch": args.prefill_batch,
-        "prefill_mode": args.prefill_mode,
-        "prompt_txt": str(prompt_txt),
-        "prompt_ids_file": str(prompt_ids_file),
-        "prompt_token_count_verified": len(token_ids),
-        "summary": summary,
-        "runs": all_runs,
-    }
-    Path(args.out_json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
     print(f"\nSaved sustained H2H JSON to {args.out_json}", flush=True)
     return 0
 
@@ -774,6 +819,9 @@ def main() -> int:
     p_sus.add_argument("--prefill-mode", default="both")
     p_sus.add_argument("--engines", default="llama,blood_12g,blood_2.5g")
     p_sus.add_argument("--repeats", type=int, default=2)
+    p_sus.add_argument("--round-start", type=int, default=0)
+    p_sus.add_argument("--round-end", type=int, default=-1)
+    p_sus.add_argument("--resume", action="store_true")
     p_sus.set_defaults(func=cmd_sustained)
 
     args = ap.parse_args()

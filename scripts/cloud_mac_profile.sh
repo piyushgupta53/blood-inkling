@@ -9,7 +9,7 @@
 # What it does automatically:
 #   1. Captures exact Apple Silicon hardware & memory specs + host STREAM Read BW.
 #   2. Installs Bloodlang v0.0.27 (SHA-256 verified) if not already installed.
-#   3. Runs `blood check`, all 32/32 unit tests (incl. @budget zero-alloc proof),
+#   3. Runs `blood check`, all 33/33 unit tests (incl. @budget zero-alloc proof),
 #      verifies 0 `unwired_export` lint warnings, and enforces 29/29 strict PyTorch parity.
 #   4. Builds native ARM64 release binary (2-stage PGO enabled by default!).
 #   5. Audits emitted ARM64 NEON machine instructions (`sdot`, `usdot`, `tbl`, `fmla`).
@@ -19,9 +19,11 @@
 #      `--repeats` (1 prime + R warm trials), `--threads`, `--ctx`, greedy sampling
 #      (`temp=0.0`), and stopping rules, measuring actual wall time, TTFT, throughput,
 #      `/usr/bin/time -l` peak RSS / faults, and before/after `sysctl vm.swapusage`:
-#        - High-Memory Blood Config A (`--preset quality --expert-io mmap --prefill-batch 128`, RAM >= 24 GB)
-#        - Low-Memory Blood Config A  (`--preset quality --expert-io lru --expert-cache-mb 2560 --cache-policy class-lru`)
-#        - Low-Memory Blood Config B  (`--preset low-mem --expert-io lru --expert-cache-mb 2560 --cache-policy class-lru`)
+#        - High-Memory Blood Config A (`--preset quality --expert-io mmap`, RAM >= 24 GB)
+#        - Fast DRAM-Cached Blood Config A (`10 GiB ClassLRU`, RAM >= 24 GB)
+#        - Target <=12 GB Blood Config A (`8.0 GiB` short-ctx / `6.75 GiB` long-ctx `ClassLRU`, RAM >= 16 GB)
+#        - Low-Memory Blood Config A  (`2.5 GiB ClassLRU`, 8 GB Mac class)
+#        - Low-Memory Blood Config B  (`2.5 GiB ClassLRU`, 8 GB Mac class)
 #        - Optional `--compare-llama`: builds pinned mainline `llama.cpp`, verifies exact
 #          prompt token-ID equality via `llama-tokenize`, runs matched `llama-completion -ngl 0`
 #          end-to-end repeats, plus supplementary `llama-bench` CPU (`-ngl 0`) & Metal (`-ngl 99`).
@@ -49,6 +51,7 @@ USE_PGO=1
 RUN_SAMPLE_PROFILE=1
 MAX_TOKENS=64
 CTX=1024
+PREFILL_BATCH=512
 REPEATS=3
 REQUESTED_THREADS="${BLOOD_THREADS:-}"
 
@@ -65,6 +68,7 @@ Usage: ./scripts/cloud_mac_profile.sh [options]
   --model-dir DIR           Use an already-downloaded checkpoint directory
   --threads N               Explicit worker thread count for both Blood (BLOOD_THREADS) and llama.cpp (-t/-tb) (default: P-cores)
   --ctx N                   Context length for matched runs (default: 1024)
+  --prefill-batch N         Blood coalesced prefill batch size (default: 512, matching llama.cpp -ub 512)
   --max-tokens N            Decode tokens for ALL real-checkpoint runs (default: 64)
   --repeats N               Warm repeats per configuration after 1 priming run (default: 3)
   --no-pgo                  Skip 2-stage PGO build (faster compile)
@@ -90,6 +94,7 @@ while [[ $# -gt 0 ]]; do
         --model-dir)      MODEL_DIR="$2"; shift 2 ;;
         --threads)        REQUESTED_THREADS="$2"; shift 2 ;;
         --ctx)            CTX="$2"; shift 2 ;;
+        --prefill-batch)  PREFILL_BATCH="$2"; shift 2 ;;
         --max-tokens)     MAX_TOKENS="$2"; shift 2 ;;
         --repeats)        REPEATS="$2"; shift 2 ;;
         --no-pgo)         USE_PGO=0; shift ;;
@@ -170,7 +175,7 @@ echo "Bloodlang  : ${BLOOD_VER_STR}"
 # 3. Quality Gate + Release Build (PGO by default)
 # ----------------------------------------------------------------------------
 echo ""
-echo "[1/6] Running quality gate (blood check, 32/32 blood test, lint unwired check)..."
+echo "[1/6] Running quality gate (blood check, 33/33 blood test, lint unwired check)..."
 blood check
 TEST_OUT="$(blood test 2>&1)"
 echo "$TEST_OUT"
@@ -419,8 +424,32 @@ if [[ -n "$MODEL_DIR" && -f "${MODEL_DIR}/config.json" ]]; then
         for r in $(seq 0 "$REPEATS"); do
             label="prime"
             if [[ "$r" -gt 0 ]]; then label="warm ${r}/${REPEATS}"; fi
-            run_measured_section "6A.${r}. Blood Config A High-Mem (--preset quality --expert-io mmap --prefill-batch 128, ${label})" \
-                ./target/inkling run --model "$MODEL_DIR" --preset quality --expert-io mmap --expert-cache-mb 0 --prefill-batch 128 \
+            run_measured_section "6A.${r}. Blood Config A High-Mem (--preset quality --expert-io mmap --prefill-batch ${PREFILL_BATCH}, ${label})" \
+                ./target/inkling run --model "$MODEL_DIR" --preset quality --expert-io mmap --expert-cache-mb 0 --prefill-batch "$PREFILL_BATCH" --prefill-mode both \
+                    --token-ids-file "$TOKEN_IDS_FILE" --max-tokens "$MAX_TOKENS" --passes 3 --temp 0.0
+        done
+
+        # 6A2. Fast DRAM-Cached Blood Config A (`10 GiB ClassLRU`, >= 24 GB Mac) — 1 prime + REPEATS warm
+        for r in $(seq 0 "$REPEATS"); do
+            label="prime"
+            if [[ "$r" -gt 0 ]]; then label="warm ${r}/${REPEATS}"; fi
+            run_measured_section "6A2.${r}. Blood Config A 10 GiB ClassLRU (--preset quality --expert-io lru --expert-cache-mb 10240 --cache-policy class-lru --prefill-batch ${PREFILL_BATCH}, ${label})" \
+                ./target/inkling run --model "$MODEL_DIR" --preset quality --expert-io lru --expert-cache-mb 10240 --cache-policy class-lru --prefill-batch "$PREFILL_BATCH" --prefill-mode both \
+                    --token-ids-file "$TOKEN_IDS_FILE" --max-tokens "$MAX_TOKENS" --passes 3 --temp 0.0
+        done
+    fi
+
+    # 6B0. Target <=12 GB RAM Blood Config A (`6.75 GiB` strict <=12 GB across 128..1280 tok, or `8.0 GiB` on short ctx)
+    if [[ "$RAM_GB" -ge 15 ]]; then
+        BUDGET_12G_MB=6912
+        if [[ $((PROMPT_TOK_COUNT + MAX_TOKENS)) -le 256 ]]; then
+            BUDGET_12G_MB=8192
+        fi
+        for r in $(seq 0 "$REPEATS"); do
+            label="prime"
+            if [[ "$r" -gt 0 ]]; then label="warm ${r}/${REPEATS}"; fi
+            run_measured_section "6B0.${r}. Blood Config A <=12 GB Target (--preset quality --expert-io lru --expert-cache-mb ${BUDGET_12G_MB} --cache-policy class-lru --prefill-batch ${PREFILL_BATCH}, ${label})" \
+                ./target/inkling run --model "$MODEL_DIR" --preset quality --expert-io lru --expert-cache-mb "$BUDGET_12G_MB" --cache-policy class-lru --prefill-batch "$PREFILL_BATCH" --prefill-mode both \
                     --token-ids-file "$TOKEN_IDS_FILE" --max-tokens "$MAX_TOKENS" --passes 3 --temp 0.0
         done
     fi
@@ -429,8 +458,8 @@ if [[ -n "$MODEL_DIR" && -f "${MODEL_DIR}/config.json" ]]; then
     for r in $(seq 0 "$REPEATS"); do
         label="prime"
         if [[ "$r" -gt 0 ]]; then label="warm ${r}/${REPEATS}"; fi
-        run_measured_section "6B.${r}. Blood Config A Low-Mem (--preset quality --expert-io lru --expert-cache-mb 2560 --cache-policy class-lru, ${label})" \
-            ./target/inkling run --model "$MODEL_DIR" --preset quality --expert-io lru --expert-cache-mb 2560 --cache-policy class-lru --prefill-batch 128 \
+        run_measured_section "6B.${r}. Blood Config A Low-Mem (--preset quality --expert-io lru --expert-cache-mb 2560 --cache-policy class-lru --prefill-batch ${PREFILL_BATCH}, ${label})" \
+            ./target/inkling run --model "$MODEL_DIR" --preset quality --expert-io lru --expert-cache-mb 2560 --cache-policy class-lru --prefill-batch "$PREFILL_BATCH" --prefill-mode both \
                 --token-ids-file "$TOKEN_IDS_FILE" --max-tokens "$MAX_TOKENS" --passes 3 --temp 0.0
     done
 
@@ -438,8 +467,8 @@ if [[ -n "$MODEL_DIR" && -f "${MODEL_DIR}/config.json" ]]; then
     for r in $(seq 0 "$REPEATS"); do
         label="prime"
         if [[ "$r" -gt 0 ]]; then label="warm ${r}/${REPEATS}"; fi
-        run_measured_section "6C.${r}. Blood Config B Low-Mem (--preset low-mem --expert-io lru --expert-cache-mb 2560 --cache-policy class-lru, ${label})" \
-            ./target/inkling run --model "$MODEL_DIR" --preset low-mem --expert-io lru --expert-cache-mb 2560 --cache-policy class-lru --prefill-batch 128 \
+        run_measured_section "6C.${r}. Blood Config B Low-Mem (--preset low-mem --expert-io lru --expert-cache-mb 2560 --cache-policy class-lru --prefill-batch ${PREFILL_BATCH}, ${label})" \
+            ./target/inkling run --model "$MODEL_DIR" --preset low-mem --expert-io lru --expert-cache-mb 2560 --cache-policy class-lru --prefill-batch "$PREFILL_BATCH" --prefill-mode both \
                 --token-ids-file "$TOKEN_IDS_FILE" --max-tokens "$MAX_TOKENS" --passes 3 --temp 0.0
     done
 
@@ -470,11 +499,11 @@ if [[ -n "$MODEL_DIR" && -f "${MODEL_DIR}/config.json" ]]; then
         echo "[6/6] Running dedicated profiling pass (--profile + macOS sample, separate from timed runs)..."
         if [[ "$RAM_GB" -ge 24 ]]; then
             run_measured_section "8A. Component Profile (Separate Run) — Blood Config A High-Mem mmap (--profile)" \
-                ./target/inkling run --model "$MODEL_DIR" --preset quality --expert-io mmap --expert-cache-mb 0 --prefill-batch 128 \
+                ./target/inkling run --model "$MODEL_DIR" --preset quality --expert-io mmap --expert-cache-mb 0 --prefill-batch "$PREFILL_BATCH" --prefill-mode both \
                     --token-ids-file "$TOKEN_IDS_FILE" --max-tokens "$MAX_TOKENS" --passes 3 --temp 0.0 --profile
         fi
         run_measured_section "8B. Component Profile (Separate Run) — Blood Config A 2.5 GiB ClassLRU (--profile)" \
-            ./target/inkling run --model "$MODEL_DIR" --preset quality --expert-io lru --expert-cache-mb 2560 --cache-policy class-lru --prefill-batch 128 \
+            ./target/inkling run --model "$MODEL_DIR" --preset quality --expert-io lru --expert-cache-mb 2560 --cache-policy class-lru --prefill-batch "$PREFILL_BATCH" --prefill-mode both \
                 --token-ids-file "$TOKEN_IDS_FILE" --max-tokens "$MAX_TOKENS" --passes 3 --temp 0.0 --profile
 
         if [[ "$(uname -s)" == "Darwin" ]] && command -v sample >/dev/null 2>&1; then
