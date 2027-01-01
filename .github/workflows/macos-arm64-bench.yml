@@ -182,44 +182,61 @@ jobs:
             } | tee -a "$REPORT"
           fi
 
-      - name: Repeated Same-Host Interleaved A/B (base SHA vs HEAD on identical Apple Silicon runner)
+      - name: Repeated Same-Host Interleaved A/B or Bisect (comma-separated base SHAs vs HEAD on identical Apple Silicon runner)
         if: github.event_name == 'workflow_dispatch' && inputs.same_host_ab_sha != ''
         env:
-          BASE_SHA: ${{ inputs.same_host_ab_sha }}
+          BASE_SHAS: ${{ inputs.same_host_ab_sha }}
         run: |
-          echo "=== Building base commit ${BASE_SHA} in detached worktree on SAME host ==="
+          echo "=== Building revisions [${BASE_SHAS}] + HEAD on SAME host ==="
           git fetch --depth 50 origin main || git fetch origin
-          git worktree add --detach /tmp/wt_base "$BASE_SHA"
-          (cd /tmp/wt_base && chmod +x build_macos.sh && ./build_macos.sh native)
-          cp /tmp/wt_base/target/inkling /tmp/inkling_base
-          git worktree remove --force /tmp/wt_base
+          HEAD_SHORT="$(git rev-parse --short HEAD)"
+          REVS=()
+          BINS=()
+          IFS=',' read -ra SHA_ARR <<< "$BASE_SHAS"
+          for sha in "${SHA_ARR[@]}"; do
+            sha="$(printf '%s' "$sha" | tr -d ' ')"
+            [[ -z "$sha" ]] && continue
+            echo ">>> Building ${sha}..."
+            rm -rf "/tmp/wt_${sha}"
+            git worktree add --detach "/tmp/wt_${sha}" "$sha"
+            (cd "/tmp/wt_${sha}" && chmod +x build_macos.sh && ./build_macos.sh native)
+            cp "/tmp/wt_${sha}/target/inkling" "/tmp/inkling_${sha}"
+            git worktree remove --force "/tmp/wt_${sha}"
+            REVS+=("$sha")
+            BINS+=("/tmp/inkling_${sha}")
+          done
+          REVS+=("HEAD_${HEAD_SHORT}")
+          BINS+=("./target/inkling")
+          N_REVS="${#REVS[@]}"
           REPORT="reports/github_macos_arm64_report.txt"
           {
             echo ""
-            echo "=== SAME-HOST INTERLEAVED A/B: BASE=${BASE_SHA} vs HEAD=$(git rev-parse --short HEAD) (3 rounds) ==="
+            echo "=== SAME-HOST INTERLEAVED BISECT/AB: ${REVS[*]} (3 rounds) ==="
             for round in 1 2 3; do
-              if [[ $((round % 2)) -eq 1 ]]; then
-                ORDER="base head"
-              else
-                ORDER="head base"
-              fi
-              for who in $ORDER; do
-                if [[ "$who" == "base" ]]; then
-                  BIN="/tmp/inkling_base"
-                  TAG="BASE(${BASE_SHA})"
+              echo ""
+              echo ">>> Round ${round} host DRAM baseline:"
+              ./target/inkling bench dram | grep -E "STREAM Read" || true
+              for k in $(seq 0 $((N_REVS - 1))); do
+                if [[ $((round % 2)) -eq 1 ]]; then
+                  idx="$k"
                 else
-                  BIN="./target/inkling"
-                  TAG="HEAD($(git rev-parse --short HEAD))"
+                  idx="$((N_REVS - 1 - k))"
                 fi
-                echo ""
-                echo "--- Round ${round} | ${TAG} | mini4q4 ---"
-                "$BIN" bench mini4q4 | grep -E "STREAM Read|Decode 1-tok|Profile 4-tok|MoE Experts:|Attn Projs:|LM Head:|MessageGate:|Attn Core:|ShortConvs:"
-                echo "--- Round ${round} | ${TAG} | stream ---"
-                "$BIN" bench stream | grep -E "SSD-Stream 1-tok"
+                rev="${REVS[$idx]}"
+                bin="${BINS[$idx]}"
+                echo "--- Round ${round} | ${rev} | stream ---"
+                "$bin" bench stream | grep -E "SSD-Stream 1-tok"
+                if [[ "$N_REVS" -le 2 ]]; then
+                  echo "--- Round ${round} | ${rev} | mini4q4 ---"
+                  "$bin" bench mini4q4 | grep -E "STREAM Read|Decode 1-tok, n=12|Profile 4-tok|MoE Experts:|Attn Projs:|LM Head:|MessageGate:|Attn Core:|ShortConvs:"
+                fi
               done
             done
           } | tee -a "$REPORT"
-          rm -f /tmp/inkling_base
+          for sha in "${SHA_ARR[@]}"; do
+            sha="$(printf '%s' "$sha" | tr -d ' ')"
+            rm -f "/tmp/inkling_${sha}"
+          done
 
       - name: Publish Markdown summary to GitHub Step Summary
         if: always()
