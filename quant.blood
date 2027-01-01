@@ -217,6 +217,7 @@ pub struct MoeBalancedScratch {
     pub ae16_all: Vec<i16>
     pub ao16_all: Vec<i16>
     pub asc_all: Vec<f32>
+    pub dec_outs: Vec<Vec<f32>>
 }
 
 pub fn MoeBalancedScratch.new(top_k: u64, inter: u64) -> MoeBalancedScratch {
@@ -229,6 +230,7 @@ pub fn MoeBalancedScratch.new(top_k: u64, inter: u64) -> MoeBalancedScratch {
         ae16_all: Vec.filled(top_k * half_i, 0i16),
         ao16_all: Vec.filled(top_k * half_i, 0i16),
         asc_all: Vec.filled(top_k * ng16, 0.0f32),
+        dec_outs: [],
     }
 }
 

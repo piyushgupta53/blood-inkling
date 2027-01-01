@@ -7178,6 +7178,47 @@ priv struct DecodeWorkerBucket {
 /// greedily schedules RAM-resident hits onto I/O-free / least-loaded threads. Each task computes
 /// into its own `out_e[0..hidden]` tagged with `wave_j` so final reduction runs in canonical
 /// `0..wave_len` top-k order (bit-for-bit invariant across cache states and worker counts).
+priv fn ensure_dec_out_pool(mut dec_outs: Vec<Vec<f32>>, wave_len: u64, hidden: u64) {
+    while dec_outs.len() < wave_len {
+        dec_outs.push(Vec.filled(hidden, 0.0f32))
+    }
+    for j in 0u64..wave_len {
+        if dec_outs[j].len() != hidden {
+            dec_outs[j] = Vec.filled(hidden, 0.0f32)
+        }
+    }
+}
+
+priv fn restore_dec_out_pool(mut buckets: Vec<DecodeWorkerBucket>, mut dec_outs: Vec<Vec<f32>>) {
+    for w in 0u64..buckets.len() {
+        for m in 0u64..buckets[w].misses.len() {
+            let wj: u64 = buckets[w].misses[m].wave_j
+            std.mem.swap(mut dec_outs[wj], mut buckets[w].misses[m].out_e)
+        }
+        for hi in 0u64..buckets[w].hits.len() {
+            let wj: u64 = buckets[w].hits[hi].wave_j
+            std.mem.swap(mut dec_outs[wj], mut buckets[w].hits[hi].out_e)
+        }
+    }
+}
+
+priv fn reduce_dec_outs_canonical(dec_outs: [Vec<f32>], wave_len: u64, hidden: u64, mut out: [f32]) {
+    for j in 0u64..wave_len {
+        let src = dec_outs[j].view_of()
+        let d: u64 = 0
+        while d + 8 <= hidden {
+            let ov = std.simd.f32x8.load_slice(out, d)
+            let sv = std.simd.f32x8.load_slice(src, d)
+            std.simd.f32x8.store_slice(ov + sv, mut out, d)
+            d += 8
+        }
+        while d < hidden {
+            out[d] += src[d]
+            d += 1
+        }
+    }
+}
+
 priv fn build_decode_worker_buckets(
     mut prep_jobs: Vec<inkling.cache.WaveMissJob>,
     prep_is_hit: [bool],
@@ -7188,7 +7229,9 @@ priv fn build_decode_worker_buckets(
     wave_len: u64,
     hidden: u64,
     n_threads: u64,
+    mut dec_outs: Vec<Vec<f32>>,
 ) -> Vec<DecodeWorkerBucket> {
+    ensure_dec_out_pool(mut dec_outs, wave_len, hidden)
     let n_workers: u64 = if n_threads < wave_len { n_threads } else { wave_len }
     let buckets: Vec<DecodeWorkerBucket> = Vec.with_capacity<DecodeWorkerBucket>(n_workers)
     for _ in 0u64..n_workers {
@@ -7219,9 +7262,11 @@ priv fn build_decode_worker_buckets(
         let w: u64 = k % n_workers
         let empty_j = inkling.cache.WaveMissJob.empty()
         std.mem.swap(mut empty_j, mut prep_jobs[k])
+        let obuf: Vec<f32> = []
+        std.mem.swap(mut obuf, mut dec_outs[wj])
         buckets[w].misses.push(DecodeMissTask {
             wave_j: wj, orig_job_idx: k, job: empty_j, g13, g2, wt,
-            out_e: Vec.filled(hidden, 0.0f32),
+            out_e: obuf,
         })
         load[w] += 3
     }
@@ -7235,9 +7280,11 @@ priv fn build_decode_worker_buckets(
                     best_w = w
                 }
             }
+            let obuf: Vec<f32> = []
+            std.mem.swap(mut obuf, mut dec_outs[j])
             buckets[best_w].hits.push(DecodeHitTask {
                 wave_j: j, slot_id: slot_ids[j], g13: g13_arr[j], g2: g2_arr[j], wt: wts_arr[j],
-                out_e: Vec.filled(hidden, 0.0f32),
+                out_e: obuf,
             })
             load[best_w] += 1
         }
@@ -7518,7 +7565,7 @@ pub fn moe_experts_token_streamed_ex(
             let buckets = build_decode_worker_buckets(
                 mut prep.jobs, prep.is_hit.view_of(), slot_ids[0..wave_len],
                 g13_arr[0..wave_len], g2_arr[0..wave_len], wts_arr[0..wave_len],
-                wave_len, hidden, n_threads,
+                wave_len, hidden, n_threads, mut bal.dec_outs,
             )
             let shard_p: str = prep.shard_path.clone()
             let slots_v = lru.slots.view_of()
@@ -7596,6 +7643,7 @@ pub fn moe_experts_token_streamed_ex(
                     std.mem.swap(mut prep.jobs[orig_k], mut buckets[w].misses[m].job)
                 }
             }
+            restore_dec_out_pool(mut buckets, mut bal.dec_outs)
             try {
                 lru.commit_wave_pinned(mut prep.jobs, prep.is_mxfp8)?
             } catch {
@@ -7604,22 +7652,7 @@ pub fn moe_experts_token_streamed_ex(
                     fail e
                 }
             }
-            // Reduce in exact canonical `0..wave_len` top-k order (bit-exact across cache residency & worker counts!).
-            let ordered_outs: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(wave_len)
-            for _ in 0u64..wave_len { ordered_outs.push([]) }
-            for w in 0u64..buckets.len() {
-                for m in 0u64..buckets[w].misses.len() {
-                    let wj: u64 = buckets[w].misses[m].wave_j
-                    std.mem.swap(mut ordered_outs[wj], mut buckets[w].misses[m].out_e)
-                }
-                for hi in 0u64..buckets[w].hits.len() {
-                    let wj: u64 = buckets[w].hits[hi].wave_j
-                    std.mem.swap(mut ordered_outs[wj], mut buckets[w].hits[hi].out_e)
-                }
-            }
-            for j in 0u64..wave_len {
-                for d in 0u64..hidden { out[d] += ordered_outs[j][d] }
-            }
+            reduce_dec_outs_canonical(bal.dec_outs.view_of(), wave_len, hidden, mut out)
         } else {
             // Single-threaded or duplicate-miss fallback: load misses then dispatch wave.
             let workers: u64 = if n_threads < 4 { 4 } else { n_threads }
@@ -7791,7 +7824,7 @@ pub fn moe_experts_token_streamed_timed_ex(
             let buckets = build_decode_worker_buckets(
                 mut prep.jobs, prep.is_hit.view_of(), slot_ids[0..wave_len],
                 g13_arr[0..wave_len], g2_arr[0..wave_len], wts_arr[0..wave_len],
-                wave_len, hidden, n_threads,
+                wave_len, hidden, n_threads, mut bal.dec_outs,
             )
             let shard_p: str = prep.shard_path.clone()
             let slots_v = lru.slots.view_of()
@@ -7883,6 +7916,7 @@ pub fn moe_experts_token_streamed_timed_ex(
                     std.mem.swap(mut prep.jobs[orig_k], mut buckets[w].misses[m].job)
                 }
             }
+            restore_dec_out_pool(mut buckets, mut bal.dec_outs)
             try {
                 lru.commit_wave_pinned(mut prep.jobs, prep.is_mxfp8)?
             } catch {
@@ -7891,21 +7925,7 @@ pub fn moe_experts_token_streamed_timed_ex(
                     fail e
                 }
             }
-            let ordered_outs: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(wave_len)
-            for _ in 0u64..wave_len { ordered_outs.push([]) }
-            for w in 0u64..buckets.len() {
-                for m in 0u64..buckets[w].misses.len() {
-                    let wj: u64 = buckets[w].misses[m].wave_j
-                    std.mem.swap(mut ordered_outs[wj], mut buckets[w].misses[m].out_e)
-                }
-                for hi in 0u64..buckets[w].hits.len() {
-                    let wj: u64 = buckets[w].hits[hi].wave_j
-                    std.mem.swap(mut ordered_outs[wj], mut buckets[w].hits[hi].out_e)
-                }
-            }
-            for j in 0u64..wave_len {
-                for d in 0u64..hidden { out[d] += ordered_outs[j][d] }
-            }
+            reduce_dec_outs_canonical(bal.dec_outs.view_of(), wave_len, hidden, mut out)
             let wave_wall: u64 = std.sys.Clock.now() - tio0
             let max_io: u64 = 0
             let max_comp: u64 = 0
