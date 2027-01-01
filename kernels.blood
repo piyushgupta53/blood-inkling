@@ -10478,14 +10478,29 @@ pub fn moe_experts_coalesced_batch_streamed_timed_fd(
                 buckets[j % n_workers].hits.push(PrefillHitTask { expert_id: e, slot_id: wave_slots[j], g13, g2 })
             }
             let slots_v = lru.slots.view_of()
-            dispatch_prefill_hits_parallel(
-                lay, mmap_bytes, slots_v, off_s, rt_s, rw_s, xs,
-                xe16_s, xo16_s, xe8_s, xo8_s, xs_s,
-                tables, hidden, inter, total_out, gate_cap, up_cap,
-                fast_sdot, use_arm_sdot, fast_math, use_4row, mut buckets,
-            )
-            for w in 0u64..n_workers {
-                add_slice_f32_simd(buckets[w].ws.w_out.view_of(), mut out, total_out)
+            if n_workers == 1 {
+                let ws_l = inkling.quant.PrefillWorkerScratch.empty()
+                std.mem.swap(mut ws_l, mut buckets[0].ws)
+                for i in 0u64..total_out { ws_l.w_out[i] = out[i] }
+                let _ = run_prefill_bucket_hits(
+                    lay, mmap_bytes, slots_v, off_s, rt_s, rw_s, xs,
+                    xe16_s, xo16_s, xe8_s, xo8_s, xs_s,
+                    tables, hidden, inter, gate_cap, up_cap,
+                    fast_sdot, use_arm_sdot, fast_math, use_4row,
+                    buckets[0].hits.view_of(), mut ws_l,
+                )
+                for i in 0u64..total_out { out[i] = ws_l.w_out[i] }
+                std.mem.swap(mut buckets[0].ws, mut ws_l)
+            } else {
+                dispatch_prefill_hits_parallel(
+                    lay, mmap_bytes, slots_v, off_s, rt_s, rw_s, xs,
+                    xe16_s, xo16_s, xe8_s, xo8_s, xs_s,
+                    tables, hidden, inter, total_out, gate_cap, up_cap,
+                    fast_sdot, use_arm_sdot, fast_math, use_4row, mut buckets,
+                )
+                for w in 0u64..n_workers {
+                    add_slice_f32_simd(buckets[w].ws.w_out.view_of(), mut out, total_out)
+                }
             }
             let comp_dt: u64 = std.sys.Clock.now() - tc0
             wall_ns += io_dt + comp_dt
@@ -13967,10 +13982,10 @@ test "prefill 4-row and overlapped modes match base across AVX2 ARM64 NVFP4 MXFP
             let lru_4 = inkling.cache.ExpertLruCache.with_budget_bytes(budget, 8)
             let lru_o = inkling.cache.ExpertLruCache.with_budget_bytes(budget, 8)
             let lru_bo = inkling.cache.ExpertLruCache.with_budget_bytes(budget, 8)
-            lru_b.policy = inkling.config.ExpertCachePolicy.ClassLru
-            lru_4.policy = inkling.config.ExpertCachePolicy.ClassLru
-            lru_o.policy = inkling.config.ExpertCachePolicy.ClassLru
-            lru_bo.policy = inkling.config.ExpertCachePolicy.ClassLru
+            lru_b.configure_policy(inkling.config.ExpertCachePolicy.ClassLru, 2, n_exp)
+            lru_4.configure_policy(inkling.config.ExpertCachePolicy.ClassLru, 2, n_exp)
+            lru_o.configure_policy(inkling.config.ExpertCachePolicy.ClassLru, 2, n_exp)
+            lru_bo.configure_policy(inkling.config.ExpertCachePolicy.ClassLru, 2, n_exp)
             let out_base: Vec<f32> = Vec.filled(total_out, 0.0f32)
             let out_4row: Vec<f32> = Vec.filled(total_out, 0.0f32)
             let out_ov: Vec<f32> = Vec.filled(total_out, 0.0f32)
@@ -14011,6 +14026,7 @@ test "prefill 4-row and overlapped modes match base across AVX2 ARM64 NVFP4 MXFP
             assert tm_ov.overlapped_waves >= 2 && tm_bo.overlapped_waves >= 2
             assert tm_bo.wall_ns >= tm_bo.exposed_io_ns
             assert lru_bo.peak_allocated_bytes <= budget
+            assert lru_bo.freq_scores.len() == 2 * n_exp && lru_bo.freq_scores[0] > 0.0
             for s in 0u64..lru_bo.slots.len() { assert !lru_bo.slots[s].pinned }
             for i in 0u64..total_out {
                 // FourRow vs Base uses identical worker assignment + exact same SIMD group FMA order -> bit-exact!
@@ -14027,9 +14043,9 @@ test "prefill 4-row and overlapped modes match base across AVX2 ARM64 NVFP4 MXFP
         let lru_mb = inkling.cache.ExpertLruCache.with_budget_bytes(mx_budget, 8)
         let lru_m4 = inkling.cache.ExpertLruCache.with_budget_bytes(mx_budget, 8)
         let lru_mbo = inkling.cache.ExpertLruCache.with_budget_bytes(mx_budget, 8)
-        lru_mb.policy = inkling.config.ExpertCachePolicy.ClassLru
-        lru_m4.policy = inkling.config.ExpertCachePolicy.ClassLru
-        lru_mbo.policy = inkling.config.ExpertCachePolicy.ClassLru
+        lru_mb.configure_policy(inkling.config.ExpertCachePolicy.ClassLru, 2, n_exp)
+        lru_m4.configure_policy(inkling.config.ExpertCachePolicy.ClassLru, 2, n_exp)
+        lru_mbo.configure_policy(inkling.config.ExpertCachePolicy.ClassLru, 2, n_exp)
         let out_mb: Vec<f32> = Vec.filled(total_out, 0.0f32)
         let out_m4: Vec<f32> = Vec.filled(total_out, 0.0f32)
         let out_mbo: Vec<f32> = Vec.filled(total_out, 0.0f32)
@@ -14061,6 +14077,7 @@ test "prefill 4-row and overlapped modes match base across AVX2 ARM64 NVFP4 MXFP
         )?
         assert tm_mbo.overlapped_waves >= 2
         assert lru_mbo.peak_allocated_bytes <= mx_budget
+        assert lru_mbo.freq_scores.len() == 2 * n_exp && lru_mbo.freq_scores[n_exp] > 0.0
         for s in 0u64..lru_mbo.slots.len() { assert !lru_mbo.slots[s].pinned }
         for i in 0u64..total_out {
             assert std.f32.abs(out_m4[i] - out_mb[i]) < 1.0e-5

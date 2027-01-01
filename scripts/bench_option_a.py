@@ -463,38 +463,51 @@ def cmd_cache_sweep(args: argparse.Namespace) -> int:
                 return 1
             r["trial"] = label
             trials.append(r)
-        warm = trials[1:] if len(trials) > 1 else trials
+        warm = [x for x in trials if x["trial"] != "prime"]
+        prime_trials = [x for x in trials if x["trial"] == "prime"]
         max_rss_all = max(x["peak_rss_bytes"] for x in trials)
         max_swap_all = max(x["vm_swap_peak_mib"] for x in trials)
+        has_warm = len(warm) > 0
         results_by_budget[str(mb)] = {
             "budget_mb": mb,
             "budget_gib": mb / 1024.0,
             "trials": trials,
+            "prime_trials": len(prime_trials),
+            "warm_trials": len(warm),
+            "has_warm_trials": has_warm,
             "max_peak_rss_bytes_all_trials": max_rss_all,
             "max_peak_rss_mib_all_trials": max_rss_all / (1024.0 * 1024.0),
             "within_12gb_bytes": max_rss_all <= RAM_LIMIT_BYTES,
             "max_swap_mib_all_trials": max_swap_all,
             "zero_swap": max_swap_all == 0.0,
-            "median_warm_ttft_ms": statistics.median([x["warm_ttft_ms"] for x in warm]),
-            "median_warm_prefill_tps": statistics.median([x["prefill_tps"] for x in warm]),
-            "median_warm_decode_tps": statistics.median([x["decode_tps"] for x in warm]),
-            "median_warm_wall_ms": statistics.median([x["wall_ms"] for x in warm]),
-            "median_warm_hit_pct": statistics.median([x.get("lru_hit_pct", 0.0) for x in warm]),
-            "median_warm_proc_read_gb": statistics.median([x["proc_read_gb"] for x in warm]),
-            "median_warm_lru_disk_read_gb": statistics.median([x.get("lru_disk_read_gb", 0.0) for x in warm]),
+            "median_warm_ttft_ms": statistics.median([x["warm_ttft_ms"] for x in warm]) if has_warm else None,
+            "median_warm_prefill_tps": statistics.median([x["prefill_tps"] for x in warm]) if has_warm else None,
+            "median_warm_decode_tps": statistics.median([x["decode_tps"] for x in warm]) if has_warm else None,
+            "median_warm_wall_ms": statistics.median([x["wall_ms"] for x in warm]) if has_warm else None,
+            "median_warm_hit_pct": statistics.median([x.get("lru_hit_pct", 0.0) for x in warm]) if has_warm else None,
+            "median_warm_proc_read_gb": statistics.median([x["proc_read_gb"] for x in warm]) if has_warm else None,
+            "median_warm_lru_disk_read_gb": statistics.median([x.get("lru_disk_read_gb", 0.0) for x in warm]) if has_warm else None,
         }
 
     print("\n=== CACHE BUDGET SWEEP SUMMARY (Limit: 12,000,000,000 B = 11,444.09 MiB) ===", flush=True)
     for mb in budgets:
         s = results_by_budget[str(mb)]
-        print(
-            f"  {s['budget_gib']:5.2f} GiB ({mb:5d} MiB): maxRSS={s['max_peak_rss_bytes_all_trials']:14,d} B "
-            f"({s['max_peak_rss_mib_all_trials']:7.1f} MiB) <=12GB:{str(s['within_12gb_bytes']):5s} | "
-            f"Swap={s['max_swap_mib_all_trials']:4.1f} MiB | hit={s['median_warm_hit_pct']:5.1f}% | "
-            f"TTFT={s['median_warm_ttft_ms']:7.1f} ms | tg={s['median_warm_decode_tps']:5.2f} t/s | "
-            f"wall={s['median_warm_wall_ms']/1000:5.2f}s | physRead={s['median_warm_proc_read_gb']:5.2f} GB",
-            flush=True,
-        )
+        if s["has_warm_trials"]:
+            print(
+                f"  {s['budget_gib']:5.2f} GiB ({mb:5d} MiB): maxRSS={s['max_peak_rss_bytes_all_trials']:14,d} B "
+                f"({s['max_peak_rss_mib_all_trials']:7.1f} MiB) <=12GB:{str(s['within_12gb_bytes']):5s} | "
+                f"Swap={s['max_swap_mib_all_trials']:4.1f} MiB | hit={s['median_warm_hit_pct']:5.1f}% | "
+                f"TTFT={s['median_warm_ttft_ms']:7.1f} ms | tg={s['median_warm_decode_tps']:5.2f} t/s | "
+                f"wall={s['median_warm_wall_ms']/1000:5.2f}s | physRead={s['median_warm_proc_read_gb']:5.2f} GB",
+                flush=True,
+            )
+        else:
+            print(
+                f"  {s['budget_gib']:5.2f} GiB ({mb:5d} MiB): maxRSS={s['max_peak_rss_bytes_all_trials']:14,d} B "
+                f"({s['max_peak_rss_mib_all_trials']:7.1f} MiB) <=12GB:{str(s['within_12gb_bytes']):5s} | "
+                f"Swap={s['max_swap_mib_all_trials']:4.1f} MiB | (PRIME ONLY — no warm trials)",
+                flush=True,
+            )
 
     payload = {
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -583,6 +596,102 @@ def build_exact_prompt(target_tokens: int, out_txt: Path, out_ids: Path, blood_b
     return chosen_ids
 
 
+RESUME_REQUIRED_META_KEYS = (
+    "llama_sha",
+    "threads",
+    "prompt_tokens",
+    "max_tokens",
+    "ctx",
+    "blood_12g_mb",
+    "prefill_batch",
+    "prefill_mode",
+    "evict_other_engine_cache",
+    "prompt_token_count_verified",
+)
+
+
+def validate_sustained_resume(prev: dict[str, Any], expected_meta: dict[str, Any]) -> None:
+    """Refuse to resume if any workload/hardware/engine configuration differs from the checkpoint."""
+    if not isinstance(prev, dict) or not isinstance(prev.get("runs"), list):
+        raise ValueError("Cannot resume: checkpoint JSON is missing a valid 'runs' list")
+    mismatches: list[str] = []
+    for k in RESUME_REQUIRED_META_KEYS:
+        if k not in prev:
+            mismatches.append(f"{k}: missing in checkpoint (expected {expected_meta[k]!r})")
+        elif prev[k] != expected_meta[k]:
+            mismatches.append(f"{k}: checkpoint={prev[k]!r} != current={expected_meta[k]!r}")
+    if mismatches:
+        raise ValueError(
+            "Refusing to --resume into mixed benchmark configuration:\n  - " + "\n  - ".join(mismatches)
+        )
+
+
+def extract_unique_run_keys(runs: list[dict[str, Any]]) -> set[tuple[str, str]]:
+    """Return unique (round, config) keys and fail loudly if duplicates or malformed entries exist."""
+    seen: set[tuple[str, str]] = set()
+    for idx, r in enumerate(runs):
+        rnd = r.get("round")
+        cfg = r.get("config")
+        if not isinstance(rnd, str) or not rnd or not isinstance(cfg, str) or not cfg:
+            raise ValueError(f"Malformed trial entry at index {idx}: missing 'round' or 'config'")
+        key = (rnd, cfg)
+        if key in seen:
+            raise ValueError(f"Duplicate trial detected for (round={rnd!r}, config={cfg!r}) at index {idx}")
+        seen.add(key)
+    return seen
+
+
+def summarize_sustained_runs(
+    all_runs: list[dict[str, Any]],
+    active_config_names: list[str],
+) -> dict[str, Any]:
+    """Compute per-config sustained summaries, strictly keeping prime trials separate from warm medians."""
+    ordered_names: list[str] = []
+    for r in all_runs:
+        cn = r.get("config")
+        if cn and cn not in ordered_names:
+            ordered_names.append(cn)
+    for cn in active_config_names:
+        if cn not in ordered_names:
+            ordered_names.append(cn)
+    runs_by_cfg: dict[str, list[dict[str, Any]]] = {cn: [] for cn in ordered_names}
+    for r in all_runs:
+        cn = r.get("config")
+        if cn in runs_by_cfg:
+            runs_by_cfg[cn].append(r)
+
+    summary: dict[str, Any] = {}
+    for cfg_name in ordered_names:
+        rs = runs_by_cfg[cfg_name]
+        if not rs:
+            continue
+        prime = [x for x in rs if x["round"] == "prime"]
+        warm = [x for x in rs if x["round"] != "prime"]
+        has_warm = len(warm) > 0
+        max_rss_b = max(x["peak_rss_bytes"] for x in rs)
+        summary[cfg_name] = {
+            "total_trials": len(rs),
+            "prime_trials": len(prime),
+            "warm_trials": len(warm),
+            "has_warm_trials": has_warm,
+            "actual_gen_tokens": [x.get("decode_toks", -1) for x in rs],
+            "early_eos_any": any(x.get("early_eos", False) for x in rs),
+            "prime_ttft_ms": prime[0]["warm_ttft_ms"] if prime else None,
+            "prime_wall_ms": prime[0]["wall_ms"] if prime else None,
+            "median_warm_ttft_ms": statistics.median([x["warm_ttft_ms"] for x in warm]) if has_warm else None,
+            "median_warm_prefill_tps": statistics.median([x["prefill_tps"] for x in warm]) if has_warm else None,
+            "median_warm_decode_tps": statistics.median([x["decode_tps"] for x in warm]) if has_warm else None,
+            "median_warm_wall_ms": statistics.median([x["wall_ms"] for x in warm]) if has_warm else None,
+            "max_peak_rss_bytes": max_rss_b,
+            "max_peak_rss_mib": max_rss_b / (1024.0 * 1024.0),
+            "within_12gb_bytes": max_rss_b <= RAM_LIMIT_BYTES,
+            "max_swap_mib": max(x["vm_swap_peak_mib"] for x in rs),
+            "median_warm_proc_read_gb": statistics.median([x["proc_read_gb"] for x in warm]) if has_warm else None,
+            "median_warm_hit_pct": statistics.median([x.get("lru_hit_pct", -1.0) for x in warm]) if has_warm else None,
+        }
+    return summary
+
+
 def cmd_sustained(args: argparse.Namespace) -> int:
     env = make_blood_env(args.threads)
     h2h.verify_blood_threads(args.blood_bin, env, args.threads)
@@ -663,70 +772,48 @@ def cmd_sustained(args: argparse.Namespace) -> int:
         ]
         configs.append(("blood_a_2560mb", "blood", b25_cmd, env))
 
+    expected_meta = {
+        "llama_sha": llama_sha,
+        "threads": args.threads,
+        "prompt_tokens": args.prompt_tokens,
+        "max_tokens": args.max_tokens,
+        "ctx": ctx,
+        "blood_12g_mb": args.blood_12g_mb,
+        "prefill_batch": args.prefill_batch,
+        "prefill_mode": args.prefill_mode,
+        "evict_other_engine_cache": True,
+        "prompt_token_count_verified": len(token_ids),
+    }
+
     out_path = Path(args.out_json)
     all_runs: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
     if args.resume and out_path.is_file():
         prev = json.loads(out_path.read_text(encoding="utf-8"))
+        validate_sustained_resume(prev, expected_meta)
         all_runs = prev.get("runs", [])
+        seen_keys = extract_unique_run_keys(all_runs)
+        print(f"[resume] Verified matching config in {out_path} ({len(all_runs)} existing unique trials)", flush=True)
+    elif args.resume and not out_path.is_file():
+        print(f"[resume] {out_path} does not exist yet; starting fresh", flush=True)
 
     blood_globs = [f"{args.blood_model}/*.safetensors"]
     llama_globs = [args.llama_gguf]
 
     def save_checkpoint():
-        ordered_names: list[str] = []
-        for r in all_runs:
-            cn = r.get("config")
-            if cn and cn not in ordered_names:
-                ordered_names.append(cn)
-        for c in configs:
-            if c[0] not in ordered_names:
-                ordered_names.append(c[0])
-        runs_by_cfg: dict[str, list[dict[str, Any]]] = {cn: [] for cn in ordered_names}
-        for r in all_runs:
-            cn = r.get("config")
-            if cn in runs_by_cfg:
-                runs_by_cfg[cn].append(r)
-        summary: dict[str, Any] = {}
-        for cfg_name in ordered_names:
-            rs = runs_by_cfg[cfg_name]
-            if not rs:
-                continue
-            warm = [x for x in rs if x["round"] != "prime"] or rs
-            max_rss_b = max(x["peak_rss_bytes"] for x in rs)
-            summary[cfg_name] = {
-                "total_trials": len(rs),
-                "warm_trials": len(warm),
-                "actual_gen_tokens": [x.get("decode_toks", -1) for x in rs],
-                "early_eos_any": any(x["early_eos"] for x in rs),
-                "median_warm_ttft_ms": statistics.median([x["warm_ttft_ms"] for x in warm]),
-                "median_warm_prefill_tps": statistics.median([x["prefill_tps"] for x in warm]),
-                "median_warm_decode_tps": statistics.median([x["decode_tps"] for x in warm]),
-                "median_warm_wall_ms": statistics.median([x["wall_ms"] for x in warm]),
-                "max_peak_rss_bytes": max_rss_b,
-                "max_peak_rss_mib": max_rss_b / (1024.0 * 1024.0),
-                "within_12gb_bytes": max_rss_b <= RAM_LIMIT_BYTES,
-                "max_swap_mib": max(x["vm_swap_peak_mib"] for x in rs),
-                "median_warm_proc_read_gb": statistics.median([x["proc_read_gb"] for x in warm]),
-                "median_warm_hit_pct": statistics.median([x.get("lru_hit_pct", -1.0) for x in warm]),
-            }
+        extract_unique_run_keys(all_runs)
+        summary = summarize_sustained_runs(all_runs, [c[0] for c in configs])
         payload = {
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "llama_sha": llama_sha,
-            "threads": args.threads,
-            "prompt_tokens": args.prompt_tokens,
-            "max_tokens": args.max_tokens,
-            "ctx": ctx,
-            "blood_12g_mb": args.blood_12g_mb,
-            "prefill_batch": args.prefill_batch,
-            "prefill_mode": args.prefill_mode,
-            "evict_other_engine_cache": True,
+            **expected_meta,
             "prompt_txt": str(prompt_txt),
             "prompt_ids_file": str(prompt_ids_file),
-            "prompt_token_count_verified": len(token_ids),
             "summary": summary,
             "runs": all_runs,
         }
-        out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+        tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp_path.replace(out_path)
         return summary
 
     # Round 0 = prime, Rounds 1..repeats = warm interleaved (reverse order on odd rounds)
@@ -736,6 +823,10 @@ def cmd_sustained(args: argparse.Namespace) -> int:
         order = configs if (rnd % 2 == 0) else list(reversed(configs))
         tag = "prime" if rnd == 0 else f"warm{rnd}"
         for cfg_name, eng, cmd, cenv in order:
+            key = (tag, cfg_name)
+            if key in seen_keys:
+                print(f"[resume] Skipping already-completed trial ({tag}, {cfg_name})", flush=True)
+                continue
             # Evict ONLY the inactive engine's 19 GB model file so two 19 GB models don't cross-pollute a 15 GiB host!
             other_globs = llama_globs if eng == "blood" else blood_globs
             r = run_case_exact(
@@ -749,19 +840,28 @@ def cmd_sustained(args: argparse.Namespace) -> int:
             r["config"] = cfg_name
             r["early_eos"] = r.get("decode_toks", 0) < args.max_tokens
             all_runs.append(r)
+            seen_keys.add(key)
             save_checkpoint()
 
     summary = save_checkpoint()
     print(f"\n=== SUSTAINED H2H SUMMARY ({args.prompt_tokens}p + {args.max_tokens}g, ctx={ctx}, threads={args.threads}) ===", flush=True)
     for cfg_name, s in summary.items():
-        print(
-            f"  {cfg_name:18s}: gen={s['actual_gen_tokens']} eos={s['early_eos_any']} | "
-            f"TTFT={s['median_warm_ttft_ms']:8.1f} ms | pp={s['median_warm_prefill_tps']:5.2f} t/s | "
-            f"tg={s['median_warm_decode_tps']:5.2f} t/s | wall={s['median_warm_wall_ms']/1000:6.2f}s | "
-            f"maxRSS={s['max_peak_rss_mib']:7.1f} MiB ({s['max_peak_rss_bytes']:,} B) | "
-            f"Swap={s['max_swap_mib']:5.1f} MiB | physRead={s['median_warm_proc_read_gb']:5.2f} GB",
-            flush=True,
-        )
+        if s["has_warm_trials"]:
+            print(
+                f"  {cfg_name:18s}: gen={s['actual_gen_tokens']} eos={s['early_eos_any']} warm={s['warm_trials']} | "
+                f"TTFT={s['median_warm_ttft_ms']:8.1f} ms | pp={s['median_warm_prefill_tps']:5.2f} t/s | "
+                f"tg={s['median_warm_decode_tps']:5.2f} t/s | wall={s['median_warm_wall_ms']/1000:6.2f}s | "
+                f"maxRSS={s['max_peak_rss_mib']:7.1f} MiB ({s['max_peak_rss_bytes']:,} B) | "
+                f"Swap={s['max_swap_mib']:5.1f} MiB | physRead={s['median_warm_proc_read_gb']:5.2f} GB",
+                flush=True,
+            )
+        else:
+            p_wall = (s["prime_wall_ms"] / 1000.0) if s["prime_wall_ms"] is not None else -1.0
+            print(
+                f"  {cfg_name:18s}: gen={s['actual_gen_tokens']} eos={s['early_eos_any']} warm=0 (PRIME ONLY, prime_wall={p_wall:.2f}s) | "
+                f"maxRSS={s['max_peak_rss_mib']:7.1f} MiB ({s['max_peak_rss_bytes']:,} B) | Swap={s['max_swap_mib']:5.1f} MiB",
+                flush=True,
+            )
     print(f"\nSaved sustained H2H JSON to {args.out_json}", flush=True)
     return 0
 

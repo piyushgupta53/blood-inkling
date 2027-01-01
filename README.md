@@ -173,14 +173,14 @@ Tested directly against the official SHA-256 verified `19.53 GB` safetensors che
 
 ### 0d. Option A Optimization Cycle — Mac Streaming Recovery, 4-Way Prefill Ablation, Strict `<= 12 GB` Sweep & Sustained H2H (`scripts/bench_option_a.py`)
 
-1. **Part A — Apple Silicon Streaming Regression Bisect & Recovery (`macos-26`, virtual M1, 3 cores, 7 GB RAM, same-host interleaved 3-round A/B)**:
+1. **Part A — Apple Silicon Streaming Regression Bisect & Provisional Recovery (`macos-26`, virtual M1, 3 cores, 7 GB RAM, same-host interleaved 3-round A/B)**:
    - 5-revision same-host bisect (Run `53085991269`) isolated the `9c6cb55 -> ba463e5` streaming regression (`157.15 -> 175.04 ms/tok`, `-10.2%`) to per-wave `out_e` heap allocations introduced in `092cdf3`.
    - **Fixes**: Commit `a5ea369` (reusable `MoeBalancedScratch.dec_outs` pool + `f32x8` SIMD canonical reduction) + Commit `864c4d3` (persistent borrowed `std.os.Fd` + EWMA adaptive `miss_weight`) + Commit `c692ce8` (4-row unpack-once NEON `sdot` prefill + overlapped prefill wave executor).
-   - **Same-host 4-way recovery (Run `53092615410`, 3 interleaved rounds, `STREAM = 43.3–44.7 GB/s`, `otool -tV`: `sdot=301, udot=0, usdot=0, tbl=90, fmla=1242`)**:
-     - `9c6cb55`: `[233.83, 274.91, 172.32]` -> median **`233.83 ms/tok` (`4.28 tok/s`)**
-     - `ba463e5`: `[256.82, 176.65, 214.38]` -> median **`214.38 ms/tok` (`4.66 tok/s`)**
-     - `a5ea369` (A1): `[188.19, 188.79, 176.24]` -> median **`188.19 ms/tok` (`5.31 tok/s`, `+24.3%` vs `9c6cb55`)**
-     - `c692ce8` (A1+A2+Part B): `[237.10, 192.32, 172.94]` -> median **`192.32 ms/tok` (`5.20 tok/s`, `+21.6%` vs `9c6cb55`; Round 3 `172.94 ms/tok`, lowest mean `178.07 ms`)**.
+   - **Same-host 4-way A/B (Run `53092615410`, 3 interleaved rounds, `STREAM = 43.3–44.7 GB/s`, `otool -tV`: `sdot=301, udot=0, usdot=0, tbl=90, fmla=1242`) — *provisional***:
+     - `9c6cb55`: `[R1: 233.83, R2: 274.91, R3: 172.32]` -> median **`233.83 ms/tok` (`4.28 tok/s`)**
+     - `ba463e5`: `[R1: 256.82, R2: 176.65, R3: 214.38]` -> median **`214.38 ms/tok` (`4.66 tok/s`)**
+     - `a5ea369` (A1): `[R1: 188.19, R2: 188.79, R3: 176.24]` -> median **`188.19 ms/tok` (`5.31 tok/s`)** *(won 2/3 paired rounds vs `9c6cb55`: R1 & R2; lost R3 by 3.9 ms)*
+     - `c692ce8` (A1+A2+Part B): `[R1: 237.10, R2: 192.32, R3: 172.94]` -> median **`192.32 ms/tok` (`5.20 tok/s`)** *(**provisional**: although the 3-round median is 21.6% faster than `9c6cb55`'s median due to `9c6cb55`'s R2 hypervisor spike, `c692ce8` lost 2/3 paired rounds against `9c6cb55` [R1 `237.10 vs 233.83 ms`, R3 `172.94 vs 172.32 ms`]; physical bare-metal Apple Silicon confirmation is required).*
 
 2. **Part B — 4-Way Controlled MoE Prefill Ablation & Unrounded Logit Verification (Real 26.4B Config A, `128p`, `2.5 GiB ClassLRU`, `BLOOD_THREADS=4`)**:
    - **Unrounded IEEE-754 `f32` logit checks (`--dump-logits`, `200,058` vocab floats/row, `0` non-finite)**:

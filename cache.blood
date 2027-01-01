@@ -1266,11 +1266,9 @@ pub fn ExpertLruCache.ensure_wave_pinned_with_fd(
         return []
     }
     let n_threads: u64 = std.tasks.Tasks.width()
-    if n == 1 || n_threads <= 1 {
-        let out_slots: Vec<u64> = Vec.filled(n, 0u64)
-        for j in 0u64..n {
-            out_slots[j] = lru.ensure_expert_pinned(layer_idx, experts[j], w13, w2)?
-        }
+    if n == 1 {
+        let out_slots: Vec<u64> = Vec.filled(1, 0u64)
+        out_slots[0] = lru.ensure_expert_pinned(layer_idx, experts[0], w13, w2)?
         return out_slots
     }
     let prep = lru.prepare_wave_pinned(layer_idx, experts, w13, w2)?
@@ -1278,9 +1276,46 @@ pub fn ExpertLruCache.ensure_wave_pinned_with_fd(
         return prep.slots
     }
     let shard_p: str = prep.shard_path.clone()
+    let use_cached: bool = cached_path.len() > 0 && cached_path == shard_p
+    if n_threads <= 1 || prep.jobs.len() == 1 {
+        let ran_cached: bool = false
+        if use_cached {
+            match cached_fd {
+                .Some(fd) => {
+                    ran_cached = true
+                    for k in 0u64..prep.jobs.len() {
+                        read_wave_miss_job_fd(fd, mut prep.jobs[k], shard_p)
+                    }
+                }
+                .None => ()
+            }
+        }
+        if !ran_cached {
+            let fd_opt: Option<std.os.Fd> = try {
+                .Some(std.sys.Fs.open(shard_p, std.sys.OpenHow.Read)?)
+            } catch {
+                _ => .None
+            }
+            match move fd_opt {
+                .Some(fd) => {
+                    defer { std.sys.close_quiet(move fd) }
+                    for k in 0u64..prep.jobs.len() {
+                        read_wave_miss_job_fd(fd, mut prep.jobs[k], shard_p)
+                    }
+                }
+                .None => {
+                    for k in 0u64..prep.jobs.len() {
+                        prep.jobs[k].ok = false
+                        prep.jobs[k].err_msg = "open failed for $shard_p"
+                    }
+                }
+            }
+        }
+        lru.commit_wave_pinned(mut prep.jobs, prep.is_mxfp8)?
+        return prep.slots
+    }
     let workers: u64 = if n_threads < 4 { 4 } else { n_threads }
     let chunk: u64 = (prep.jobs.len() + workers - 1) / workers
-    let use_cached: bool = cached_path.len() > 0 && cached_path == shard_p
     if use_cached {
         match cached_fd {
             .Some(fd) => {

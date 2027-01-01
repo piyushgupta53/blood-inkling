@@ -76,10 +76,11 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
-      - name: Run blood check, unit tests (32/32 incl. zero-alloc @budget), and lint unwired check
+      - name: Run blood check, unit tests (33/33 incl. zero-alloc @budget), and lint unwired check
         run: |
           blood check
-          blood test
+          BLOOD_NO_VERDICT_CACHE=1 blood test
+          BLOOD_THREADS=1 BLOOD_NO_VERDICT_CACHE=1 blood test
           if blood lint 2>&1 | grep -q "unwired_export"; then
             echo "ERROR: found unwired_export lint warnings!"
             blood lint 2>&1 | grep "unwired_export"
@@ -289,7 +290,8 @@ jobs:
           export PATH="$HOME/.blood/bin:$PATH"
           blood --version
           blood check
-          blood test
+          BLOOD_NO_VERDICT_CACHE=1 blood test
+          BLOOD_THREADS=1 BLOOD_NO_VERDICT_CACHE=1 blood test
           if blood lint 2>&1 | grep -q "unwired_export"; then
             blood lint 2>&1 | grep "unwired_export"
             exit 1
@@ -354,7 +356,8 @@ jobs:
           lscpu | grep -E "Model name|CPU\(s\)|Flags" || true
           blood --version
           blood check
-          blood test
+          BLOOD_NO_VERDICT_CACHE=1 blood test
+          BLOOD_THREADS=1 BLOOD_NO_VERDICT_CACHE=1 blood test
           if blood lint 2>&1 | grep -q "unwired_export"; then
             blood lint 2>&1 | grep "unwired_export"
             exit 1

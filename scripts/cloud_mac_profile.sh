@@ -16,17 +16,20 @@
 #   6. Verifies effective `BLOOD_THREADS` worker count via `./target/inkling info`.
 #   7. Runs MATCHED end-to-end real 26.4B benchmarks (`--download-model`) WITHOUT
 #      `--profile` overhead, using identical verified prompt token IDs, `--max-tokens`,
-#      `--repeats` (1 prime + R warm trials), `--threads`, `--ctx`, greedy sampling
-#      (`temp=0.0`), and stopping rules, measuring actual wall time, TTFT, throughput,
-#      `/usr/bin/time -l` peak RSS / faults, and before/after `sysctl vm.swapusage`:
+#      `--repeats` (1 prime + R warm interleaved rounds), `--threads`, `--ctx`, greedy
+#      sampling (`temp=0.0`), and EOS/max-tokens stopping across ALL FOUR Linux workload
+#      shapes (`128/32`, `128/128`, `512/128`, `1024/256`) and corresponding cache budgets,
+#      recording `/usr/bin/time -l` exact peak RSS bytes (<= 12,000,000,000 B check) and
+#      before/after `sysctl vm.swapusage`:
 #        - High-Memory Blood Config A (`--preset quality --expert-io mmap`, RAM >= 24 GB)
 #        - Fast DRAM-Cached Blood Config A (`10 GiB ClassLRU`, RAM >= 24 GB)
-#        - Target <=12 GB Blood Config A (`8.0 GiB` short-ctx / `6.75 GiB` long-ctx `ClassLRU`, RAM >= 16 GB)
+#        - Target <=12 GB Blood Config A (`8.0 GiB` for 128p, `6.5 GiB` for 512p, `6.75 GiB` for 1024p `ClassLRU`, RAM >= 15 GB)
 #        - Low-Memory Blood Config A  (`2.5 GiB ClassLRU`, 8 GB Mac class)
-#        - Low-Memory Blood Config B  (`2.5 GiB ClassLRU`, 8 GB Mac class)
+#        - Low-Memory Blood Config B  (`2.5 GiB ClassLRU`, 8 GB Mac class, on first shape)
 #        - Optional `--compare-llama`: builds pinned mainline `llama.cpp`, verifies exact
-#          prompt token-ID equality via `llama-tokenize`, runs matched `llama-completion -ngl 0`
-#          end-to-end repeats, plus supplementary `llama-bench` CPU (`-ngl 0`) & Metal (`-ngl 99`).
+#          prompt token-ID equality via `llama-tokenize` on every shape, runs matched
+#          `llama-completion -ngl 0` end-to-end repeats, plus supplementary `llama-bench`
+#          CPU (`-ngl 0`) & Metal (`-ngl 99`) across `p=128,512,1024` and `n=32,128,256`.
 #   8. Runs dedicated profiling SEPARATELY after timed trials (`--profile` + macOS `sample`).
 #   9. Writes a self-contained Markdown report under `reports/`.
 #
@@ -52,7 +55,9 @@ RUN_SAMPLE_PROFILE=1
 MAX_TOKENS=64
 CTX=1024
 PREFILL_BATCH=512
-REPEATS=3
+REPEATS=2
+# Default 4-shape Linux matrix: "prompt_toks:max_gen:ctx:target_12g_cache_mb"
+SHAPES="${SHAPES:-128:32:1024:8192,128:128:1024:8192,512:128:1024:6656,1024:256:1536:6912}"
 REQUESTED_THREADS="${BLOOD_THREADS:-}"
 
 usage() {
@@ -62,15 +67,17 @@ Usage: ./scripts/cloud_mac_profile.sh [options]
   --compare-llama           Build pinned mainline llama.cpp & run matched llama-completion CPU + supplementary llama-bench
   --llama-gguf PATH         Path to pre-downloaded Inkling-2-Mini-NVFP4.gguf (optional with --compare-llama)
   --llama-rev SHA           Pinned llama.cpp git commit SHA (default: 328e4c9272cb1a4b40138141914390856acd61bf)
-  --prompt-file PATH        Shared raw prompt text file for matched end-to-end runs (default: built-in ~264-tok passage)
+  --shapes SPEC             Comma-separated p:g:ctx:cache12g_mb matrix
+                            (default: 128:32:1024:8192,128:128:1024:8192,512:128:1024:6656,1024:256:1536:6912)
+  --prompt-file PATH        Override matrix with a single custom raw prompt text file (uses --ctx/--max-tokens)
   --skip-download           Run parity + ARM64 codegen + quick smoke benchmarks only (no HF download)
   --model-repo REPO         Hugging Face repo ID (default: thinkingmachines/Inkling-2-Mini)
   --model-dir DIR           Use an already-downloaded checkpoint directory
   --threads N               Explicit worker thread count for both Blood (BLOOD_THREADS) and llama.cpp (-t/-tb) (default: P-cores)
-  --ctx N                   Context length for matched runs (default: 1024)
+  --ctx N                   Context length when using --prompt-file (default: 1024)
   --prefill-batch N         Blood coalesced prefill batch size (default: 512, matching llama.cpp -ub 512)
-  --max-tokens N            Decode tokens for ALL real-checkpoint runs (default: 64)
-  --repeats N               Warm repeats per configuration after 1 priming run (default: 3)
+  --max-tokens N            Decode tokens when using --prompt-file (default: 64)
+  --repeats N               Warm interleaved repeats per shape after 1 priming round (default: 2)
   --no-pgo                  Skip 2-stage PGO build (faster compile)
   --no-profile              Skip separate --profile and macOS `sample` profiling runs
   -h, --help                Show this help
@@ -79,6 +86,7 @@ Environment variables:
   HF_TOKEN                  Optional Hugging Face token for gated repos / faster downloads
   BLOOD_VERSION             Pinned Bloodlang toolchain version (default: 0.0.27)
   BLOOD_THREADS             Optional default worker thread count (overridden by --threads)
+  SHAPES                    Optional override for --shapes
 EOF
 }
 
@@ -88,6 +96,7 @@ while [[ $# -gt 0 ]]; do
         --compare-llama)  COMPARE_LLAMA=1; shift ;;
         --llama-gguf)     LLAMA_GGUF="$2"; shift 2 ;;
         --llama-rev)      LLAMA_REV="$2"; shift 2 ;;
+        --shapes)         SHAPES="$2"; shift 2 ;;
         --prompt-file)    PROMPT_FILE_ARG="$2"; shift 2 ;;
         --skip-download)  DOWNLOAD_MODEL=0; shift ;;
         --model-repo)     MODEL_REPO="$2"; shift 2 ;;
@@ -240,7 +249,7 @@ cat > "$REPORT" <<EOF
 - **Bloodlang**: \`${BLOOD_VER_STR}\`
 - **Build Mode**: \`BLOOD_CPU=native --release --opt 3 --lto thin\` (PGO: \`$([[ $USE_PGO -eq 1 ]] && echo enabled || echo disabled)\`)
 - **Emitted ARM64 NEON Instructions**: \`sdot=${SDOT_CNT}\`, \`udot=${UDOT_CNT}\`, \`usdot=${USDOT_CNT}\`, \`tbl=${TBL_CNT}\`, \`fmla=${FMLA_CNT}\`
-- **Matched Real-Model Settings**: \`ctx=${CTX}\`, \`max_tokens=${MAX_TOKENS}\`, \`repeats=${REPEATS}\` (+ 1 priming trial), \`passes=3\`, \`temp=0.0\`, pinned \`llama.cpp=${LLAMA_REV}\`
+- **Matched Real-Model Settings**: \`shapes=${SHAPES}\`, \`prefill_batch=${PREFILL_BATCH}\`, \`repeats=${REPEATS}\` (+ 1 priming round), \`passes=3\`, \`temp=0.0\`, \`seed=42\`, RAM target \`<= 12,000,000,000 B\`, pinned \`llama.cpp=${LLAMA_REV}\`
 
 ## 1. Engine Info & Verification
 
@@ -264,13 +273,13 @@ capture_mem_snapshot() {
     fi
 }
 
-# Helper to run a timed section and record stdout, wall time, `/usr/bin/time -l` RSS/faults, and swap before/after
+# Helper to run a timed section and record stdout, wall time, exact peak RSS bytes (<=12e9 B check), and swap before/after
 run_measured_section() {
     local title="$1"
     shift
     echo ""
     echo ">>> Running: ${title}"
-    local tmp_out mem_before mem_after t0 t1 wall_s
+    local tmp_out mem_before mem_after t0 t1 wall_s rss_line
     tmp_out="$(mktemp)"
     mem_before="$(capture_mem_snapshot)"
     t0="$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')"
@@ -284,11 +293,33 @@ run_measured_section() {
     t1="$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')"
     wall_s="$(python3 -c "print(f'{float(${t1}) - float(${t0}):.3f}')")"
     mem_after="$(capture_mem_snapshot)"
+    rss_line="$(python3 - "$tmp_out" "$(uname -s)" <<'PYEOF'
+import re, sys
+txt = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+os_name = sys.argv[2]
+rss_b = None
+if os_name == "Darwin":
+    # macOS `/usr/bin/time -l` reports peak RSS directly in bytes (or `peak memory footprint` in bytes)
+    m = re.search(r"^\s*(\d+)\s+maximum resident set size\b", txt, flags=re.M)
+    if m:
+        rss_b = int(m.group(1))
+else:
+    m = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", txt)
+    if m:
+        rss_b = int(m.group(1)) * 1024
+if rss_b is None:
+    print("n/a")
+else:
+    ok = "YES" if rss_b <= 12_000_000_000 else "NO"
+    print(f"{rss_b:,} B ({rss_b / (1024.0 * 1024.0):.1f} MiB) | <= 12,000,000,000 B: {ok}")
+PYEOF
+)"
     {
         echo ""
         echo "## ${title}"
         echo ""
         echo "- **Measured Wall Time**: \`${wall_s} s\`"
+        echo "- **Measured Peak RSS**: \`${rss_line}\`"
         echo "- **Memory / Swap Before**: \`$(printf '%s' "$mem_before" | tr '\n' '; ')\`"
         echo "- **Memory / Swap After**: \`$(printf '%s' "$mem_after" | tr '\n' '; ')\`"
         echo ""
@@ -312,7 +343,7 @@ if [[ $DOWNLOAD_MODEL -eq 0 && -z "$MODEL_DIR" ]]; then
 fi
 
 # ----------------------------------------------------------------------------
-# 6. Real 26.4B Matched Head-to-Head + Separate Profiling
+# 6. Real 26.4B Matched Head-to-Head Matrix (All 4 Shapes) + Separate Profiling
 # ----------------------------------------------------------------------------
 if [[ $DOWNLOAD_MODEL -eq 1 && -z "$MODEL_DIR" ]]; then
     MODEL_DIR="${ROOT_DIR}/models/$(basename "$MODEL_REPO")"
@@ -332,30 +363,6 @@ if [[ $DOWNLOAD_MODEL -eq 1 && -z "$MODEL_DIR" ]]; then
 fi
 
 if [[ -n "$MODEL_DIR" && -f "${MODEL_DIR}/config.json" ]]; then
-    echo ""
-    echo "[5/6] Preparing shared prompt & verified token IDs for matched real 26.4B runs..."
-    PROMPT_FILE="reports/mac_prompt_${TIMESTAMP}.txt"
-    TOKEN_IDS_FILE="reports/mac_prompt_${TIMESTAMP}.ids"
-    if [[ -n "$PROMPT_FILE_ARG" ]]; then
-        cp "$PROMPT_FILE_ARG" "$PROMPT_FILE"
-    else
-        printf '%s' \
-' = Robert Boulter =
-
- Robert Boulter is an English film , television and theatre actor . He had a guest @-@ starring role on the television series The Bill in 2000 . This was followed by a starring role in the play Herons written by Simon Stephens , which was performed in 2001 at the Royal Court Theatre . He had a guest role in the television series Judge John Deed in 2002 . In 2004 Boulter landed a role as " Craig " in the episode " Teddy '\''s Story " of the television series The Long Firm ; he starred alongside actors Mark Strong and Derek Jacobi . He was cast in the 2005 theatre productions of the Philip Ridley play Mercury Fur , which was performed at the Drum Theatre in Plymouth and the Menier Chocolate Factory in London . He was directed by John Tiffany and starred alongside Ben Whishaw , Shane Zaza , Harry Kent , Fraser Ayres , Sophie Stanton and Dominic Hall .
-
- In 2006 , Boulter starred alongside Whishaw in the play Citizenship written by Mark Ravenhill . He appeared on a 2006 episode of the television' > "$PROMPT_FILE"
-    fi
-
-    BLOOD_IDS="$(./target/inkling tokenize "${MODEL_DIR}/tokenizer.json" --file "$PROMPT_FILE" | tr -d ' \r\n')"
-    if [[ -z "$BLOOD_IDS" ]]; then
-        echo "ERROR: failed to tokenize shared prompt with ${MODEL_DIR}/tokenizer.json" >&2
-        exit 1
-    fi
-    printf '%s\n' "$BLOOD_IDS" > "$TOKEN_IDS_FILE"
-    PROMPT_TOK_COUNT="$(awk -F',' '{print NF}' "$TOKEN_IDS_FILE")"
-    echo "Shared prompt tokenized: ${PROMPT_TOK_COUNT} exact tokens -> ${TOKEN_IDS_FILE}"
-
     LLAMA_DIR="${ROOT_DIR}/.llama.cpp"
     LLAMA_ACTUAL_SHA="not-built"
     if [[ $COMPARE_LLAMA -eq 1 ]]; then
@@ -396,121 +403,199 @@ if [[ -n "$MODEL_DIR" && -f "${MODEL_DIR}/config.json" ]]; then
             echo "ERROR: expected GGUF at ${LLAMA_GGUF} for --compare-llama" >&2
             exit 1
         fi
+    fi
 
-        # Verify 100% exact prompt token-ID equality between Blood-Inkling and llama.cpp!
-        LLAMA_IDS="$("${LLAMA_DIR}/build/bin/llama-tokenize" -m "$LLAMA_GGUF" --ids -f "$PROMPT_FILE" 2>/dev/null | tr -d '[] \r\n')"
-        if [[ "$BLOOD_IDS" != "$LLAMA_IDS" ]]; then
-            echo "ERROR: Prompt token ID mismatch between Blood-Inkling and llama.cpp!" >&2
-            echo "  Blood (${PROMPT_TOK_COUNT} tok): ${BLOOD_IDS:0:120}..." >&2
-            echo "  llama: ${LLAMA_IDS:0:120}..." >&2
-            exit 1
+    # Build shape list: either single custom --prompt-file OR full 4-shape Linux matrix
+    declare -a SHAPE_LIST=()
+    if [[ -n "$PROMPT_FILE_ARG" ]]; then
+        custom_b12=6912
+        if [[ $((CTX)) -le 1024 && $((MAX_TOKENS)) -le 128 ]]; then
+            custom_b12=8192
         fi
-        echo "Verified 100% exact prompt token-ID match between Blood-Inkling and llama.cpp (${PROMPT_TOK_COUNT} tokens, sha=${LLAMA_ACTUAL_SHA})"
+        SHAPE_LIST+=("custom:${MAX_TOKENS}:${CTX}:${custom_b12}")
+    else
+        IFS=',' read -r -a SHAPE_LIST <<< "$SHAPES"
     fi
 
     {
         echo ""
-        echo "## 6. Matched End-to-End 26.4B Comparison Setup"
+        echo "## 6. Matched End-to-End 26.4B Comparison Setup (Linux 4-Shape Parity Matrix)"
         echo ""
-        echo "- **Prompt File**: \`${PROMPT_FILE}\` (\`${PROMPT_TOK_COUNT}\` verified tokens; token IDs in \`${TOKEN_IDS_FILE}\`)"
+        echo "- **Shapes (\`p:g:ctx:cache12g_mb\`)**: \`${SHAPE_LIST[*]}\`"
+        echo "- **Blood Prefill**: \`--prefill-batch ${PREFILL_BATCH} --prefill-mode both\` (matching \`llama.cpp -ub 512\`)"
         echo "- **Threads**: \`${THREADS}\` (\`BLOOD_THREADS=${THREADS}\` verified == \`llama-completion -t ${THREADS} -tb ${THREADS}\`)"
-        echo "- **Generation**: \`max_tokens=${MAX_TOKENS}\`, \`ctx=${CTX}\`, \`passes=3\`, \`temp=0.0\`, greedy EOS/max-tokens stop"
-        echo "- **Repeats**: \`1\` priming run + \`${REPEATS}\` warm timed runs per configuration (NO \`--profile\` overhead)"
+        echo "- **Generation**: \`passes=3\`, \`temp=0.0\`, \`seed=42\`, matched EOS/max-tokens stopping (Config A quality default)"
+        echo "- **RAM Target**: \`<= 12,000,000,000 B\` (\`11,444.09 MiB\`) with zero swap"
+        echo "- **Repeats**: \`1\` priming round + \`${REPEATS}\` warm interleaved rounds per shape (reversed order on odd rounds, NO \`--profile\` overhead)"
         echo "- **Pinned llama.cpp SHA**: \`${LLAMA_ACTUAL_SHA}\`"
     } >> "$REPORT"
 
-    # 6A. High-Memory Blood Config A (`mmap`) — 1 prime + REPEATS warm (NO --profile!)
-    if [[ "$RAM_GB" -ge 24 ]]; then
-        for r in $(seq 0 "$REPEATS"); do
-            label="prime"
-            if [[ "$r" -gt 0 ]]; then label="warm ${r}/${REPEATS}"; fi
-            run_measured_section "6A.${r}. Blood Config A High-Mem (--preset quality --expert-io mmap --prefill-batch ${PREFILL_BATCH}, ${label})" \
-                ./target/inkling run --model "$MODEL_DIR" --preset quality --expert-io mmap --expert-cache-mb 0 --prefill-batch "$PREFILL_BATCH" --prefill-mode both \
-                    --token-ids-file "$TOKEN_IDS_FILE" --max-tokens "$MAX_TOKENS" --passes 3 --temp 0.0
-        done
+    run_shape_cfg() {
+        local cfg_id="$1"
+        local shape_tag="$2"
+        local r_idx="$3"
+        local label="$4"
+        local p_file="$5"
+        local ids_file="$6"
+        local max_g="$7"
+        local s_ctx="$8"
+        local b12_mb="$9"
+        case "$cfg_id" in
+            blood_mmap)
+                run_measured_section "6.${shape_tag}.${r_idx}. Blood Config A High-Mem mmap (B=${PREFILL_BATCH}, ${label})" \
+                    ./target/inkling run --model "$MODEL_DIR" --preset quality --expert-io mmap --expert-cache-mb 0 \
+                        --prefill-batch "$PREFILL_BATCH" --prefill-mode both \
+                        --token-ids-file "$ids_file" --max-tokens "$max_g" --passes 3 --temp 0.0 --seed 42
+                ;;
+            blood_10g)
+                run_measured_section "6.${shape_tag}.${r_idx}. Blood Config A 10 GiB ClassLRU (B=${PREFILL_BATCH}, ${label})" \
+                    ./target/inkling run --model "$MODEL_DIR" --preset quality --expert-io lru --expert-cache-mb 10240 \
+                        --cache-policy class-lru --prefill-batch "$PREFILL_BATCH" --prefill-mode both \
+                        --token-ids-file "$ids_file" --max-tokens "$max_g" --passes 3 --temp 0.0 --seed 42
+                ;;
+            blood_12g)
+                run_measured_section "6.${shape_tag}.${r_idx}. Blood Config A <=12 GB Target (${b12_mb} MiB ClassLRU, B=${PREFILL_BATCH}, ${label})" \
+                    ./target/inkling run --model "$MODEL_DIR" --preset quality --expert-io lru --expert-cache-mb "$b12_mb" \
+                        --cache-policy class-lru --prefill-batch "$PREFILL_BATCH" --prefill-mode both \
+                        --token-ids-file "$ids_file" --max-tokens "$max_g" --passes 3 --temp 0.0 --seed 42
+                ;;
+            blood_2.5g_a)
+                run_measured_section "6.${shape_tag}.${r_idx}. Blood Config A Low-Mem (2560 MiB ClassLRU, B=${PREFILL_BATCH}, ${label})" \
+                    ./target/inkling run --model "$MODEL_DIR" --preset quality --expert-io lru --expert-cache-mb 2560 \
+                        --cache-policy class-lru --prefill-batch "$PREFILL_BATCH" --prefill-mode both \
+                        --token-ids-file "$ids_file" --max-tokens "$max_g" --passes 3 --temp 0.0 --seed 42
+                ;;
+            blood_2.5g_b)
+                run_measured_section "6.${shape_tag}.${r_idx}. Blood Config B Low-Mem (2560 MiB ClassLRU, B=${PREFILL_BATCH}, ${label})" \
+                    ./target/inkling run --model "$MODEL_DIR" --preset low-mem --expert-io lru --expert-cache-mb 2560 \
+                        --cache-policy class-lru --prefill-batch "$PREFILL_BATCH" --prefill-mode both \
+                        --token-ids-file "$ids_file" --max-tokens "$max_g" --passes 3 --temp 0.0 --seed 42
+                ;;
+            llama_cpu)
+                run_measured_section "6.${shape_tag}.${r_idx}. Matched llama.cpp NVFP4 CPU-Only (-ngl 0 -t ${THREADS} -c ${s_ctx} -n ${max_g}, ${label})" \
+                    "${LLAMA_DIR}/build/bin/llama-completion" \
+                        -m "$LLAMA_GGUF" -ngl 0 -t "$THREADS" -tb "$THREADS" -c "$s_ctx" -n "$max_g" \
+                        --temp 0.0 -s 42 -no-cnv --no-warmup --perf --no-display-prompt --simple-io \
+                        -f "$p_file"
+                ;;
+        esac
+    }
 
-        # 6A2. Fast DRAM-Cached Blood Config A (`10 GiB ClassLRU`, >= 24 GB Mac) — 1 prime + REPEATS warm
-        for r in $(seq 0 "$REPEATS"); do
-            label="prime"
-            if [[ "$r" -gt 0 ]]; then label="warm ${r}/${REPEATS}"; fi
-            run_measured_section "6A2.${r}. Blood Config A 10 GiB ClassLRU (--preset quality --expert-io lru --expert-cache-mb 10240 --cache-policy class-lru --prefill-batch ${PREFILL_BATCH}, ${label})" \
-                ./target/inkling run --model "$MODEL_DIR" --preset quality --expert-io lru --expert-cache-mb 10240 --cache-policy class-lru --prefill-batch "$PREFILL_BATCH" --prefill-mode both \
-                    --token-ids-file "$TOKEN_IDS_FILE" --max-tokens "$MAX_TOKENS" --passes 3 --temp 0.0
-        done
-    fi
-
-    # 6B0. Target <=12 GB RAM Blood Config A (`6.75 GiB` strict <=12 GB across 128..1280 tok, or `8.0 GiB` on short ctx)
-    if [[ "$RAM_GB" -ge 15 ]]; then
-        BUDGET_12G_MB=6912
-        if [[ $((PROMPT_TOK_COUNT + MAX_TOKENS)) -le 256 ]]; then
-            BUDGET_12G_MB=8192
+    PROFILE_IDS_FILE=""
+    PROFILE_MAX_TOKENS=32
+    shape_idx=0
+    for spec in "${SHAPE_LIST[@]}"; do
+        IFS=':' read -r S_P S_G S_CTX S_B12 <<< "$spec"
+        shape_idx=$((shape_idx + 1))
+        SHAPE_PROMPT="reports/mac_prompt_${S_P}p_${TIMESTAMP}.txt"
+        SHAPE_IDS="reports/mac_prompt_${S_P}p_${TIMESTAMP}.ids"
+        if [[ "$S_P" == "custom" ]]; then
+            cp "$PROMPT_FILE_ARG" "$SHAPE_PROMPT"
+        else
+            FIXTURE_PROMPT="${ROOT_DIR}/tests/fixtures/prompts/prompt_${S_P}_exact.txt"
+            if [[ ! -f "$FIXTURE_PROMPT" ]]; then
+                echo "ERROR: missing verified prompt fixture ${FIXTURE_PROMPT} for shape ${spec}" >&2
+                exit 1
+            fi
+            cp "$FIXTURE_PROMPT" "$SHAPE_PROMPT"
         fi
+
+        BLOOD_IDS="$(./target/inkling tokenize "${MODEL_DIR}/tokenizer.json" --file "$SHAPE_PROMPT" | tr -d ' \r\n')"
+        if [[ -z "$BLOOD_IDS" ]]; then
+            echo "ERROR: failed to tokenize ${SHAPE_PROMPT} with ${MODEL_DIR}/tokenizer.json" >&2
+            exit 1
+        fi
+        printf '%s\n' "$BLOOD_IDS" > "$SHAPE_IDS"
+        ACTUAL_P_TOKS="$(awk -F',' '{print NF}' "$SHAPE_IDS")"
+        if [[ "$S_P" != "custom" && "$ACTUAL_P_TOKS" != "$S_P" ]]; then
+            echo "ERROR: expected ${S_P} tokens for ${SHAPE_PROMPT}, got ${ACTUAL_P_TOKS}!" >&2
+            exit 1
+        fi
+        if [[ $COMPARE_LLAMA -eq 1 && -f "$LLAMA_GGUF" ]]; then
+            LLAMA_IDS="$("${LLAMA_DIR}/build/bin/llama-tokenize" -m "$LLAMA_GGUF" --ids -f "$SHAPE_PROMPT" 2>/dev/null | tr -d '[] \r\n')"
+            if [[ "$BLOOD_IDS" != "$LLAMA_IDS" ]]; then
+                echo "ERROR: Prompt token ID mismatch between Blood-Inkling and llama.cpp for shape ${spec}!" >&2
+                exit 1
+            fi
+            echo "Verified 100% exact Blood == llama.cpp token-ID match for shape ${ACTUAL_P_TOKS}p+${S_G}g (ctx=${S_CTX}, target12g=${S_B12} MiB)"
+        else
+            echo "Verified Blood prompt tokenization for shape ${ACTUAL_P_TOKS}p+${S_G}g (ctx=${S_CTX}, target12g=${S_B12} MiB)"
+        fi
+
+        if [[ -z "$PROFILE_IDS_FILE" ]]; then
+            PROFILE_IDS_FILE="$SHAPE_IDS"
+            PROFILE_MAX_TOKENS="$S_G"
+        fi
+
+        # Assemble matched configurations for this shape according to host RAM
+        declare -a CFG_ORDER=()
+        if [[ $COMPARE_LLAMA -eq 1 && -f "$LLAMA_GGUF" ]]; then
+            CFG_ORDER+=("llama_cpu")
+        fi
+        if [[ "$RAM_GB" -ge 24 ]]; then
+            CFG_ORDER+=("blood_mmap" "blood_10g")
+        fi
+        if [[ "$RAM_GB" -ge 15 ]]; then
+            CFG_ORDER+=("blood_12g")
+        fi
+        CFG_ORDER+=("blood_2.5g_a")
+        if [[ "$shape_idx" -eq 1 ]]; then
+            CFG_ORDER+=("blood_2.5g_b")
+        fi
+
+        SHAPE_TAG="${ACTUAL_P_TOKS}p_${S_G}g"
+        echo ""
+        echo "============================================================================"
+        echo "[Shape ${shape_idx}/${#SHAPE_LIST[@]}] ${ACTUAL_P_TOKS}p + ${S_G}g (ctx=${S_CTX}, <=12GB budget=${S_B12} MiB, repeats=${REPEATS})"
+        echo "============================================================================"
         for r in $(seq 0 "$REPEATS"); do
             label="prime"
             if [[ "$r" -gt 0 ]]; then label="warm ${r}/${REPEATS}"; fi
-            run_measured_section "6B0.${r}. Blood Config A <=12 GB Target (--preset quality --expert-io lru --expert-cache-mb ${BUDGET_12G_MB} --cache-policy class-lru --prefill-batch ${PREFILL_BATCH}, ${label})" \
-                ./target/inkling run --model "$MODEL_DIR" --preset quality --expert-io lru --expert-cache-mb "$BUDGET_12G_MB" --cache-policy class-lru --prefill-batch "$PREFILL_BATCH" --prefill-mode both \
-                    --token-ids-file "$TOKEN_IDS_FILE" --max-tokens "$MAX_TOKENS" --passes 3 --temp 0.0
+            if [[ $((r % 2)) -eq 0 ]]; then
+                for cid in "${CFG_ORDER[@]}"; do
+                    run_shape_cfg "$cid" "$SHAPE_TAG" "$r" "$label" "$SHAPE_PROMPT" "$SHAPE_IDS" "$S_G" "$S_CTX" "$S_B12"
+                done
+            else
+                for ((idx=${#CFG_ORDER[@]}-1; idx>=0; idx--)); do
+                    run_shape_cfg "${CFG_ORDER[$idx]}" "$SHAPE_TAG" "$r" "$label" "$SHAPE_PROMPT" "$SHAPE_IDS" "$S_G" "$S_CTX" "$S_B12"
+                done
+            fi
         done
-    fi
-
-    # 6B. Low-Memory Blood Config A (`2.5 GiB ClassLRU`) — 1 prime + REPEATS warm (identical MAX_TOKENS, NO --profile!)
-    for r in $(seq 0 "$REPEATS"); do
-        label="prime"
-        if [[ "$r" -gt 0 ]]; then label="warm ${r}/${REPEATS}"; fi
-        run_measured_section "6B.${r}. Blood Config A Low-Mem (--preset quality --expert-io lru --expert-cache-mb 2560 --cache-policy class-lru --prefill-batch ${PREFILL_BATCH}, ${label})" \
-            ./target/inkling run --model "$MODEL_DIR" --preset quality --expert-io lru --expert-cache-mb 2560 --cache-policy class-lru --prefill-batch "$PREFILL_BATCH" --prefill-mode both \
-                --token-ids-file "$TOKEN_IDS_FILE" --max-tokens "$MAX_TOKENS" --passes 3 --temp 0.0
     done
 
-    # 6C. Low-Memory Blood Config B (`2.5 GiB ClassLRU`) — 1 prime + REPEATS warm (identical MAX_TOKENS, NO --profile!)
-    for r in $(seq 0 "$REPEATS"); do
-        label="prime"
-        if [[ "$r" -gt 0 ]]; then label="warm ${r}/${REPEATS}"; fi
-        run_measured_section "6C.${r}. Blood Config B Low-Mem (--preset low-mem --expert-io lru --expert-cache-mb 2560 --cache-policy class-lru --prefill-batch ${PREFILL_BATCH}, ${label})" \
-            ./target/inkling run --model "$MODEL_DIR" --preset low-mem --expert-io lru --expert-cache-mb 2560 --cache-policy class-lru --prefill-batch "$PREFILL_BATCH" --prefill-mode both \
-                --token-ids-file "$TOKEN_IDS_FILE" --max-tokens "$MAX_TOKENS" --passes 3 --temp 0.0
-    done
-
-    # 6D. Matched End-to-End llama.cpp NVFP4 CPU-only (`llama-completion -ngl 0`) — 1 prime + REPEATS warm
+    # 7. Supplementary microbenchmarks (`llama-bench` CPU & Metal — clearly separated from matched E2E!)
     if [[ $COMPARE_LLAMA -eq 1 && -f "$LLAMA_GGUF" ]]; then
-        for r in $(seq 0 "$REPEATS"); do
-            label="prime"
-            if [[ "$r" -gt 0 ]]; then label="warm ${r}/${REPEATS}"; fi
-            run_measured_section "6D.${r}. Matched llama.cpp NVFP4 CPU-Only (llama-completion -ngl 0 -t ${THREADS}, ${label})" \
-                "${LLAMA_DIR}/build/bin/llama-completion" \
-                    -m "$LLAMA_GGUF" -ngl 0 -t "$THREADS" -tb "$THREADS" -c "$CTX" -n "$MAX_TOKENS" \
-                    --temp 0.0 -s 42 -no-cnv --no-warmup --perf --no-display-prompt --simple-io \
-                    -f "$PROMPT_FILE"
-        done
-
-        # 7. Supplementary microbenchmarks (`llama-bench` CPU & Metal — clearly separated from matched E2E!)
-        run_measured_section "7A. Supplementary Microbenchmark — llama-bench NVFP4 CPU-Only (-ngl 0 -t ${THREADS} -r ${REPEATS})" \
-            "${LLAMA_DIR}/build/bin/llama-bench" -m "$LLAMA_GGUF" -ngl 0 -t "$THREADS" -p 128,512 -n "$MAX_TOKENS" -r "$REPEATS"
+        run_measured_section "7A. Supplementary Microbenchmark — llama-bench NVFP4 CPU-Only (-ngl 0 -t ${THREADS} -p 128,512,1024 -n 32,128,256 -r ${REPEATS})" \
+            "${LLAMA_DIR}/build/bin/llama-bench" -m "$LLAMA_GGUF" -ngl 0 -t "$THREADS" -p 128,512,1024 -n 32,128,256 -r "$REPEATS"
         if [[ "$(uname -s)" == "Darwin" ]]; then
-            run_measured_section "7B. Supplementary Reference — llama-bench NVFP4 Apple Silicon Metal (-ngl 99 -r ${REPEATS})" \
-                "${LLAMA_DIR}/build/bin/llama-bench" -m "$LLAMA_GGUF" -ngl 99 -t "$THREADS" -p 128,512 -n "$MAX_TOKENS" -r "$REPEATS"
+            run_measured_section "7B. Supplementary Reference — llama-bench NVFP4 Apple Silicon Metal (-ngl 99 -p 128,512,1024 -n 32,128,256 -r ${REPEATS})" \
+                "${LLAMA_DIR}/build/bin/llama-bench" -m "$LLAMA_GGUF" -ngl 99 -t "$THREADS" -p 128,512,1024 -n 32,128,256 -r "$REPEATS"
         fi
     fi
 
     # 8. Dedicated Profiling Section (SEPARATE from clean timed head-to-head runs!)
-    if [[ $RUN_SAMPLE_PROFILE -eq 1 ]]; then
+    if [[ $RUN_SAMPLE_PROFILE -eq 1 && -n "$PROFILE_IDS_FILE" ]]; then
         echo ""
         echo "[6/6] Running dedicated profiling pass (--profile + macOS sample, separate from timed runs)..."
         if [[ "$RAM_GB" -ge 24 ]]; then
             run_measured_section "8A. Component Profile (Separate Run) — Blood Config A High-Mem mmap (--profile)" \
                 ./target/inkling run --model "$MODEL_DIR" --preset quality --expert-io mmap --expert-cache-mb 0 --prefill-batch "$PREFILL_BATCH" --prefill-mode both \
-                    --token-ids-file "$TOKEN_IDS_FILE" --max-tokens "$MAX_TOKENS" --passes 3 --temp 0.0 --profile
+                    --token-ids-file "$PROFILE_IDS_FILE" --max-tokens "$PROFILE_MAX_TOKENS" --passes 3 --temp 0.0 --seed 42 --profile
         fi
-        run_measured_section "8B. Component Profile (Separate Run) — Blood Config A 2.5 GiB ClassLRU (--profile)" \
+        if [[ "$RAM_GB" -ge 15 ]]; then
+            run_measured_section "8B. Component Profile (Separate Run) — Blood Config A <=12 GB 8192 MiB ClassLRU (--profile)" \
+                ./target/inkling run --model "$MODEL_DIR" --preset quality --expert-io lru --expert-cache-mb 8192 --cache-policy class-lru --prefill-batch "$PREFILL_BATCH" --prefill-mode both \
+                    --token-ids-file "$PROFILE_IDS_FILE" --max-tokens "$PROFILE_MAX_TOKENS" --passes 3 --temp 0.0 --seed 42 --profile
+        fi
+        run_measured_section "8C. Component Profile (Separate Run) — Blood Config A 2.5 GiB ClassLRU (--profile)" \
             ./target/inkling run --model "$MODEL_DIR" --preset quality --expert-io lru --expert-cache-mb 2560 --cache-policy class-lru --prefill-batch "$PREFILL_BATCH" --prefill-mode both \
-                --token-ids-file "$TOKEN_IDS_FILE" --max-tokens "$MAX_TOKENS" --passes 3 --temp 0.0 --profile
+                --token-ids-file "$PROFILE_IDS_FILE" --max-tokens "$PROFILE_MAX_TOKENS" --passes 3 --temp 0.0 --seed 42 --profile
 
         if [[ "$(uname -s)" == "Darwin" ]] && command -v sample >/dev/null 2>&1; then
             echo ">>> Collecting macOS hardware CPU hotspot profile via \`sample\`..."
             SAMPLE_RAW="reports/sample_profile_${CHIP_SLUG}_${TIMESTAMP}.txt"
-            ./target/inkling run --model "$MODEL_DIR" --preset quality --expert-io mmap --expert-cache-mb 0 --prefill-batch 128 \
-                --token-ids-file "$TOKEN_IDS_FILE" --max-tokens 128 --passes 3 --temp 0.0 >/dev/null 2>&1 &
+            ./target/inkling run --model "$MODEL_DIR" --preset quality --expert-io mmap --expert-cache-mb 0 --prefill-batch "$PREFILL_BATCH" --prefill-mode both \
+                --token-ids-file "$PROFILE_IDS_FILE" --max-tokens 128 --passes 3 --temp 0.0 --seed 42 >/dev/null 2>&1 &
             INK_PID=$!
             sleep 3
             if kill -0 "$INK_PID" 2>/dev/null; then
@@ -520,7 +605,7 @@ if [[ -n "$MODEL_DIR" && -f "${MODEL_DIR}/config.json" ]]; then
             if [[ -f "$SAMPLE_RAW" ]]; then
                 {
                     echo ""
-                    echo "## 8C. macOS CPU Hotspot Profile (\`sample\`, 8s @ 1ms)"
+                    echo "## 8D. macOS CPU Hotspot Profile (\`sample\`, 8s @ 1ms)"
                     echo ""
                     echo "Full trace saved at \`${SAMPLE_RAW}\`. Top hot symbols:"
                     echo ""
