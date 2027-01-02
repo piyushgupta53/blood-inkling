@@ -54,7 +54,11 @@ RUN_SAMPLE_PROFILE=1
 MAX_TOKENS=64
 CTX=1024
 PREFILL_BATCH=512
-REPEATS=2
+REPEATS=""
+CORE_ONLY=0
+RESUME=""
+SHAPES_SET="${SHAPES:-}"
+GGUF_REV=0bdc580634ceac4c4d921f452777bf44228de9af
 # Default 4-shape Linux matrix: "prompt_toks:max_gen:ctx:target_12g_cache_mb"
 SHAPES="${SHAPES:-128:32:1024:8192,128:128:1024:8192,512:128:1024:6656,1024:256:1536:6912}"
 REQUESTED_THREADS="${BLOOD_THREADS:-}"
@@ -62,6 +66,9 @@ REQUESTED_THREADS="${BLOOD_THREADS:-}"
 usage() {
     cat <<'EOF'
 Usage: ./scripts/cloud_mac_profile.sh [options]
+  --core-only               Compare CPU llama.cpp and Config A only at 128+32 and 1024+256.
+                            Defaults to 3 measured rounds. Skips profiling and microbenchmarks.
+  --resume FILE.jsonl       Continue the same matched trial plan using its original files and binaries.
   --download-model          Download real 26.4B checkpoint from Hugging Face into ./models/Inkling-2-Mini
   --compare-llama           Build pinned mainline llama.cpp & run matched llama-completion CPU + supplementary llama-bench
   --llama-gguf PATH         Path to pre-downloaded Inkling-2-Mini-NVFP4.gguf (optional with --compare-llama)
@@ -91,11 +98,13 @@ EOF
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --core-only)      CORE_ONLY=1; COMPARE_LLAMA=1; RUN_SAMPLE_PROFILE=0; shift ;;
+        --resume)         RESUME="$2"; shift 2 ;;
         --download-model) DOWNLOAD_MODEL=1; shift ;;
         --compare-llama)  COMPARE_LLAMA=1; shift ;;
         --llama-gguf)     LLAMA_GGUF="$2"; shift 2 ;;
         --llama-rev)      LLAMA_REV="$2"; shift 2 ;;
-        --shapes)         SHAPES="$2"; shift 2 ;;
+        --shapes)         SHAPES="$2"; SHAPES_SET=1; shift 2 ;;
         --prompt-file)    PROMPT_FILE_ARG="$2"; shift 2 ;;
         --skip-download)  DOWNLOAD_MODEL=0; shift ;;
         --model-repo)     MODEL_REPO="$2"; shift 2 ;;
@@ -116,6 +125,23 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "$ROOT_DIR"
 
+if [[ $CORE_ONLY -eq 1 ]]; then
+    if [[ -z "$SHAPES_SET" ]]; then SHAPES="128:32:1024:8192,1024:256:1536:6912"; fi
+    REPEATS="${REPEATS:-3}"
+fi
+REPEATS="${REPEATS:-2}"
+RESUMING=0
+if [[ -n "$RESUME" ]]; then
+    if [[ "$RESUME" != *.jsonl || ! -f "$RESUME" || ! -f "${RESUME%.jsonl}.manifest.json" || ! -x target/inkling ]]; then
+        echo "ERROR: resume requires the original JSONL, manifest and binary" >&2
+        exit 1
+    fi
+    RESUMING=1
+fi
+python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else "Python 3.9+ required")'
+if [[ $COMPARE_LLAMA -eq 1 && $RESUMING -eq 0 ]]; then
+    command -v cmake >/dev/null || { echo "Install CMake for llama.cpp" >&2; exit 1; }
+fi
 if [[ $COMPARE_LLAMA -eq 1 && $DOWNLOAD_MODEL -eq 0 && -z "$MODEL_DIR" ]]; then
     echo "ERROR: --compare-llama needs --download-model or --model-dir" >&2
     exit 1
@@ -150,6 +176,10 @@ else
     RAM_KB="$(awk '/MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
     RAM_GB="$((RAM_KB / 1024 / 1024))"
 fi
+if [[ $CORE_ONLY -eq 1 && $RAM_GB -lt 15 ]]; then
+    echo "ERROR: --core-only needs the 12 GB configuration (at least 15 GiB host RAM)" >&2
+    exit 1
+fi
 OS_VER="$(sw_vers -productVersion 2>/dev/null || uname -r)"
 GIT_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo 'no-git')"
 TIMESTAMP="$(date -u '+%Y%m%dT%H%M%SZ')_$$"
@@ -170,6 +200,7 @@ REPORT="reports/mac_benchmark_report_${CHIP_SLUG}_${TIMESTAMP}.md"
 echo "============================================================================"
 echo "Bloodlang Inkling 2 Mini — Bare-Metal Apple Silicon Benchmark & Profiler"
 echo "============================================================================"
+export MAC_TRIAL_DATA="${RESUME:-${REPORT%.md}.jsonl}"
 echo "Chip       : ${CHIP}"
 echo "Cores      : ${CORES} total (P=${P_CORES}, E=${E_CORES}) | Selected BLOOD_THREADS=${BLOOD_THREADS}"
 echo "Memory     : ${RAM_GB} GB"
@@ -217,8 +248,10 @@ if grep -q "unwired_export" <<< "$LINT_OUT"; then
 fi
 
 echo ""
-echo "[2/6] Building native release binary..."
-if [[ "$(uname -s)" == "Darwin" ]]; then
+echo "[2/6] Preparing native release binary..."
+if [[ $RESUMING -eq 1 ]]; then
+    echo "Reusing original build for checkpoint verification"
+elif [[ "$(uname -s)" == "Darwin" ]]; then
     chmod +x build_macos.sh
     if [[ $USE_PGO -eq 1 ]]; then
         ./build_macos.sh native --pgo
@@ -372,15 +405,21 @@ if [[ $DOWNLOAD_MODEL -eq 1 && -z "$MODEL_DIR" ]]; then
     mkdir -p "$MODEL_DIR"
     echo ""
     echo "[5/6] Downloading real checkpoint '${MODEL_REPO}' -> ${MODEL_DIR}..."
-    if command -v hf >/dev/null 2>&1; then
-        hf download "$MODEL_REPO" --local-dir "$MODEL_DIR"
+    MODEL_REV=main
+    if [[ "$MODEL_REPO" == thinkingmachines/Inkling-2-Mini ]]; then
+        MODEL_REV=5703cc202c340ac1bfcaa761345d5fd4cfc1d21c
+    fi
+    if [[ $RESUMING -eq 1 ]]; then
+        echo "Reusing checkpoint files"
+    elif command -v hf >/dev/null 2>&1; then
+        hf download "$MODEL_REPO" --revision "$MODEL_REV" --local-dir "$MODEL_DIR"
     elif command -v huggingface-cli >/dev/null 2>&1; then
-        huggingface-cli download "$MODEL_REPO" --local-dir "$MODEL_DIR"
+        huggingface-cli download "$MODEL_REPO" --revision "$MODEL_REV" --local-dir "$MODEL_DIR"
     else
         echo "Installing huggingface_hub CLI into isolated venv (.hf-venv)..."
         python3 -m venv "${ROOT_DIR}/.hf-venv"
         "${ROOT_DIR}/.hf-venv/bin/pip" install -q -U "huggingface_hub>=1"
-        "${ROOT_DIR}/.hf-venv/bin/hf" download "$MODEL_REPO" --local-dir "$MODEL_DIR"
+        "${ROOT_DIR}/.hf-venv/bin/hf" download "$MODEL_REPO" --revision "$MODEL_REV" --local-dir "$MODEL_DIR"
     fi
 fi
 
@@ -395,34 +434,40 @@ if [[ -n "$MODEL_DIR" ]]; then
     LLAMA_ACTUAL_SHA="not-built"
     if [[ $COMPARE_LLAMA -eq 1 ]]; then
         echo ""
-        echo ">>> Building pinned mainline llama.cpp (${LLAMA_REV}) for matched CPU (-ngl 0) + Metal (-ngl 99) baseline..."
-        if [[ ! -d "$LLAMA_DIR" ]]; then
-            git clone https://github.com/ggml-org/llama.cpp "$LLAMA_DIR"
+        if [[ $RESUMING -eq 0 ]]; then
+            echo ">>> Building pinned mainline llama.cpp (${LLAMA_REV}) for matched CPU (-ngl 0) + Metal (-ngl 99) baseline..."
+            if [[ ! -d "$LLAMA_DIR" ]]; then
+                git clone https://github.com/ggml-org/llama.cpp "$LLAMA_DIR"
+            fi
+            git -C "$LLAMA_DIR" fetch --depth 1 origin "$LLAMA_REV" || git -C "$LLAMA_DIR" fetch origin "$LLAMA_REV"
+            git -C "$LLAMA_DIR" checkout --detach "$LLAMA_REV"
+            CMAKE_METAL_FLAG="-DGGML_METAL=OFF"
+            if [[ "$(uname -s)" == "Darwin" ]]; then
+                CMAKE_METAL_FLAG="-DGGML_METAL=ON"
+            fi
+            cmake -S "$LLAMA_DIR" -B "${LLAMA_DIR}/build" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON "$CMAKE_METAL_FLAG"
+            cmake --build "${LLAMA_DIR}/build" -j --target llama-completion llama-tokenize llama-bench
         fi
-        git -C "$LLAMA_DIR" fetch --depth 1 origin "$LLAMA_REV" || git -C "$LLAMA_DIR" fetch origin "$LLAMA_REV"
-        git -C "$LLAMA_DIR" checkout --detach "$LLAMA_REV"
         LLAMA_ACTUAL_SHA="$(git -C "$LLAMA_DIR" rev-parse HEAD)"
-        CMAKE_METAL_FLAG="-DGGML_METAL=OFF"
-        if [[ "$(uname -s)" == "Darwin" ]]; then
-            CMAKE_METAL_FLAG="-DGGML_METAL=ON"
+        if [[ "$LLAMA_ACTUAL_SHA" != "$LLAMA_REV"* ]]; then
+            echo "ERROR: llama.cpp revision mismatch" >&2
+            exit 1
         fi
-        cmake -S "$LLAMA_DIR" -B "${LLAMA_DIR}/build" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON "$CMAKE_METAL_FLAG"
-        cmake --build "${LLAMA_DIR}/build" -j --target llama-completion llama-tokenize llama-bench
 
         if [[ -z "$LLAMA_GGUF" ]]; then
             mkdir -p "${ROOT_DIR}/models/gguf"
             LLAMA_GGUF="${ROOT_DIR}/models/gguf/Inkling-2-Mini-NVFP4.gguf"
-            if [[ ! -f "$LLAMA_GGUF" ]]; then
+            if [[ ! -f "$LLAMA_GGUF" && $RESUMING -eq 0 ]]; then
                 if command -v hf >/dev/null 2>&1; then
-                    hf download ggml-org/Inkling-2-Mini-GGUF Inkling-2-Mini-NVFP4.gguf --local-dir "${ROOT_DIR}/models/gguf"
+                    hf download ggml-org/Inkling-2-Mini-GGUF Inkling-2-Mini-NVFP4.gguf --revision "$GGUF_REV" --local-dir "${ROOT_DIR}/models/gguf"
                 elif command -v huggingface-cli >/dev/null 2>&1; then
-                    huggingface-cli download ggml-org/Inkling-2-Mini-GGUF Inkling-2-Mini-NVFP4.gguf --local-dir "${ROOT_DIR}/models/gguf"
+                    huggingface-cli download ggml-org/Inkling-2-Mini-GGUF Inkling-2-Mini-NVFP4.gguf --revision "$GGUF_REV" --local-dir "${ROOT_DIR}/models/gguf"
                 else
                     if [[ ! -x "${ROOT_DIR}/.hf-venv/bin/hf" ]]; then
                         python3 -m venv "${ROOT_DIR}/.hf-venv"
                         "${ROOT_DIR}/.hf-venv/bin/pip" install -q -U "huggingface_hub>=1"
                     fi
-                    "${ROOT_DIR}/.hf-venv/bin/hf" download ggml-org/Inkling-2-Mini-GGUF Inkling-2-Mini-NVFP4.gguf --local-dir "${ROOT_DIR}/models/gguf"
+                    "${ROOT_DIR}/.hf-venv/bin/hf" download ggml-org/Inkling-2-Mini-GGUF Inkling-2-Mini-NVFP4.gguf --revision "$GGUF_REV" --local-dir "${ROOT_DIR}/models/gguf"
                 fi
             fi
         fi
@@ -432,6 +477,15 @@ if [[ -n "$MODEL_DIR" ]]; then
             exit 1
         fi
     fi
+
+    if [[ "$COMPARE_LLAMA" -eq 0 ]]; then LLAMA_GGUF=""; fi
+    echo "Trial checkpoint: $MAC_TRIAL_DATA"
+    python3 -B "$SCRIPT_DIR/mac_checkpoint.py" "$MAC_TRIAL_DATA" "$RESUMING" \
+        "$MODEL_DIR" "$MODEL_REPO" "$LLAMA_GGUF" "$PROMPT_FILE_ARG" \
+        "$GIT_SHA" "$CHIP" "$RAM_GB" "$OS_VER" "$BLOOD_VER_STR" "$USE_PGO" \
+        "$LLAMA_ACTUAL_SHA" "$CORE_ONLY" "$SHAPES" "$MAX_TOKENS" "$CTX" "$THREADS" "$REPEATS" "$PREFILL_BATCH"
+    echo "Trial checkpoint and model manifest: \`$MAC_TRIAL_DATA\` and \`${MAC_TRIAL_DATA%.jsonl}.manifest.json\`" >> "$REPORT"
+    TRIAL_INDEX=0
 
     # Build shape list: either single custom --prompt-file OR full 4-shape Linux matrix
     declare -a SHAPE_LIST=()
@@ -443,7 +497,7 @@ if [[ -n "$MODEL_DIR" ]]; then
 
     {
         echo ""
-        echo "## 6. Matched End-to-End 26.4B Comparison Setup (Linux 4-Shape Parity Matrix)"
+        echo "## 6. Matched End-to-End 26.4B Comparison Setup"
         echo ""
         if [[ -n "$PROMPT_FILE_ARG" ]]; then
             echo "- Custom prompt with cache budget selected after tokenization."
@@ -481,7 +535,7 @@ if [[ -n "$MODEL_DIR" ]]; then
             # -f drops a terminal LF in llama-completion. Binary input and
             # --no-escape keep exactly the bytes verified by llama-tokenize.
             cmd=("$LLAMA_DIR/build/bin/llama-completion" -m "$LLAMA_GGUF"
-                --device none -ngl 0 -t "$THREADS" -tb "$THREADS" -ub 512 -c "$s_ctx" -n "$max_g"
+                --device none --fit off -ngl 0 -t "$THREADS" -tb "$THREADS" -ub 512 -c "$s_ctx" -n "$max_g"
                 --temp 0.0 -s 42 -no-cnv --no-warmup --perf --no-display-prompt --simple-io
                 --no-escape --binary-file "$p_file")
         else
@@ -490,8 +544,9 @@ if [[ -n "$MODEL_DIR" ]]; then
                 --prefill-mode both --token-ids-file "$ids_file" --max-tokens "$max_g"
                 --passes 3 --temp 0.0 --seed 42)
         fi
-        python3 -B "$SCRIPT_DIR/mac_trials.py" "$REPORT" "$shape_idx" "$cfg_id" "$r_idx" \
-            "$ids_file" "$max_g" "$s_ctx" "$cache" "${cmd[@]}"
+        python3 -B "$SCRIPT_DIR/mac_trials.py" "$REPORT" "$TRIAL_INDEX" "$shape_idx" "$cfg_id" "$r_idx" \
+            "$ids_file" "$p_file" "$max_g" "$s_ctx" "$cache" "$PREFILL_BATCH" "${cmd[@]}"
+        TRIAL_INDEX=$((TRIAL_INDEX + 1))
     }
 
     PROFILE_IDS_FILE=""
@@ -504,8 +559,8 @@ if [[ -n "$MODEL_DIR" ]]; then
         fi
         IFS=':' read -r S_P S_G S_CTX S_B12 <<< "$spec"
         shape_idx=$((shape_idx + 1))
-        SHAPE_PROMPT="reports/mac_prompt_${shape_idx}_${S_P}p_${TIMESTAMP}.txt"
-        SHAPE_IDS="reports/mac_prompt_${shape_idx}_${S_P}p_${TIMESTAMP}.ids"
+        SHAPE_PROMPT="${MAC_TRIAL_DATA%.jsonl}_${shape_idx}_${S_P}p.txt"
+        SHAPE_IDS="${MAC_TRIAL_DATA%.jsonl}_${shape_idx}_${S_P}p.ids"
         if [[ "$S_P" == "custom" ]]; then
             cp "$PROMPT_FILE_ARG" "$SHAPE_PROMPT"
         else
@@ -559,15 +614,15 @@ if [[ -n "$MODEL_DIR" ]]; then
         if [[ $COMPARE_LLAMA -eq 1 && -f "$LLAMA_GGUF" ]]; then
             CFG_ORDER+=("llama_cpu")
         fi
-        if [[ "$RAM_GB" -ge 24 ]]; then
+        if [[ $CORE_ONLY -eq 0 && "$RAM_GB" -ge 24 ]]; then
             CFG_ORDER+=("blood_mmap" "blood_10g")
         fi
         if [[ "$RAM_GB" -ge 15 ]]; then
             CFG_ORDER+=("blood_12g")
         fi
-        CFG_ORDER+=("blood_2.5g_a")
-        if [[ "$shape_idx" -eq 1 ]]; then
-            CFG_ORDER+=("blood_2.5g_b")
+        if [[ $CORE_ONLY -eq 0 ]]; then
+            CFG_ORDER+=("blood_2.5g_a")
+            if [[ "$shape_idx" -eq 1 ]]; then CFG_ORDER+=("blood_2.5g_b"); fi
         fi
 
         echo ""
@@ -587,11 +642,11 @@ if [[ -n "$MODEL_DIR" ]]; then
         done
     done
 
-    python3 -B "$SCRIPT_DIR/mac_trials.py" "$REPORT" summary "$REPEATS"
-    echo "Raw trials saved in ${REPORT%.md}.jsonl"
+    python3 -B "$SCRIPT_DIR/mac_trials.py" "$REPORT" summary "$REPEATS" "$TRIAL_INDEX"
+    echo "Raw trials saved in ${MAC_TRIAL_DATA}"
 
     # 7. Supplementary microbenchmarks (`llama-bench` CPU & Metal — clearly separated from matched E2E!)
-    if [[ $COMPARE_LLAMA -eq 1 && -f "$LLAMA_GGUF" ]]; then
+    if [[ $CORE_ONLY -eq 0 && $COMPARE_LLAMA -eq 1 && -f "$LLAMA_GGUF" ]]; then
         run_measured_section "7A. Supplementary Microbenchmark — llama-bench NVFP4 CPU-Only (-ngl 0 -t ${THREADS} -p 128,512,1024 -n 32,128,256 -r ${REPEATS})" \
             "${LLAMA_DIR}/build/bin/llama-bench" -m "$LLAMA_GGUF" -ngl 0 -t "$THREADS" -p 128,512,1024 -n 32,128,256 -r "$REPEATS"
         if [[ "$(uname -s)" == "Darwin" ]]; then

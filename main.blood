@@ -1533,6 +1533,17 @@ priv fn parse_kv_flag(s: str) -> Option<inkling.config.KvQuant> {
     }
 }
 
+priv fn weight_quant_name(k: inkling.config.QuantKind) -> str {
+    match k {
+        .F32 => "f32"
+        .BF16 => "bf16"
+        .Q8_32 => "q8"
+        .Q4_32 => "q4"
+        .NVFP4 => "nvfp4"
+        .MXFP8 => "mxfp8"
+    }
+}
+
 priv fn kv_quant_name(k: inkling.config.KvQuant) -> str {
     match k {
         .F32 => "f32"
@@ -1890,6 +1901,16 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
         println("Loaded model in ${fmt_fixed(load_ms, 1)} ms + tokenizer in ${fmt_fixed(tok_load_ms, 1)} ms (backbone=${model.total_weight_bytes() / (1024 * 1024)} MiB, SSD-stream $pol_label=${rt.expert_cache_mb} MiB, kv=$kv_label, simd=$simd_label, passes=$passes)")
     } else {
         println("Loaded model in ${fmt_fixed(load_ms, 1)} ms + tokenizer in ${fmt_fixed(tok_load_ms, 1)} ms (${model.total_weight_bytes() / (1024 * 1024)} MiB, kv=$kv_label, simd=$simd_label, passes=$passes)")
+    }
+
+    if token_ids_file.len() > 0 {
+        let pf_mode: str = match rt.prefill_mode {
+            .Base => "base"
+            .FourRow => "4row"
+            .Overlap => "overlap"
+            .Both => "both"
+        }
+        println("[Runtime] threads=${std.tasks.Tasks.width()} dense=${weight_quant_name(rt.dense_quant)} lm=${weight_quant_name(rt.lm_head_quant)} gate=${weight_quant_name(rt.gate_quant)} batch=${rt.prefill_batch} mode=$pf_mode")
     }
 
     // Warm TTFT starts here: format prompt + tokenize + prefill + sample first token!
