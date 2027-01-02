@@ -2,7 +2,7 @@ name: Apple Silicon ARM64 CI & Benchmark
 
 on:
   push:
-    branches: [main]
+    branches: [main, codex/mac-benchmark-validation]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -37,9 +37,17 @@ jobs:
     name: macOS Apple Silicon (ARM64) — Build, Test & Benchmark
     runs-on: ${{ inputs.macos_runner || 'macos-26' }}
     timeout-minutes: 30
+    env:
+      MAC_PGO: ${{ inputs.use_pgo || (github.event_name == 'push' && github.ref == 'refs/heads/codex/mac-benchmark-validation') || false }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Verify Mac benchmark runner and checkpoint tests
+        run: |
+          bash -n scripts/cloud_mac_profile.sh
+          ./scripts/cloud_mac_profile.sh --help
+          python3 -B -m unittest discover -s scripts -p 'test_mac_trials.py'
 
       - name: Collect Apple Silicon host specifications
         id: hw
@@ -91,7 +99,7 @@ jobs:
       - name: Build native Apple Silicon ARM64 release binary
         run: |
           chmod +x build_macos.sh
-          if [[ "${{ inputs.use_pgo }}" == "true" ]]; then
+          if [[ "$MAC_PGO" == "true" ]]; then
             ./build_macos.sh native --pgo
           else
             ./build_macos.sh native
@@ -246,7 +254,7 @@ jobs:
             echo "## Apple Silicon ARM64 Benchmark Summary"
             echo ""
             echo "- **Runner**: \`${{ steps.hw.outputs.chip }}\` (${{ steps.hw.outputs.cores }} cores, P=${{ steps.hw.outputs.p_cores }} / E=${{ steps.hw.outputs.e_cores }}, ${{ steps.hw.outputs.ram_gb }} GB RAM, macOS ${{ steps.hw.outputs.os_ver }})"
-            echo "- **Bloodlang**: \`v${{ env.BLOOD_VERSION }}\` (PGO: \`${{ inputs.use_pgo || false }}\`)"
+            echo "- **Bloodlang**: \`v${{ env.BLOOD_VERSION }}\` (PGO: \`$MAC_PGO\`)"
             echo "- **Emitted ARM64 NEON opcodes**: \`sdot=${{ steps.simd.outputs.sdot }}\`, \`udot=${{ steps.simd.outputs.udot }}\`, \`usdot=${{ steps.simd.outputs.usdot }}\`, \`tbl=${{ steps.simd.outputs.tbl }}\`, \`fmla=${{ steps.simd.outputs.fmla }}\`"
             echo ""
             if [[ -f reports/github_macos_arm64_report.txt ]]; then
