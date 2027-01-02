@@ -1944,7 +1944,11 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
         println("[Input]  tokens=${prompt_ids.len()} | FNV-1a token_hash=0x${fmt_hex64(thash)}")
     }
 
-    let cache = inkling.cache.ModelCache.new(cfg, passes, rt.kv_quant, rt.share_loop_kv, prompt_ids.len() + max_tokens + 16)
+    let cache = if rt.use_speculative || rt.share_loop_kv {
+        inkling.cache.ModelCache.new(cfg, passes, rt.kv_quant, rt.share_loop_kv, prompt_ids.len() + max_tokens + 16)
+    } else {
+        inkling.cache.ModelCache.for_generation(cfg, passes, rt.kv_quant, prompt_ids.len() + max_tokens)
+    }
     if is_streamed && !use_mmap_io {
         let lru_mb: u64 = if rt.expert_cache_mb > 0 { rt.expert_cache_mb } else { 2560 }
         cache.expert_lru = inkling.cache.ExpertLruCache.for_budget_mb_with_policy(cfg, lru_mb, rt.cache_policy)

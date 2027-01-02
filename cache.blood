@@ -27,7 +27,7 @@ pub fn VisitConvState.reset(mut s: VisitConvState) {
 }
 
 /// Per-visit KV cache supporting:
-/// - **Sliding Window Ring Buffer** (`is_sliding == true`): bounded `ring_cap = sliding_window_size`
+/// - **Sliding Window Ring Buffer** (`is_sliding == true`): at most `sliding_window_size` slots
 ///   physical slots in F32, zero reallocation, zero ring-reordering copies on decode!
 /// - **Full Attention Growable Cache** (`is_sliding == false`): exact `F32`, per-head `Q8` (4x smaller),
 ///   or per-group-32 `Q4` (`TurboQuant`-inspired 6.4x smaller memory & bandwidth!).
@@ -1421,12 +1421,40 @@ pub struct ModelCache {
     pub pass_probes: Vec<PassProbeRow>
 }
 
+/// Single, non-speculative request with a hard upper bound on the number of
+/// positions appended per visit. Keep the model's attention geometry unchanged.
+/// Reusable caches and speculative verification must retain the full window.
+pub fn ModelCache.for_generation(
+    cfg: inkling.config.InklingConfig,
+    passes: u64,
+    kv_quant: inkling.config.KvQuant,
+    max_positions: u64,
+) -> ModelCache {
+    let cap: u64 = if max_positions > 0 && max_positions < cfg.sliding_window_size {
+        max_positions
+    } else {
+        cfg.sliding_window_size
+    }
+    allocate_model_cache(cfg, passes, kv_quant, false, max_positions, cap)
+}
+
 pub fn ModelCache.new(
     cfg: inkling.config.InklingConfig,
     passes: u64,
     kv_quant: inkling.config.KvQuant,
     share_loop_kv: bool,
     initial_full_cap: u64,
+) -> ModelCache {
+    allocate_model_cache(cfg, passes, kv_quant, share_loop_kv, initial_full_cap, cfg.sliding_window_size)
+}
+
+priv fn allocate_model_cache(
+    cfg: inkling.config.InklingConfig,
+    passes: u64,
+    kv_quant: inkling.config.KvQuant,
+    share_loop_kv: bool,
+    initial_full_cap: u64,
+    ring_cap: u64,
 ) -> ModelCache {
     let eff_passes: u64 = if passes == 0 { cfg.num_passes } else { passes }
     let n_visits: u64 = cfg.num_visits(eff_passes)
@@ -1438,7 +1466,7 @@ pub fn ModelCache.new(
         let layer_idx: u64 = cfg.cache_slot_to_layer(slot)
         let sliding: bool = cfg.is_sliding_layer(layer_idx)
         kv_caches.push(VisitKVCache.new(
-            sliding, kv_quant, cfg.num_key_value_heads, cfg.head_dim, cfg.sliding_window_size, initial_full_cap,
+            sliding, kv_quant, cfg.num_key_value_heads, cfg.head_dim, ring_cap, initial_full_cap,
         ))
     }
     let conv_states: Vec<VisitConvState> = Vec.with_capacity<VisitConvState>(n_visits)
@@ -1852,6 +1880,34 @@ test "sliding ring buffer wraps cleanly and Q8/Q4 full caches roll back" {
     assert full.len == 1
     full_q4.overwrite_last(k2, k2)
     assert full_q4.len == 1
+}
+
+test "single-request KV ring uses only reachable positions and preserves the trained window" {
+    let cfg = inkling.config.InklingConfig {
+        num_hidden_layers: 2, core_start: 0, core_end: 2, num_passes: 3,
+        num_key_value_heads: 1, head_dim: 4, sliding_window_size: 8,
+        is_sliding: [true, false],
+        ..inkling.config.InklingConfig.tiny_test()
+    }
+    let q = inkling.config.KvQuant.Q8
+    let full = ModelCache.new(cfg, 3, q, false, 3)
+    let short = ModelCache.for_generation(cfg, 3, q, 3)
+    let long = ModelCache.for_generation(cfg, 3, q, 10)
+    assert full.kv_storage_bytes() == 3 * 8 * 4 * 8
+    assert short.kv_storage_bytes() == 3 * 3 * 4 * 8
+    assert long.kv_storage_bytes() == full.kv_storage_bytes()
+    assert short.kv_caches[1].kv_quant == q
+    for t in 0u64..3u64 {
+        let v: [f32; 4] = [t.to_f32(), 2.0, 3.0, 4.0]
+        short.kv_caches[0].append(v, v)
+        full.kv_caches[0].append(v, v)
+    }
+    assert short.kv_caches[0].ring_oldest() == 0
+    assert short.kv_caches[0].len == full.kv_caches[0].len
+    for j in 0u64..12u64 {
+        assert short.kv_caches[0].k_f32[j] == full.kv_caches[0].k_f32[j]
+        assert short.kv_caches[0].v_f32[j] == full.kv_caches[0].v_f32[j]
+    }
 }
 
 test "delta-slot SpecSnapshot uses O(batch_len) memory and rolls back wrapped sliding rings bit-exact" {
