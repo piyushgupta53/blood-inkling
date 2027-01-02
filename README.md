@@ -40,7 +40,7 @@ Zero C/C++/Rust FFI, zero garbage collector, zero `unsafe` blocks, and compile-t
 ### 1. Automatic GitHub Actions Apple Silicon CI & Benchmarks
 Every push to `main` (or manual **Actions -> Apple Silicon ARM64 CI & Benchmark -> Run workflow**) runs across `macos-26` ARM64, `ubuntu-24.04` x86-64, and `ubuntu-24.04-arm` ARM64:
 - Installs Bloodlang `v0.0.27`
-- Runs `blood check`, all **33/33** unit tests (including `@budget(max_heap_allocs: 0)` on in-RAM single-token Q8/Q4 KV + ARM64 `sdot`, bit-exact 4-row packed Q8/Q4/NVFP4 and parallel direct BF16 quantizer tests, `ensure_wave_pinned` strict byte-budget wave loading, `ClassLRU` single-barrier overlapped decode + bit-exact invariance across cache states and worker counts + error-path unpinning, 4-row unpack-once & overlapped prefill modes across AVX2/ARM64/NVFP4/MXFP8, 8-layer scale `H=128/inter=64/E=8/V=500` cross-ISA/packed4/batch-vs-seq equivalence, parallel Rank-64 Q8 `fused_message_gate_qkv_3x`, wave-pinned tight-budget mixed NVFP4+MXFP8 eviction regression tests, `ClassLRU` hot-expert protection test, shared-KV causality, delta-slot wraparound rollback, atomic streaming error rollback, DSpark RoPE sync & positive-temperature rejection sampling, `llama-perplexity` uint16 KL encoder/scorer + `--chunk-start` offset & non-finite scale rejection, and NaN/Inf/zero-norm parity rejection), and `blood lint` (`0 unwired_export`)
+- Runs `blood check`, all unit tests (including `@budget(max_heap_allocs: 0)` on in-RAM single-token Q8/Q4 KV + ARM64 `sdot`, bit-exact 4-row packed Q8/Q4/NVFP4 and parallel direct BF16 quantizer tests, `ensure_wave_pinned` strict byte-budget wave loading, `ClassLRU` single-barrier overlapped decode + bit-exact invariance across cache states and worker counts + error-path unpinning, 4-row unpack-once & overlapped prefill modes across AVX2/ARM64/NVFP4/MXFP8, 8-layer scale `H=128/inter=64/E=8/V=500` cross-ISA/packed4/batch-vs-seq equivalence, parallel Rank-64 Q8 `fused_message_gate_qkv_3x`, wave-pinned tight-budget mixed NVFP4+MXFP8 eviction regression tests, `ClassLRU` hot-expert protection test, shared-KV causality, delta-slot wraparound rollback, atomic streaming error rollback, DSpark RoPE sync & positive-temperature rejection sampling, `llama-perplexity` uint16 KL encoder/scorer + `--chunk-start` offset & non-finite scale rejection, and NaN/Inf/zero-norm parity rejection), and `blood lint` (`0 unwired_export`)
 - Builds the native release binary (`./build_macos.sh native` on macOS, `BLOOD_CPU=native` on Linux)
 - Runs `./target/inkling parity tests/fixtures/tiny_parity --strict-quant` (all **29/29** PyTorch parity checks enforced!) plus **7/7** explicitly validated negative CLI / missing-ref / NaN / all-zero / trailing-byte exit-code checks (`RC1..RC7`) on all three architectures
 - Audits real emitted ARM64 `sdot`, `udot`, `usdot`, `tbl`, and `fmla` opcodes via `otool -tV`
@@ -54,9 +54,37 @@ On a rented bare-metal Apple Silicon cloud Mac (Scaleway M4 Pro/Max, AWS EC2 Mac
 ./scripts/cloud_mac_profile.sh --skip-download
 
 # Matched real 26.4B E2E head-to-head vs pinned llama.cpp (verified BLOOD_THREADS, identical prompt IDs via llama-tokenize,
-# identical max_tokens & repeats, measured RSS/swap, separate --profile & macOS sample, plus supplementary llama-bench CPU/Metal)
+# verified token counts, child peak RSS, host swapout counters, separate --profile & macOS sample, plus supplementary llama-bench CPU/Metal)
 HF_TOKEN=hf_xxx ./scripts/cloud_mac_profile.sh --download-model --compare-llama
 ```
+
+### Reading the matched benchmark
+
+The script writes a Markdown report and a JSONL record for each trial in `reports/`.
+Use Python 3.9 or later. For pre-downloaded weights pass `--model-dir DIR --compare-llama --llama-gguf FILE`.
+Each CLI starts a fresh process. The first round primes the filesystem cache. Later rounds can still incur page faults.
+
+- **First output** measures process launch to the first generated stdout byte. It includes loading and output buffering. Internal engine timing remains in the logs.
+- The runner checks the prompt and generation counts, including post-first decode steps, and the requested Blood expert storage mode. Early EOS or missing counters invalidate the fixed-length comparison. Use at least two prompt tokens and two generated tokens.
+- The summary compares paired wall times within each round. It excludes primes from timing medians and includes them in peak RSS. The limit is 12,000,000,000 bytes. Host swapouts cover the entire machine. A zero delta cannot establish a process's swap footprint.
+- Matched runs use the CPU. Metal numbers from `llama-bench` are separate microbenchmarks. Output length equality alone says nothing about model quality.
+
+Run the measurement tests with `python3 -B -m unittest discover -s scripts -p 'test_mac_trials.py'`.
+
+### Sliding KV storage for a single request
+
+For ordinary `run` calls, each sliding cache reserves `min(window, prompt_tokens + max_tokens)` positions.
+The trained attention window is unchanged. Speculative decoding, shared KV and reusable caches keep the full window.
+The official three-pass configuration uses 40 sliding visits, each storing K and V for 8 heads of 128 FP32 values per position.
+
+| Prompt + generation limit | Previous sliding storage | Bounded sliding storage |
+|---|---:|---:|
+| 128 + 32 | 320 MiB | 50 MiB |
+| 128 + 128 | 320 MiB | 80 MiB |
+| 512 + 128 | 320 MiB | 200 MiB |
+| 1024 + 256 | 320 MiB | 320 MiB |
+
+These are allocated vector sizes. Resident memory depends on touched pages, allocator behavior and the rest of the model. Earlier benchmarks below predate this change.
 
 ## Real Trained 26.4B Checkpoint Evaluation (`thinkingmachines/Inkling-2-Mini`)
 

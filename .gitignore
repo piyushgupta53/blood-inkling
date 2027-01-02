@@ -13,3 +13,6 @@ models/
 *.o
 *.obj
 /inkling
+
+/.llama.cpp/
+__pycache__/
